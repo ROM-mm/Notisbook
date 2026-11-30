@@ -15,6 +15,14 @@ export interface CatalogTable {
   description: string | null;
 }
 
+/**
+ * Location só para EXIBIÇÃO: o catálogo guarda a forma canônica `s3a://` (conector S3A do Spark), mas a interface
+ * mostra sempre `s3://`. Não usar em valores enviados à API nem em comparações/chaves: lá vale a location crua.
+ */
+export function displayLocation(location: string): string {
+  return location.startsWith("s3a://") ? `s3://${location.slice("s3a://".length)}` : location;
+}
+
 export interface CatalogDatabase {
   name: string;
   tables: CatalogTable[];

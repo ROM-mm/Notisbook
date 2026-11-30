@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type Mous
 import { useStore } from "zustand";
 import {
   deleteSchema,
+  displayLocation,
   previewSchemaDeletion,
   schemaErrorCode,
   schemaErrorMessage,
@@ -123,7 +124,7 @@ function tableDetail(t: CatalogTable): string | undefined {
 
 function tableTitle(t: CatalogTable): string {
   const lines = [t.description ? `${t.name} · ${t.description}` : t.name];
-  if (t.location) lines.push(t.location);
+  if (t.location) lines.push(displayLocation(t.location));
   if (t.available === false) lines.push("Files not found at this location.");
   return lines.join("\n");
 }

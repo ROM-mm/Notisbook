@@ -137,7 +137,7 @@ CONFIG_INVALID_MESSAGE = "A configuração manual do notislake está inválida; 
 NOTISLAKE_UNAVAILABLE_CODE = "notislake_unavailable"
 SPARK_ENV_OUTDATED_CODE = "spark_env_outdated"
 SPARK_ENV_OUTDATED_MESSAGE = (
-    "O runtime deste kernel não tem os jars S3A da versão atual; reinstale-o em Settings › Runtimes."
+    "O runtime deste kernel não tem os jars do conector S3 da versão atual; reinstale-o em Settings › Runtimes."
 )
 RUNTIME_NOT_INSTALLED_CODE = "runtime_not_installed"
 RUNTIME_NOT_INSTALLED_MESSAGE = (

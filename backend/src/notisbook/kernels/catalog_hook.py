@@ -313,7 +313,7 @@ def s3a_call(session, fn, timeout=S3A_PROBE_TIMEOUT, bulk=False):
     status = s3a_status(session)
     if status != "ok":
         if status != "failed":  # a failed setup already warned
-            warn(("s3a-unset", session_key(session)), "S3A is not configured in this session; s3:// tables are not checked.")
+            warn(("s3a-unset", session_key(session)), "S3 is not configured in this session; s3:// tables are not checked.")
         raise S3AUnavailable()
     if time.monotonic() < STATE.get("s3a_open_until", 0.0):
         raise S3AUnavailable()
@@ -1006,7 +1006,7 @@ def prepare_bucket_fs(session, bucket):
         for root in bucket_roots([bucket]):
             held.append(jvm.org.apache.hadoop.fs.FileSystem.get(jvm.java.net.URI.create(root), hadoop_conf))
     except Exception:
-        warn(("s3a-prepare", skey, bucket), "The S3A filesystem of a bucket could not be prepared; the access will report the error.")
+        warn(("s3a-prepare", skey, bucket), "S3 access to a bucket could not be prepared; the access will report the error.")
 
 
 def set_s3a(session):
@@ -1041,7 +1041,7 @@ def set_s3a(session):
         status = "failed"
         STATE.setdefault("errors", []).append("s3a: %s" % type(exc).__name__)
         del STATE["errors"][:-MAX_ERRORS]
-        warn(("s3a", skey), "S3A setup failed; S3A access may be unavailable in this session.")
+        warn(("s3a", skey), "S3 setup failed; S3 access may be unavailable in this session.")
         try:
             close_s3a_bucket(session)
         except Exception:  # the status already blocks every probe of the hook

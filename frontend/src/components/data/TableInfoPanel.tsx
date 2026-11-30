@@ -11,6 +11,7 @@
  */
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
+  displayLocation,
   previewTableRemoval,
   removeTable,
   tableErrorCode,
@@ -89,7 +90,7 @@ function TableFormatIcon({ format, size }: { format: string; size: number }) {
  * arquivos; externa, gerenciada fora da própria pasta ou com a pasta compartilhada os preserva.
  */
 function dropSentence(info: TableInfo): ReactNode {
-  const where = info.location ? <code className={styles.mono}>{info.location}</code> : null;
+  const where = info.location ? <code className={styles.mono}>{displayLocation(info.location)}</code> : null;
   switch (info.drop_behavior) {
     case "deletes_files":
       return (
@@ -146,7 +147,7 @@ function Overview({ info, onRemove }: { info: TableInfo; onRemove?: () => void }
     ["Full name", `${info.catalog}.${info.database}.${info.table}`],
     ["Type", info.table_type],
     ["Format", tableFormatLabel(info.format)],
-    ["Location", info.location ?? DASH],
+    ["Location", info.location ? displayLocation(info.location) : DASH],
     ["Comment", info.description ? <span className={styles.prose}>{info.description}</span> : DASH],
     ["Partitions", info.partition_columns.length > 0 ? info.partition_columns.join(", ") : "None"],
     ["Columns", schemaInDeltaLog(info) ? "In the Delta log" : String(info.columns.length)],
@@ -411,7 +412,7 @@ function RemoveTableDialog({ query, onRemoved, onClose }: RemoveTableProps) {
         <>
           <p>{REMOVE_EFFECTS[preview.remove_effect] ?? REMOVE_EFFECTS.registry_only}</p>
           <p>
-            Location: {preview.location ? <code style={{ overflowWrap: "anywhere" }}>{preview.location}</code> : DASH}
+            Location: {preview.location ? <code style={{ overflowWrap: "anywhere" }}>{displayLocation(preview.location)}</code> : DASH}
           </p>
         </>
       ) : null}

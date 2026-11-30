@@ -101,7 +101,7 @@ loader.loadClass("org.apache.hadoop.fs.s3a.S3AFileSystem")
 loader.loadClass(sys.argv[2])
 hadoop = jvm.org.apache.hadoop.util.VersionInfo.getVersion()
 if hadoop != sys.argv[3]:
-    raise SystemExit(f"Hadoop {hadoop} in pyspark does not match the S3A jars ({sys.argv[3]})")
+    raise SystemExit(f"Hadoop {hadoop} in pyspark does not match the S3 connector jars ({sys.argv[3]})")
 spark.sql("SELECT 1").collect()
 jvm.org.apache.hadoop.fs.FileSystem.get(jvm.java.net.URI.create("s3a://notislake/"), spark.sparkContext._jsc.hadoopConfiguration())
 print("s3a-smoke-ok")
@@ -503,9 +503,9 @@ class SparkInstaller(ManagedInstaller):
         s3a = S3A_BY_HADOOP.get(hadoop) if hadoop is not None else None
         if s3a is None:
             raise InstallError(
-                f"Hadoop {hadoop or 'not detected'} has no pinned S3A jar set; Spark {version} is not supported yet"
+                f"Hadoop {hadoop or 'not detected'} has no pinned S3 connector jar set; Spark {version} is not supported yet"
             )
-        await job.emit("install", f"S3A: pyspark ships Hadoop {hadoop}, S3A set r{s3a.revision}", self._progress("install"))
+        await job.emit("install", f"S3: pyspark ships Hadoop {hadoop}, S3 connector set r{s3a.revision}", self._progress("install"))
         return s3a
 
     async def _install_bundle(
@@ -518,7 +518,7 @@ class SparkInstaller(ManagedInstaller):
         if bundle is None:
             await job.emit(
                 "bundle",
-                f"no Delta/Iceberg/Hudi bundle for Spark {version}; installing S3A only, sessions open without the formats",
+                f"no Delta/Iceberg/Hudi bundle for Spark {version}; installing the S3 connector only, sessions open without the formats",
                 progress,
             )
         artifacts = [*(bundle.artifacts if bundle else ()), *(bundle.driver_artifacts if bundle else ()), *s3a.artifacts]
@@ -526,7 +526,7 @@ class SparkInstaller(ManagedInstaller):
         self._jars.pin(job.id, artifacts)
         s3a_names = {a.filename for a in s3a.artifacts}
         for artifact in artifacts:
-            tag = " (S3A)" if artifact.filename in s3a_names else ""
+            tag = " (S3)" if artifact.filename in s3a_names else ""
             await job.emit("bundle", f"downloading{tag} {artifact.coordinates}", progress)
             # Shielded and tracked so a cancelled job can still wait for the thread to stop.
             download = asyncio.ensure_future(asyncio.to_thread(self._jars.ensure, artifact, cancel))
@@ -540,7 +540,7 @@ class SparkInstaller(ManagedInstaller):
         content = self._render_defaults(bundle, s3a)
         await asyncio.to_thread(conf.mkdir, parents=True, exist_ok=True)
         await asyncio.to_thread((conf / "spark-defaults.conf").write_text, content, "utf-8")
-        await job.emit("bundle", f"S3A r{s3a.revision} ready: Hadoop {s3a.hadoop}, jars in {self._jars.root}", progress)
+        await job.emit("bundle", f"S3 connector r{s3a.revision} ready: Hadoop {s3a.hadoop}, jars in {self._jars.root}", progress)
         if bundle is not None:
             await job.emit("bundle", f"bundle {bundle.line} r{bundle.revision}: {', '.join(bundle.formats)}", progress)
 
@@ -585,7 +585,7 @@ class SparkInstaller(ManagedInstaller):
         # Only the last `\r` segment counts, compared whole, so the echoed script text never matches.
         printed = {line.rsplit("\r", 1)[-1].strip() for line in lines}
         if "s3a-smoke-ok" not in printed:
-            raise InstallError("S3A smoke test did not complete")
+            raise InstallError("S3 connector smoke test did not complete")
         if bundle is not None and "formats-smoke-ok" not in printed:
             raise InstallError("formats smoke test did not complete")
 

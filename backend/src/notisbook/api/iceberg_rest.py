@@ -241,7 +241,7 @@ class _Store:
             return self._writer
         expected = self._grant.s3a_fingerprint
         if expected is None:
-            raise _s3a_refused("O kernel foi aberto sem conexão S3A; reinicie-o para gravar em s3", commit)
+            raise _s3a_refused("O kernel foi aberto sem conexão S3; reinicie-o para gravar em s3", commit)
         try:
             conn = self.opener()
         except ConfigInvalid:
