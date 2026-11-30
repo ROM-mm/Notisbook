@@ -64,6 +64,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="install the bundled storage into a temporary home, verify it and exit (starts no server)",
     )
+    parser.add_argument("--check-notislake", dest="check_storage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--stop-running",
         action="store_true",
