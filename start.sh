@@ -58,31 +58,6 @@ if [[ "$needs_build" -eq 1 ]]; then
   npm --prefix "$FRONTEND" run build
 fi
 
-# O backend aceita um diretório e escolhe o tarball da arquitetura pelo manifesto; o valor do operador prevalece.
-# NOTISBOOK_MINIO_DIST é alias de compatibilidade de NOTISBOOK_STORAGE_DIST e segue o mesmo valor.
-STORAGE_DIST_DIR="${NOTISBOOK_STORAGE_DIST:-${NOTISBOOK_MINIO_DIST:-}}"
-if [[ -z "$STORAGE_DIST_DIR" ]]; then
-  STORAGE_DIST_DIR="$ROOT_DIR/backend/dist/notislake"
-fi
-# Pasta padrão de desenvolvimento: garante o tarball exato do manifesto. `--verify-manifest` não reescreve o
-# manifesto e o build não apaga outros arquivos da pasta (ex.: pacote legado usado pela migração).
-if [[ -n "$STORAGE_DIST_DIR" && "$STORAGE_DIST_DIR" == "$ROOT_DIR/backend/dist/notislake" ]]; then
-  storage_tarball="$(uv run --project "$ROOT_DIR/backend" python -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["archs"]["darwin-arm64"]["tarball"])' \
-    "$ROOT_DIR/backend/src/notisbook/notislake/storage_manifest.json")" || storage_tarball=""
-  if [[ -n "$storage_tarball" && ! -f "$STORAGE_DIST_DIR/$storage_tarball" ]]; then
-    echo "Notisbook: gerando o pacote do storage ($storage_tarball)…" >&2
-    uv run --project "$ROOT_DIR/backend" python "$ROOT_DIR/scripts/build_storage.py" \
-      --out "$STORAGE_DIST_DIR" --verify-manifest >&2 || {
-      echo "Erro: não foi possível gerar $storage_tarball em $STORAGE_DIST_DIR (veja a mensagem acima)." >&2
-      exit 1
-    }
-  fi
-fi
-if [[ -n "$STORAGE_DIST_DIR" ]]; then
-  export NOTISBOOK_STORAGE_DIST="$STORAGE_DIST_DIR"
-  export NOTISBOOK_MINIO_DIST="$STORAGE_DIST_DIR"
-fi
-
 # O argparse aceita prefixos não ambíguos de opções longas (`--ro X`, `--roo=X`); `$1` é o argumento sem `=valor`,
 # `$2` a opção completa e `$3` o mínimo de caracteres que a torna não ambígua.
 is_long_option() {
@@ -100,8 +75,10 @@ is_known_passthrough_option() {
 # (a pasta é dele) nem quando o app não sobe ou o comando é de manutenção: -h/--help, --version, --stop-running,
 # --check-storage, --runtimes-summary, --install-default-runtimes, --seed-samples e os subcomandos `update`/`uninstall`
 # (só o primeiro posicional; o valor de --port não conta) e opção `--*` desconhecida (o argparse vai falhar).
-# Falha só avisa; o app sobe mesmo assim.
+# Falha só avisa; o app sobe mesmo assim. `skip_build` (os mesmos, exceto --root, que sobe o app) dispensa gerar o
+# pacote do storage.
 skip_seed=0
+skip_build=0
 expect_value=0
 seen_positional=0
 for a in ${args[@]+"${args[@]}"}; do
@@ -109,19 +86,51 @@ for a in ${args[@]+"${args[@]}"}; do
   if [[ "$a" == -* ]]; then
     [[ "$a" == --* ]] && name="${a%%=*}" || name="$a"
     if [[ "$name" == "-h" ]] || is_long_option "$name" --help 3 || is_long_option "$name" --version 3 \
-      || is_long_option "$name" --stop-running 4 || is_long_option "$name" --root 4 \
+      || is_long_option "$name" --stop-running 4 \
       || is_long_option "$name" --check-storage 3 || is_long_option "$name" --runtimes-summary 4 \
       || is_long_option "$name" --install-default-runtimes 4 || is_long_option "$name" --seed-samples 4; then
       skip_seed=1
+      skip_build=1
+    elif is_long_option "$name" --root 4; then
+      skip_seed=1
     elif [[ "$name" == --* && "$name" != "--" ]] && ! is_known_passthrough_option "$name"; then
       skip_seed=1
+      skip_build=1
     fi
     if [[ "$a" != *=* ]] && is_long_option "$name" --port 3; then expect_value=1; fi
   elif [[ "$seen_positional" -eq 0 ]]; then
     seen_positional=1
-    [[ "$a" == update || "$a" == uninstall ]] && skip_seed=1
+    if [[ "$a" == update || "$a" == uninstall ]]; then skip_seed=1; skip_build=1; fi
   fi
 done
+
+# O backend aceita um diretório e escolhe o tarball da arquitetura pelo manifesto; o valor do operador prevalece
+# (nada é gerado). NOTISBOOK_MINIO_DIST é alias de compatibilidade de NOTISBOOK_STORAGE_DIST e segue o mesmo valor.
+STORAGE_DIST_DIR="${NOTISBOOK_STORAGE_DIST:-${NOTISBOOK_MINIO_DIST:-}}"
+if [[ -z "$STORAGE_DIST_DIR" ]]; then
+  DEV_DIST_DIR="$ROOT_DIR/backend/dist/notislake"
+  # Gera o tarball exato do manifesto só se faltar e se o storage ainda não estiver instalado no home; comando de
+  # manutenção não baixa nada. O build é best-effort: o backend decide (sobe se instalado; senão nomeia o pacote
+  # ausente). Sem tarball a variável não é exportada, preservando o diretório padrão do install.sh (XDG).
+  storage_info="$(uv run --project "$ROOT_DIR/backend" python -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["archs"]["darwin-arm64"]["tarball"], m["archs"]["darwin-arm64"]["binary"]["name"] + "-" + m["version"])' \
+    "$ROOT_DIR/backend/src/notisbook/notislake/storage_manifest.json" 2>/dev/null)" || storage_info=""
+  read -r storage_tarball storage_installed_name <<<"$storage_info"
+  if [[ -n "$storage_tarball" ]]; then
+    if [[ "$skip_build" -eq 0 && ! -f "$DEV_DIST_DIR/$storage_tarball" \
+      && ! -e "${NOTISBOOK_HOME:-$HOME/.notisbook}/storage/bin/$storage_installed_name" ]]; then
+      echo "Notisbook: gerando o pacote do storage ($storage_tarball)…" >&2
+      uv run --project "$ROOT_DIR/backend" python "$ROOT_DIR/scripts/build_storage.py" \
+        --out "$DEV_DIST_DIR" --verify-manifest >&2 \
+        || echo "Aviso: não foi possível gerar $storage_tarball em $DEV_DIST_DIR; seguindo (o backend usa o storage já instalado, se houver)." >&2
+    fi
+    if [[ -f "$DEV_DIST_DIR/$storage_tarball" ]]; then STORAGE_DIST_DIR="$DEV_DIST_DIR"; fi
+  fi
+fi
+if [[ -n "$STORAGE_DIST_DIR" ]]; then
+  export NOTISBOOK_STORAGE_DIST="$STORAGE_DIST_DIR"
+  export NOTISBOOK_MINIO_DIST="$STORAGE_DIST_DIR"
+fi
+
 if [[ "$skip_seed" -eq 0 ]]; then
   # O app repete o aviso de pasta salva recusada ao subir; o seed o suprime para sair uma vez só.
   NOTISBOOK_SEED_QUIET_ROOT_WARNING=1 uv run --project "$ROOT_DIR/backend" notisbook --seed-samples --if-missing </dev/null || {

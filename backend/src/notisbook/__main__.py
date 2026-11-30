@@ -157,12 +157,8 @@ def _check_storage() -> int:
                 timeout=CHECK_STORAGE_TIMEOUT_S,
                 check=False,
             )
-    except binary.BinaryNotInstalledError:
-        print(
-            f"Notisbook: storage check failed: package not found; {binary.DIST_ENV} is unset or points to a missing "
-            f"path, and the default directory {binary.default_dist_dir()} does not exist.",
-            file=sys.stderr,
-        )
+    except binary.BinaryNotInstalledError as exc:
+        print(f"Notisbook: storage check failed: package not found ({exc}).", file=sys.stderr)
         return 1
     except binary.BinaryIntegrityError:
         print("Notisbook: storage check failed: the package does not match the checksums in the manifest.", file=sys.stderr)

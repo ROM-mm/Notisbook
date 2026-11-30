@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -103,30 +104,31 @@ def make_tarball(dest: Path, members: list[tuple[str, bytes, int]]) -> None:
         gz.write(raw.getvalue())
 
 
-def package(profile, out: Path, work: Path) -> dict:
+def package(profile, out: Path, work: Path) -> tuple[dict, Path, Path]:
+    """Gera o tarball em `out/.<nome>.tmp`; devolve (manifesto, temporário, nome final). Quem chama o promove."""
     zip_path = work / "upstream.zip"
     download(profile.upstream_zip_url, zip_path, profile.upstream_zip_sha256)
     binary = extract_binary(zip_path, profile.binary_name)
     name = f"notisbook-storage-{profile.version}-{ARCH}.tar.gz"
+    tmp = out / f".{name}.tmp"
     make_tarball(
-        out / name,
+        tmp,
         [
             (profile.binary_name, binary, 0o755),
             ("SOURCE.txt", source_text(profile).encode(), 0o644),
         ],
     )
-    print(f"gerado {out / name}", flush=True)
     return {
         "schema": 2,
         "version": profile.version,
         "archs": {
             ARCH: {
                 "tarball": name,
-                "sha256": sha256_of((out / name).read_bytes()),
+                "sha256": sha256_of(tmp.read_bytes()),
                 "binary": {"name": profile.binary_name, "sha256": sha256_of(binary)},
             }
         },
-    }
+    }, tmp, out / name
 
 
 def write_manifest(manifest: dict) -> None:
@@ -136,15 +138,23 @@ def write_manifest(manifest: dict) -> None:
     print(f"manifesto gravado em {MANIFEST}", flush=True)
 
 
-def verify_manifest(manifest: dict, out: Path) -> None:
-    """Confere o tarball gerado contra o manifesto versionado; diverge → apaga o tarball e falha."""
+def verify_manifest(manifest: dict) -> None:
+    """Confere o tarball gerado contra o manifesto versionado; diverge → falha com o diagnóstico."""
     committed = json.loads(MANIFEST.read_text())
     if manifest == committed:
         print("tarball confere com o manifesto versionado", flush=True)
         return
-    for entry in manifest["archs"].values():
-        (out / entry["tarball"]).unlink(missing_ok=True)
-    raise BuildError("tarball gerado diverge de storage_manifest.json; o manifesto não foi alterado")
+    got = manifest["archs"][ARCH]
+    want = committed.get("archs", {}).get(ARCH, {})
+    binary_ok = got["binary"]["sha256"] == want.get("binary", {}).get("sha256")
+    raise BuildError(
+        "tarball gerado diverge de storage_manifest.json; o manifesto não foi alterado.\n"
+        f"  sha256 do tarball esperado: {want.get('sha256')}\n"
+        f"  sha256 do tarball obtido:   {got['sha256']}\n"
+        f"  sha256 do binário {'confere' if binary_ok else 'também diverge'} com o manifesto\n"
+        f"  zlib em uso: {zlib.ZLIB_RUNTIME_VERSION} (o sha do tarball comprimido depende da build da zlib)\n"
+        "  Gere o pacote com a zlib do manifesto ou aponte NOTISBOOK_STORAGE_DIST para um tarball já validado."
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -158,17 +168,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    staged: Path | None = None
     try:
         profile = load_profile()
         with tempfile.TemporaryDirectory(prefix="notisbook-storage-build-") as tmp:
-            manifest = package(profile, out, Path(tmp))
+            manifest, staged, final = package(profile, out, Path(tmp))
         if args.verify_manifest:
-            verify_manifest(manifest, out)
-        else:
+            verify_manifest(manifest)
+        os.replace(staged, final)
+        staged = None
+        print(f"gerado {final}", flush=True)
+        if not args.verify_manifest:
             write_manifest(manifest)
     except (BuildError, OSError, ValueError) as exc:
         print(f"erro: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     return 0
 
 
