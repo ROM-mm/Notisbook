@@ -1,0 +1,156 @@
+"""Reempacota o binário oficial do storage em tarball reprodutível e grava o manifesto.
+
+Uso: python3 scripts/build_storage.py --out <diretório>
+Baixa o ZIP upstream fixado no perfil do motor, confere o sha256 e gera
+`notisbook-storage-<versão>-darwin-arm64.tar.gz` (mtime/ordem/owner fixos, gzip sem timestamp).
+Grava `backend/src/notisbook/notislake/storage_manifest.json`; duas execuções dão o mesmo manifesto.
+Não compila nada e não usa contêineres.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+NOTISLAKE = ROOT / "backend" / "src" / "notisbook" / "notislake"
+MANIFEST = NOTISLAKE / "storage_manifest.json"
+ARCH = "darwin-arm64"
+TIMEOUT_S = 60
+_CHUNK = 1024 * 1024
+# Folga sobre os ~260 MB do binário; barra ZIP que declara tamanho absurdo.
+_MAX_BINARY_BYTES = 1024 * 1024 * 1024
+
+
+class BuildError(RuntimeError):
+    """Falha numa etapa do build do pacote de storage."""
+
+
+def load_profile():
+    """Importa o perfil por caminho: o script não depende do pacote instalado."""
+    spec = importlib.util.spec_from_file_location("storage_engine_profile", NOTISLAKE / "storage_engine.py")
+    if spec is None or spec.loader is None:
+        raise BuildError("perfil do motor não encontrado")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.PROFILE
+
+
+def sha256_of(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def download(url: str, dest: Path, expected_sha: str) -> None:
+    """Baixa para `dest` e só aceita se o sha256 bater com o fixado."""
+    print(f"baixando {url}", flush=True)
+    digest = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(url, timeout=TIMEOUT_S) as resp, dest.open("wb") as out:  # noqa: S310
+            while chunk := resp.read(_CHUNK):
+                digest.update(chunk)
+                out.write(chunk)
+    except OSError as exc:
+        raise BuildError(f"download falhou: {exc}") from exc
+    if digest.hexdigest() != expected_sha:
+        raise BuildError(f"sha256 do ZIP diverge do fixado ({digest.hexdigest()} != {expected_sha})")
+
+
+def extract_binary(zip_path: Path, name: str) -> bytes:
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            info = zf.getinfo(name)
+            if info.file_size > _MAX_BINARY_BYTES:
+                raise BuildError(f"'{name}' grande demais no ZIP")
+            return zf.read(info)
+    except (KeyError, zipfile.BadZipFile) as exc:
+        raise BuildError(f"ZIP sem o binário '{name}' ou inválido: {exc}") from exc
+
+
+def source_text(profile) -> str:
+    return (
+        "Binário upstream oficial reempacotado sem modificação.\n"
+        f"versão: {profile.version}\n"
+        f"origem: {profile.upstream_zip_url}\n"
+        f"zip sha256: {profile.upstream_zip_sha256}\n"
+        f"fonte: {profile.upstream_source_url}\n"
+    )
+
+
+def make_tarball(dest: Path, members: list[tuple[str, bytes, int]]) -> None:
+    """Escreve o tar.gz de forma determinística (mtime/uid/gid/owner fixos, ordem fixa)."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, data, mode in members:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), mode, 0
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            tar.addfile(info, io.BytesIO(data))
+    with dest.open("wb") as fh, gzip.GzipFile(fileobj=fh, mode="wb", mtime=0, compresslevel=9) as gz:
+        gz.write(raw.getvalue())
+
+
+def package(profile, out: Path, work: Path) -> dict:
+    zip_path = work / "upstream.zip"
+    download(profile.upstream_zip_url, zip_path, profile.upstream_zip_sha256)
+    binary = extract_binary(zip_path, profile.binary_name)
+    name = f"notisbook-storage-{profile.version}-{ARCH}.tar.gz"
+    make_tarball(
+        out / name,
+        [
+            (profile.binary_name, binary, 0o755),
+            ("SOURCE.txt", source_text(profile).encode(), 0o644),
+        ],
+    )
+    print(f"gerado {out / name}", flush=True)
+    return {
+        "schema": 2,
+        "version": profile.version,
+        "archs": {
+            ARCH: {
+                "tarball": name,
+                "sha256": sha256_of((out / name).read_bytes()),
+                "binary": {"name": profile.binary_name, "sha256": sha256_of(binary)},
+            }
+        },
+    }
+
+
+def write_manifest(manifest: dict) -> None:
+    tmp = MANIFEST.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, MANIFEST)
+    print(f"manifesto gravado em {MANIFEST}", flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--out", type=Path, required=True, help="diretório do tarball")
+    args = parser.parse_args(argv)
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        profile = load_profile()
+        with tempfile.TemporaryDirectory(prefix="notisbook-storage-build-") as tmp:
+            manifest = package(profile, out, Path(tmp))
+        write_manifest(manifest)
+    except BuildError as exc:
+        print(f"erro: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,12 +11,7 @@
       "tarball": "notislake-minio-RELEASE.2025-10-15T17-29-55Z-darwin-arm64.tar.gz"
     }
   },
-  "commits": {
-    "mc": "7394ce0dd2a80935aded936b09fa12cbb3cb8096",
-    "minio": "9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a"
-  },
-  "mc_tag": "RELEASE.2025-08-13T08-35-41Z",
-  "mc_version": "2025-08-13T08-35-41Z",
+  "release": "v0.16.0",
   "schema": 1,
   "tag": "RELEASE.2025-10-15T17-29-55Z",
   "version": "2025-10-15T17-29-55Z"
