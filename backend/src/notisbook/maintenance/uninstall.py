@@ -17,7 +17,12 @@ from ..api import lifecycle
 from ..config import default_home
 from ..notislake import binary
 from ..notislake.paths import StoragePaths, legacy_credentials, legacy_lock, legacy_root
-from ..notislake.supervisor import HomeLock, LockBusyError, acquire_flock, acquire_home_lock
+from ..notislake.supervisor import (
+    HomeLock,
+    LockBusyError,
+    acquire_flock,
+    acquire_home_lock,
+)
 from ..runtimes.docker import catalog as docker_catalog
 from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_kernelspec
@@ -48,6 +53,7 @@ KEEP_NAMES = (
     _REL.migration.as_posix(),
     _REL.backup.as_posix(),
     (_LEGACY_REL / "data").as_posix(),
+    (_LEGACY_REL / "bin").as_posix(),
     legacy_credentials(Path()).as_posix(),
     "catalog.db",
     "catalog.db-wal",
@@ -115,7 +121,7 @@ def _remove_paths(home: Path) -> list[Path]:
     if _home_skip_reason(home) is not None:
         return []
     storage, legacy = StoragePaths.for_home(home), legacy_root(home)
-    candidates = [home / spark_kernelspec.ENVS_DIR, spark_kernelspec.kernels_dir(home), home / JARS_DIR, *sorted(home.glob(LEGACY_ENV_GLOB)), storage.bin, storage.logs, legacy / "bin", legacy / "logs"]
+    candidates = [home / spark_kernelspec.ENVS_DIR, spark_kernelspec.kernels_dir(home), home / JARS_DIR, *sorted(home.glob(LEGACY_ENV_GLOB)), storage.bin, storage.logs, legacy / "logs"]
     candidates += [home / lifecycle.RUN_DIR, *_lock_dirs(home)]
     return [p for p in candidates if p.exists() or p.is_symlink()]
 
