@@ -217,7 +217,7 @@ const SPARK_EXTRA_TYPES = new Set(["bigint", "tinyint", "string", "long", "short
  * Palavras do Spark/Delta que o StandardSQL não lista em `keywords` (chegam como `Identifier`) e
  * que não servem de nome de coluna/tabela na prática: sempre keyword.
  */
-const SPARK_EXTRA_KEYWORDS = new Set(["merge", "options", "overwrite", "partitioned", "serdeproperties", "tblproperties", "zorder"]);
+const SPARK_EXTRA_KEYWORDS = new Set(["merge", "overwrite", "partitioned", "serdeproperties", "tblproperties", "zorder"]);
 /**
  * Palavras de cláusula do Spark que chegam como `Identifier`: sempre keyword, nunca função
  * (`PIVOT (`, `OVER (`, `TABLESAMPLE (`).
@@ -417,9 +417,9 @@ function isKeyword(doc: Text, node: SyntaxNode | undefined, pattern: RegExp): bo
 /**
  * `Identifier` do índice `i` que deve sair com a cor de keyword: palavras do Spark inequívocas e
  * de cláusula sempre; as ambíguas só no contexto — `MATCHED` após WHEN/NOT, `LOCATION` seguido de
- * string, `DELTA`/`PARQUET` após USING/TO (formato), `OPTIMIZE`/`VACUUM` abrindo o statement,
- * `CLUSTER`/`DISTRIBUTE`/`SORT` seguidas de BY, `VERSION` seguida de AS OF e `RETAIN` seguida
- * de número (`VACUUM t RETAIN 168 HOURS`).
+ * string, `OPTIONS` seguido de `(`, `DELTA`/`PARQUET` após USING/TO (formato), `OPTIMIZE`/`VACUUM`
+ * abrindo o statement, `CLUSTER`/`DISTRIBUTE`/`SORT` seguidas de BY, `VERSION` seguida de AS OF e
+ * `RETAIN` seguida de número (`VACUUM t RETAIN 168 HOURS`).
  */
 function contextKeyword(doc: Text, tokens: SyntaxNode[], i: number): boolean {
   const tok = tokens[i];
@@ -436,6 +436,7 @@ function contextKeyword(doc: Text, tokens: SyntaxNode[], i: number): boolean {
   if (word === "retain") return next?.name === "Number";
   if (word === "matched") return isKeyword(doc, prev, /^(when|not)$/i);
   if (word === "location") return next?.name === "String";
+  if (word === "options") return next?.name === "(";
   if (SPARK_FORMATS.test(word)) return isKeyword(doc, prev, /^(using|to)$/i);
   return i === 0 && DELTA_STATEMENT.test(word);
 }
@@ -471,17 +472,13 @@ function columnListNames(doc: Text, tokens: SyntaxNode[]): Set<number> {
 }
 
 /**
- * Papéis SQL por statement. Tabela, alias, coluna e qualificador ficam neutros (tag `name`).
- * "Chamada" = nome seguido de `(` fora de posição de lista de colunas (ver `columnListNames`).
- * - `Keyword`: MAP sem `(` = tipo; função reconhecida (COUNT, CAST, MAP…) = função se chamada,
- *   e as invocáveis sem parênteses (CURRENT_DATE) sempre.
- * - `Identifier`: palavra do Spark/Delta fora da lista do lang-sql = keyword (as ambíguas só no
- *   contexto, ver `contextKeyword`), assim como o formato após `USING` no DDL (`USING csv`);
- *   tipo do Spark fora da lista sem `(` = tipo (`struct<…>`); chamada ou função invocável sem
- *   parênteses = função.
- * - `QuotedIdentifier` (`` `col` ``, solto ou segmento de `a.b`), cuja tag é `special(string)`,
- *   recebe a marca neutra para não sair com a cor de string.
- * NULL/TRUE/FALSE já chegam como `Null`/`Bool` (cor de constante pela tag).
+ * Papéis SQL por statement; tabela, alias, coluna e qualificador ficam neutros (tag `name`).
+ * "Chamada" = nome seguido de `(` fora de lista de colunas (ver `columnListNames`).
+ * - `Keyword`: MAP sem `(` = tipo; função reconhecida (COUNT, CAST, MAP…) = função se chamada;
+ *   invocável sem parênteses (CURRENT_DATE) sempre.
+ * - `Identifier`: palavra do Spark/Delta = keyword (ambíguas só no contexto, ver `contextKeyword`),
+ *   e o formato após `USING` no DDL; tipo do Spark sem `(` = tipo; chamada ou invocável = função.
+ * - `QuotedIdentifier` (`` `col` ``, solto ou em `a.b`) recebe a marca neutra, não a de string.
  */
 function sqlStatementRoles(statement: SyntaxNode, doc: Text, add: MarkSink): void {
   const tokens = statementTokens(statement, []);

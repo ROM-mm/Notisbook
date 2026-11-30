@@ -42,10 +42,11 @@ class BuildError(RuntimeError):
 
 
 def load_profile() -> SimpleNamespace:
-    """Lê versão e dados do motor do manifesto; o script não depende do pacote instalado."""
+    """Lê versão e dados do motor do manifesto (bloco bruto em `.engine`); não depende do pacote instalado."""
     try:
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-        return SimpleNamespace(version=manifest["version"], **manifest["engine"])
+        engine = manifest["engine"]
+        return SimpleNamespace(version=manifest["version"], engine=engine, **engine)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise BuildError(f"bloco 'engine' do manifesto ilegível: {exc!r}") from exc
 
@@ -117,14 +118,18 @@ def package(profile, engine: dict, out: Path, work: Path) -> tuple[dict, Path, P
     binary = extract_binary(zip_path, profile.binary_name)
     name = f"notisbook-storage-{profile.version}-{ARCH}.tar.gz"
     tmp = out / f".{name}.tmp"
-    make_tarball(
-        tmp,
-        [
-            (profile.binary_name, binary, 0o755),
-            ("SOURCE.txt", source_text(profile).encode(), 0o644),
-        ],
-        header_name=name,
-    )
+    try:
+        make_tarball(
+            tmp,
+            [
+                (profile.binary_name, binary, 0o755),
+                ("SOURCE.txt", source_text(profile).encode(), 0o644),
+            ],
+            header_name=name,
+        )
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return {
         "schema": SCHEMA,
         "engine": engine,
@@ -180,9 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     staged: Path | None = None
     try:
         profile = load_profile()
-        engine = json.loads(MANIFEST.read_text(encoding="utf-8"))["engine"]
         with tempfile.TemporaryDirectory(prefix="notisbook-storage-build-") as tmp:
-            manifest, staged, final = package(profile, engine, out, Path(tmp))
+            manifest, staged, final = package(profile, profile.engine, out, Path(tmp))
         if args.verify_manifest:
             verify_manifest(manifest)
         os.replace(staged, final)

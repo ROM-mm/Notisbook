@@ -43,7 +43,7 @@ class BinaryError(Exception):
 
 
 class BinaryNotInstalledError(BinaryError):
-    """Pacote não encontrado: `$NOTISBOOK_STORAGE_DIST` inexistente ou diretório padrão ausente."""
+    """Pacote não encontrado: `$NOTISBOOK_STORAGE_DIST` inexistente, diretório padrão ausente ou sem o tarball do manifesto."""
 
 
 class BinaryIntegrityError(BinaryError):

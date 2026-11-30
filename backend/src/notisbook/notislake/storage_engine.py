@@ -4,6 +4,8 @@ Os fatos do motor (binário, URLs upstream, variáveis de ambiente, console) viv
 de `storage_manifest.json`; este módulo só define o tipo e monta `PROFILE` a partir dele.
 Trocar de motor é editar o bloco `engine` e regenerar o pacote com `scripts/build_storage.py`,
 que preserva o bloco. O restante do código fala só em "storage".
+Versão fixa: o motor não suporta rollback e só certifica upgrade de versões adjacentes,
+então cada atualização é tratada como migração.
 """
 
 from __future__ import annotations
@@ -58,6 +60,4 @@ def load_profile(path: Path = MANIFEST_PATH) -> EngineProfile:
         raise ValueError(f"perfil do motor inválido em {path}: {exc!r}") from exc
 
 
-# Versão fixa: o motor não suporta rollback e só certifica upgrade de versões adjacentes,
-# então cada atualização é tratada como migração.
 PROFILE = load_profile()

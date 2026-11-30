@@ -85,7 +85,7 @@ _AUTH_CODES = frozenset(
 )
 _REDIRECT_CODES = frozenset({"PermanentRedirect", "TemporaryRedirect", "Redirect"})
 _BUCKET_MISSING_CODES = frozenset({"NoSuchBucket", "404"})
-# Alguns motores S3 respondem 501 NotImplemented a um ContinuationToken que ele não reconhece.
+# Alguns motores S3 respondem 501 NotImplemented a um ContinuationToken que não reconhecem.
 _TOKEN_CODES = frozenset({"InvalidArgument", "InvalidContinuationToken", "NotImplemented"})
 _TOKEN_STATUSES = frozenset({400, 501})
 _OBJECT_MISSING_CODES = frozenset({"NoSuchKey"})

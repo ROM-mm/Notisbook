@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ..config import default_home, default_pypi_url
 from ..jobs import JobRegistry
-from ..notislake.supervisor import LockBusyError, acquire_home_lock, lock_path
+from ..notislake.supervisor import HomeLock, LockBusyError, acquire_home_lock, lock_path
 from ..runtimes.defaults import DEFAULT_DUCKDB_VERSION, DEFAULT_SPARK_VERSION
 from ..runtimes.duckdb.installer import DuckDBInstaller, UnknownVersion
 from ..runtimes.duckdb.manifest import ManifestError
@@ -77,7 +77,7 @@ async def _install_all(home: Path) -> int:
     return 1 if any(r is False for r in results) else 0
 
 
-def _take_lock(home: Path):
+def _take_lock(home: Path) -> HomeLock:
     """Flock do home sem bloquear (o mesmo do app); cria `storage/run`, que `ensure_home` não cria."""
     lock_path(home).parent.mkdir(parents=True, exist_ok=True, mode=LOCK_DIR_MODE)
     return acquire_home_lock(home)

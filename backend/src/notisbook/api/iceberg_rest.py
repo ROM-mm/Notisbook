@@ -931,11 +931,15 @@ def _commit_table(
                 raise IcebergError(409, "CommitFailedException", f"Requisito não atendido: {requirement.type}") from None
         if base is not None:  # a pasta antiga deixaria de ser protegida no purge e os write.*.path gravados não seriam reavaliados
             for update in updates:
-                if isinstance(update, SetLocationUpdate) and update.location.rstrip("/") != base.location.rstrip("/"):
+                if isinstance(update, SetLocationUpdate) and locations.canonical(update.location).rstrip("/") != locations.canonical(base.location).rstrip("/"):
                     raise _bad_request("Alterar a location de uma tabela existente não é suportado")
+        applied = [  # metadata guarda a forma interna (`s3a://`), mesmo que o cliente envie `s3://`
+            u.model_copy(update={"location": locations.canonical(u.location)}) if isinstance(u, SetLocationUpdate) else u
+            for u in updates
+        ]
         try:
             new = update_table_metadata(
-                base or _empty_metadata(), updates, enforce_validation=base is None, metadata_location=location or None
+                base or _empty_metadata(), applied, enforce_validation=base is None, metadata_location=location or None
             )
         except Exception as exc:  # noqa: BLE001 - o pyiceberg levanta ValueError, ValidationError e exceções próprias
             log.info("atualização de metadata recusada: %s", type(exc).__name__)

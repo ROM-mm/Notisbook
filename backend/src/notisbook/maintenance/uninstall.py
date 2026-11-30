@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..api import lifecycle
-from ..config import default_home, default_root
+from ..config import default_home
 from ..notislake import binary
 from ..notislake.paths import StoragePaths
 from ..notislake.supervisor import (
@@ -152,13 +152,13 @@ def _mounted_from(info: ContainerInfo, home: Path) -> bool:
     """O container foi criado a partir desta pasta de dados.
 
     Vale a label `notisbook.home` (containers novos, mesmo com a raiz dos notebooks fora da pasta de dados) ou, nos
-    criados antes dela, a montagem exata de `<home>/notebooks` ou do `<home>/warehouse` legado.
+    criados antes dela, a montagem exata do `<home>/warehouse` legado.
     """
     labeled = info.labels.get(HOME_LABEL)
     if labeled is not None:
         return _same_path(labeled, home)
-    specific = (default_root(home), home / LEGACY_WAREHOUSE_DIR)
-    return any(_same_path(mount, path) for mount in info.mounts for path in specific)
+    legacy = home / LEGACY_WAREHOUSE_DIR
+    return any(_same_path(mount, legacy) for mount in info.mounts)
 
 
 def _assess_container(home: Path) -> str:

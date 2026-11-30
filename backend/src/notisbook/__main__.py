@@ -64,7 +64,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="install the bundled storage into a temporary home, verify it and exit (starts no server)",
     )
-    parser.add_argument("--check-notislake", dest="check_storage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--stop-running",
         action="store_true",
@@ -158,7 +157,7 @@ def _check_storage() -> int:
                 check=False,
             )
     except binary.BinaryNotInstalledError as exc:
-        print(f"Notisbook: storage check failed: package not found ({exc}).", file=sys.stderr)
+        print(f"Notisbook: storage check failed: {exc}.", file=sys.stderr)
         return 1
     except binary.BinaryIntegrityError:
         print("Notisbook: storage check failed: the package does not match the checksums in the manifest.", file=sys.stderr)
