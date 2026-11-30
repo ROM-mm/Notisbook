@@ -4,6 +4,7 @@ Uso: python3 scripts/build_storage.py --out <diretório>
 Baixa o ZIP upstream fixado no perfil do motor, confere o sha256 e gera
 `notisbook-storage-<versão>-darwin-arm64.tar.gz` (mtime/ordem/owner fixos, gzip sem timestamp).
 Grava `backend/src/notisbook/notislake/storage_manifest.json`; duas execuções dão o mesmo manifesto.
+Com `--verify-manifest` não grava: confere o tarball gerado contra o manifesto versionado.
 Não compila nada e não usa contêineres.
 """
 
@@ -135,9 +136,25 @@ def write_manifest(manifest: dict) -> None:
     print(f"manifesto gravado em {MANIFEST}", flush=True)
 
 
+def verify_manifest(manifest: dict, out: Path) -> None:
+    """Confere o tarball gerado contra o manifesto versionado; diverge → apaga o tarball e falha."""
+    committed = json.loads(MANIFEST.read_text())
+    if manifest == committed:
+        print("tarball confere com o manifesto versionado", flush=True)
+        return
+    for entry in manifest["archs"].values():
+        (out / entry["tarball"]).unlink(missing_ok=True)
+    raise BuildError("tarball gerado diverge de storage_manifest.json; o manifesto não foi alterado")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, required=True, help="diretório do tarball")
+    parser.add_argument(
+        "--verify-manifest",
+        action="store_true",
+        help="não grava o manifesto: falha se o tarball gerado divergir do versionado",
+    )
     args = parser.parse_args(argv)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -145,8 +162,11 @@ def main(argv: list[str] | None = None) -> int:
         profile = load_profile()
         with tempfile.TemporaryDirectory(prefix="notisbook-storage-build-") as tmp:
             manifest = package(profile, out, Path(tmp))
-        write_manifest(manifest)
-    except BuildError as exc:
+        if args.verify_manifest:
+            verify_manifest(manifest, out)
+        else:
+            write_manifest(manifest)
+    except (BuildError, OSError, ValueError) as exc:
         print(f"erro: {exc}", file=sys.stderr)
         return 1
     return 0

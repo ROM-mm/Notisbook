@@ -61,8 +61,22 @@ fi
 # O backend aceita um diretório e escolhe o tarball da arquitetura pelo manifesto; o valor do operador prevalece.
 # NOTISBOOK_MINIO_DIST é alias de compatibilidade de NOTISBOOK_STORAGE_DIST e segue o mesmo valor.
 STORAGE_DIST_DIR="${NOTISBOOK_STORAGE_DIST:-${NOTISBOOK_MINIO_DIST:-}}"
-if [[ -z "$STORAGE_DIST_DIR" && -d "$ROOT_DIR/backend/dist/notislake" ]]; then
+if [[ -z "$STORAGE_DIST_DIR" ]]; then
   STORAGE_DIST_DIR="$ROOT_DIR/backend/dist/notislake"
+fi
+# Pasta padrão de desenvolvimento: garante o tarball exato do manifesto. `--verify-manifest` não reescreve o
+# manifesto e o build não apaga outros arquivos da pasta (ex.: pacote legado usado pela migração).
+if [[ -n "$STORAGE_DIST_DIR" && "$STORAGE_DIST_DIR" == "$ROOT_DIR/backend/dist/notislake" ]]; then
+  storage_tarball="$(uv run --project "$ROOT_DIR/backend" python -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["archs"]["darwin-arm64"]["tarball"])' \
+    "$ROOT_DIR/backend/src/notisbook/notislake/storage_manifest.json")" || storage_tarball=""
+  if [[ -n "$storage_tarball" && ! -f "$STORAGE_DIST_DIR/$storage_tarball" ]]; then
+    echo "Notisbook: gerando o pacote do storage ($storage_tarball)…" >&2
+    uv run --project "$ROOT_DIR/backend" python "$ROOT_DIR/scripts/build_storage.py" \
+      --out "$STORAGE_DIST_DIR" --verify-manifest >&2 || {
+      echo "Erro: não foi possível gerar $storage_tarball em $STORAGE_DIST_DIR (veja a mensagem acima)." >&2
+      exit 1
+    }
+  fi
 fi
 if [[ -n "$STORAGE_DIST_DIR" ]]; then
   export NOTISBOOK_STORAGE_DIST="$STORAGE_DIST_DIR"

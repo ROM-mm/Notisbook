@@ -324,6 +324,10 @@ def install(home: Path | None = None) -> InstalledStorage:
             _expect(digest, entry["sha256"], f"tarball {tarball.name}")
             staged = _stage_from_tarball(tarball, bin_dir, entry, [name])
         else:
+            if dist.is_dir() and not (dist / name).exists():
+                raise BinaryNotInstalledError(
+                    f"pacote do storage ausente: esperado {entry['tarball']} em {dist}"
+                )
             staged = _stage_from_directory(dist, bin_dir, entry, [name])
         try:
             _guard_write(bin_dir, os.replace, staged[name], target)
