@@ -84,7 +84,7 @@ is_known_passthrough_option() {
 
 # Primeira vez (pasta de notebooks ativa inexistente): copia os exemplos. Não semeia com --root do operador
 # (a pasta é dele) nem quando o app não sobe ou o comando é de manutenção: -h/--help, --version, --stop-running,
-# --check-notislake, --runtimes-summary, --install-default-runtimes, --seed-samples e os subcomandos `update`/`uninstall`
+# --check-storage, --runtimes-summary, --install-default-runtimes, --seed-samples e os subcomandos `update`/`uninstall`
 # (só o primeiro posicional; o valor de --port não conta) e opção `--*` desconhecida (o argparse vai falhar).
 # Falha só avisa; o app sobe mesmo assim.
 skip_seed=0
@@ -96,7 +96,7 @@ for a in ${args[@]+"${args[@]}"}; do
     [[ "$a" == --* ]] && name="${a%%=*}" || name="$a"
     if [[ "$name" == "-h" ]] || is_long_option "$name" --help 3 || is_long_option "$name" --version 3 \
       || is_long_option "$name" --stop-running 4 || is_long_option "$name" --root 4 \
-      || is_long_option "$name" --check-notislake 3 || is_long_option "$name" --runtimes-summary 4 \
+      || is_long_option "$name" --check-storage 3 || is_long_option "$name" --runtimes-summary 4 \
       || is_long_option "$name" --install-default-runtimes 4 || is_long_option "$name" --seed-samples 4; then
       skip_seed=1
     elif [[ "$name" == --* && "$name" != "--" ]] && ! is_known_passthrough_option "$name"; then

@@ -80,7 +80,7 @@ _AUTH_CODES = frozenset(
 )
 _REDIRECT_CODES = frozenset({"PermanentRedirect", "TemporaryRedirect", "Redirect"})
 _BUCKET_MISSING_CODES = frozenset({"NoSuchBucket", "404"})
-# O MinIO responde 501 NotImplemented a um ContinuationToken que ele não reconhece.
+# Alguns motores S3 respondem 501 NotImplemented a um ContinuationToken que ele não reconhece.
 _TOKEN_CODES = frozenset({"InvalidArgument", "InvalidContinuationToken", "NotImplemented"})
 _TOKEN_STATUSES = frozenset({400, 501})
 _OBJECT_MISSING_CODES = frozenset({"NoSuchKey"})
@@ -95,7 +95,7 @@ _NO_FALLBACK = frozenset({AUTH_FAILED, UNREACHABLE, TIMEOUT, REDIRECT_REFUSED, B
 
 
 class Unavailable(Exception):
-    """Sem conexão utilizável: sem configuração manual e o MinIO local não está em `running`."""
+    """Sem conexão utilizável: sem configuração manual e o storage local não está em `running`."""
 
 
 class ObjectStoreError(Exception):
@@ -145,7 +145,7 @@ class _Supervisor(Protocol):
 
 
 def resolve(home: Path, supervisor: _Supervisor) -> Connection:
-    """Manual válido → manual; manual inválido → `ConfigInvalid`; sem arquivo → MinIO local ou `Unavailable`."""
+    """Manual válido → manual; manual inválido → `ConfigInvalid`; sem arquivo → storage local ou `Unavailable`."""
     manual = settings_store.load(home)
     if manual is not None:
         return Connection(
@@ -159,7 +159,7 @@ def resolve(home: Path, supervisor: _Supervisor) -> Connection:
         )
     local = supervisor.connection()
     if local is None:
-        raise Unavailable("MinIO local indisponível")
+        raise Unavailable("storage local indisponível")
     return Connection(
         source="automatic",
         endpoint=local.endpoint,
@@ -433,7 +433,7 @@ def delete_keys(connection: Connection, bucket: str, keys: list[str]) -> int:
 
 
 def delete_bucket(connection: Connection, bucket: str) -> None:
-    """Remove `bucket` vazio, sem `x-minio-force-delete`.
+    """Remove `bucket` vazio, sem forçar a remoção de objetos.
 
     Bucket com objetos levanta `ObjectStoreError(BUCKET_NOT_EMPTY)`; inexistente, `BUCKET_MISSING`.
     """

@@ -1,1 +1,1 @@
-"""notislake: armazenamento S3 local (MinIO) do Notisbook."""
+"""notislake: armazenamento S3 local (storage) do Notisbook."""

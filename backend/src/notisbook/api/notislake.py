@@ -1,7 +1,7 @@
-"""API `/api/notislake`: estado do MinIO local, configuração S3 manual, buckets, listagem e teste de conexão.
+"""API `/api/notislake`: estado do storage local, configuração S3 manual, buckets, listagem e teste de conexão.
 
 O segredo da config manual nunca sai daqui (só `has_secret`); a única exceção deliberada é
-`GET /local/credentials`, que devolve a credencial do MinIO local sob demanda para cópia. Nenhuma
+`GET /local/credentials`, que devolve a credencial do storage local sob demanda para cópia. Nenhuma
 resposta ecoa valor de entrada. Falha do destino S3 vira 502/504/400, nunca 401/403: o frontend trata 401 como sessão inválida.
 """
 
@@ -28,6 +28,7 @@ from ..notislake.bootstrap import BUCKET, PREFIXES
 from ..notislake.objectstore import Connection, ObjectStoreError, Unavailable
 from ..notislake.locations import MANAGED_BUCKET, bucket_of, canonical, overlaps, valid_bucket_name
 from ..notislake.ports import LOOPBACK
+from ..notislake.storage_engine import PROFILE
 from ..notislake.settings_store import ConfigInvalid, ManualConfig
 from ..notislake.supervisor import LocalConnection, NotislakeSupervisor
 from ..security import require_token, require_trusted_host
@@ -78,7 +79,7 @@ router = APIRouter(
 
 
 class _NoSupervisor:
-    """Substituto quando o app sobe sem supervisor (ex.: harness): nunca há MinIO local."""
+    """Substituto quando o app sobe sem supervisor (ex.: harness): nunca há storage local."""
 
     def connection(self) -> None:
         return None
@@ -170,7 +171,7 @@ def _resolve(request: Request) -> Connection:
     except ConfigInvalid:
         raise _config_invalid() from None
     except Unavailable:
-        raise _error(503, "notislake_unavailable", "O MinIO local não está em execução.") from None
+        raise _error(503, "notislake_unavailable", "O storage local não está em execução.") from None
 
 
 def _draft_connection(request: Request, body: ConfigBody) -> tuple[ManualConfig, Connection]:
@@ -217,7 +218,7 @@ def _local_view(request: Request) -> dict[str, Any] | None:
         "restarts": snap.restarts,
         "api_port": snap.api_port,
         "console_port": snap.console_port,
-        "console_url": f"http://{LOOPBACK}:{snap.console_port}" if snap.console_port else None,
+        "console_url": f"http://{LOOPBACK}:{snap.console_port}{PROFILE.console_path}" if snap.console_port else None,
         "error": {"code": snap.error.code, "message": snap.error.message} if snap.error else None,
     }
 
@@ -231,7 +232,7 @@ def get_status(request: Request) -> dict[str, Any]:
 def retry(request: Request) -> dict[str, Any]:
     supervisor = _supervisor(request)
     if supervisor is None or not supervisor.retry():
-        raise _error(409, "not_failed", "O MinIO local só pode ser retomado quando está em falha.")
+        raise _error(409, "not_failed", "O storage local só pode ser retomado quando está em falha.")
     return {"state": supervisor.snapshot().state.value}
 
 
@@ -239,7 +240,7 @@ def retry(request: Request) -> dict[str, Any]:
 def get_local_credentials(request: Request) -> dict[str, str]:
     connection = _local_connection(request)
     if connection is None:
-        raise _error(409, "not_running", "O MinIO local não está em execução.")
+        raise _error(409, "not_running", "O storage local não está em execução.")
     return {"user": connection.access_key, "password": connection.secret_key}
 
 
@@ -361,10 +362,10 @@ def _bucket_upstream(exc: ObjectStoreError) -> HTTPException:
 
 
 def _local_connection_for_write(request: Request) -> Connection:
-    """Conexão do MinIO local; modo manual (S3 externo) não cria nem exclui."""
+    """Conexão do storage local; modo manual (S3 externo) não cria nem exclui."""
     connection = _resolve(request)
     if connection.source == "manual":
-        raise _error(409, "manual_mode_unsupported", "Criar e excluir só é possível no MinIO local.")
+        raise _error(409, "manual_mode_unsupported", "Criar e excluir só é possível no storage local.")
     return connection
 
 

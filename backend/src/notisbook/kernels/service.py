@@ -162,7 +162,7 @@ class SessionNotFound(Exception):
 
 
 class NotislakeUnavailable(Exception):
-    """O MinIO local (notislake) não está em `running`; nenhuma sessão nova é aberta até ele voltar."""
+    """O storage local (notislake) não está em `running`; nenhuma sessão nova é aberta até ele voltar."""
 
     def __init__(self, state: str) -> None:
         super().__init__(f"notislake is not running (state: {state})")
@@ -170,7 +170,7 @@ class NotislakeUnavailable(Exception):
 
     @property
     def message(self) -> str:
-        return f"O notislake (MinIO) não está disponível (estado: {self.state}); tente de novo quando ele estiver em execução."
+        return f"O notislake (storage) não está disponível (estado: {self.state}); tente de novo quando ele estiver em execução."
 
 
 class SparkEnvOutdated(Exception):
@@ -853,7 +853,7 @@ class KernelService:
         self._docker = docker
 
     def bind_notislake(self, notislake: NotislakeSupervisor | None) -> None:
-        """Liga o supervisor do MinIO; sem ele (testes, uso embutido) `create` não consulta o estado."""
+        """Liga o supervisor do storage; sem ele (testes, uso embutido) `create` não consulta o estado."""
         self._notislake = notislake
 
     def start_docker_sweep(self) -> None:
@@ -921,7 +921,7 @@ class KernelService:
         """Resolve a conexão S3A (`objectstore.resolve`) e gera as opções do kernel, local ou Docker.
 
         Abertura e restart usam a mesma regra, que falha fechada: manual inválido levanta `ConfigInvalid`;
-        automático sem MinIO `running` levanta `NotislakeUnavailable`. Sem supervisor (testes, uso embutido)
+        automático sem storage `running` levanta `NotislakeUnavailable`. Sem supervisor (testes, uso embutido)
         devolve a resolução vazia.
         """
         supervisor = self._notislake
@@ -1146,8 +1146,8 @@ class KernelService:
     ) -> KernelSession:
         """Cria a sessão. O registro em `_starting*` é síncrono (sem await antes), o que o torna atômico no event loop.
 
-        Levanta `ConfigInvalid` (conexão manual inválida) ou `NotislakeUnavailable` (automático sem MinIO `running`);
-        só sessões novas são recusadas. Uma conexão manual válida abre mesmo com o MinIO local fora.
+        Levanta `ConfigInvalid` (conexão manual inválida) ou `NotislakeUnavailable` (automático sem storage `running`);
+        só sessões novas são recusadas. Uma conexão manual válida abre mesmo com o storage local fora.
         """
         # Antes de registrar em `_starting`, para `has_session` enxergar o nome real do kernel.
         kernel_name = self.resolve_kernel_name(kernel_name)

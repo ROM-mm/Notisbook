@@ -33,7 +33,7 @@ ERR_UNREADABLE = "iceberg_catalog_unreadable"
 # Teto do `metadata.json` (já descomprimido): evita carregar um arquivo gigante ou uma bomba gzip.
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 _MAX_TYPE_DEPTH = 8
-# Entrega a conexão do bucket sob demanda: tabelas locais nunca resolvem (nem exigem) o MinIO.
+# Entrega a conexão do bucket sob demanda: tabelas locais nunca resolvem (nem exigem) o storage.
 StoreOpener = Callable[[], objectstore.Connection]
 
 _REQUIRED_COLUMNS = {

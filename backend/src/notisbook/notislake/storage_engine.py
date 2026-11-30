@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class EngineProfile:
-    """Fatos do motor. Distribuição usa os campos `upstream_*`; o supervisor (T2) estende os demais."""
+    """Fatos do motor: distribuição (`upstream_*`) e execução (argv, env, prontidão, console)."""
 
     version: str
     binary_name: str
@@ -21,6 +21,25 @@ class EngineProfile:
     upstream_zip_sha256: str
     upstream_source_url: str
     health_path: str
+    # Variáveis do motor que o ambiente do operador não pode injetar no processo filho.
+    env_prefixes: tuple[str, ...]
+    access_key_env: str
+    secret_key_env: str
+    # Caminho (a partir da raiz do console) da página de login.
+    console_path: str
+    version_args: tuple[str, ...]
+
+    def server_argv(self, binary: str, data_dir: str, api_addr: str, console_addr: str) -> list[str]:
+        """Linha de comando do servidor; os endereços são `host:porta` e a credencial nunca entra aqui."""
+        return [
+            binary, "server", data_dir,
+            "--address", api_addr,
+            "--console-enable",
+            "--console-address", console_addr,
+        ]  # fmt: skip
+
+    def credential_env(self, user: str, password: str) -> dict[str, str]:
+        return {self.access_key_env: user, self.secret_key_env: password}
 
 
 # Versão fixa: o motor não suporta rollback e só certifica upgrade de versões adjacentes,
@@ -32,4 +51,12 @@ PROFILE = EngineProfile(
     upstream_zip_sha256="4b8c7cf06c9b1c640bf48efdb92f0ab6857cac2836f591f3642c81d2d2f0813f",
     upstream_source_url="https://github.com/rustfs/rustfs/tree/1.0.7",
     health_path="/health/ready",
+    env_prefixes=("RUSTFS_",),
+    access_key_env="RUSTFS_ACCESS_KEY",
+    secret_key_env="RUSTFS_SECRET_KEY",
+    console_path="/rustfs/console/",
+    version_args=("--version",),
 )
+
+# Pasta do motor anterior dentro do home (layout da v0.16.0); só a migração a lê.
+LEGACY_HOME_DIR = "minio"

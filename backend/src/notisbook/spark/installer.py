@@ -77,7 +77,7 @@ SMOKE_TIMEOUT = 300
 # and lists the Iceberg namespaces, which opens the JDBC connection.
 # argv: [1] formats 0|1, [2] SDK probe class, [3] expected Hadoop version, [4] URI of a throwaway SQLite file that
 # already has the Iceberg tables (the catalog is configured not to create them), [5] throwaway local warehouse,
-# so the smoke never writes to the real one or to s3a (works with MinIO stopped).
+# so the smoke never writes to the real one or to s3a (works with storage stopped).
 SMOKE_SCRIPT = """
 import sys
 from pyspark.sql import SparkSession

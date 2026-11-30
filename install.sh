@@ -272,7 +272,7 @@ do_install() {
 
   bin="$(notisbook_bin)"
   [ -n "$bin" ] || err "the notisbook executable was not found after installing"
-  env -u NOTISBOOK_STORAGE_DIST -u NOTISBOOK_MINIO_DIST "$bin" --check-notislake || err "the storage package check failed"
+  env -u NOTISBOOK_STORAGE_DIST -u NOTISBOOK_MINIO_DIST "$bin" --check-storage || err "the storage package check failed"
 
   runtimes_failed=0
   samples_failed=0
