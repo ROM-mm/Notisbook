@@ -2,11 +2,11 @@
 
 Uso: python3 scripts/clean.py [--deep] [--skip-uv] [--yes] [--dry-run]
 Padrão: remove o que é regenerável e barato (frontend/dist, _frontend/, caches,
-__pycache__, tarballs do MinIO copiados e artefatos de versões antigas em
+__pycache__, tarballs do storage copiados e artefatos de versões antigas em
 backend/dist). `--deep` soma o regenerável caro (node_modules, backend/.venv) e a etapa
 `uv cache clean`, que apaga o cache inteiro do uv (global: o próximo `uv run`/`./start.sh`
 baixa tudo de novo).
-backend/dist/notislake (fonte dos tarballs MinIO) é protegido: nunca é alvo.
+backend/dist/notislake (fonte dos tarballs do storage) é protegido: nunca é alvo.
 Sempre lista alvos e tamanhos antes de apagar. Caminhos rastreados pelo git, ou
 que contenham arquivos rastreados, nunca são tocados. Nunca usa `git clean`.
 """
@@ -43,7 +43,8 @@ VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
 PACKAGE_RE = re.compile(r"^notisbook-([^-]+)(?:-.+\.whl|\.tar\.gz)$")
 CONSTRAINTS_RE = re.compile(r"^constraints-(.+)\.txt$")
 NOTES_RE = re.compile(r"^release-notes-v(.+)\.md$")
-MINIO_TARBALL_RE = re.compile(r"^notislake-minio-.+\.tar\.gz$")
+# O prefixo antigo (`notislake-`) cobre cópias de versões anteriores à troca do motor.
+STORAGE_TARBALL_RE = re.compile(r"^(?:notisbook-storage|notislake-[a-z]+)-.+\.tar\.gz$")
 
 
 class CleanError(RuntimeError):
@@ -190,7 +191,7 @@ def version_key(text: str) -> tuple[int, ...] | None:
 
 
 def stale_dist_files(version: str) -> list[Path]:
-    """Cópias dos tarballs do MinIO e artefatos de versão menor que a atual.
+    """Cópias dos tarballs do storage e artefatos de versão menor que a atual.
 
     Versão ≥ atual (release em preparo) ou não parseável é preservada.
     """
@@ -212,8 +213,8 @@ def stale_dist_files(version: str) -> list[Path]:
     for entry in entries:
         if not entry.is_file():
             continue
-        # Sem backend/dist/notislake a cópia do tarball MinIO é a única: não apagar.
-        if MINIO_TARBALL_RE.match(entry.name):
+        # Sem backend/dist/notislake a cópia do tarball do storage é a única: não apagar.
+        if STORAGE_TARBALL_RE.match(entry.name):
             if (DIST / "notislake").is_dir():
                 found.append(entry)
             continue
@@ -239,8 +240,7 @@ def path_target(label: str, paths: list[Path]) -> Target | None:
 
 def default_targets(version: str) -> list[Target]:
     groups: list[tuple[str, list[Path]]] = [
-        ("backend/dist/minio (legado)", [DIST / "minio"]),
-        ("backend/dist: tarballs MinIO copiados e artefatos de versões anteriores a " + version, stale_dist_files(version)),
+        ("backend/dist: tarballs do storage copiados e artefatos de versões anteriores a " + version, stale_dist_files(version)),
         ("frontend/dist", [FRONTEND / "dist"]),
         ("backend/src/notisbook/_frontend", [BACKEND / "src" / "notisbook" / "_frontend"]),
         ("frontend/tsconfig.tsbuildinfo", [FRONTEND / "tsconfig.tsbuildinfo"]),

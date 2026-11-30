@@ -1,5 +1,5 @@
 /**
- * Diálogo "Notislake connection": configura a conexão manual S3/MinIO, testa o
+ * Diálogo "Storage connection": configura a conexão manual S3, testa o
  * destino e volta ao modo automático. A secret key vive só no estado local do
  * corpo do diálogo, que é desmontado ao fechar; nunca vai ao store, a storage,
  * a log ou a mensagens (qualquer texto exibido passa por `redact`).
@@ -27,7 +27,7 @@ const DEFAULT_REGION = "us-east-1";
 const DEFAULT_TIMEOUT_S = "10";
 const TIMEOUT_MIN = 1;
 const TIMEOUT_MAX = 120;
-const LOCAL_NAME = "local MinIO";
+const LOCAL_NAME = "local storage";
 
 interface Loaded {
   name: string;
@@ -242,7 +242,7 @@ function DialogBody({ onClose }: { onClose: () => void }) {
       <form onSubmit={(e) => void save(e)} autoComplete="off">
         <div className={dlg.head}>
           <h2 id={titleId} className={dlg.title}>
-            Notislake connection
+            Storage connection
           </h2>
           <button type="button" className="btn btn-ghost" aria-label="Close" disabled={busy !== null} onClick={() => ref.current?.close()}>
             ✕
@@ -255,7 +255,7 @@ function DialogBody({ onClose }: { onClose: () => void }) {
           </div>
           <div className={styles.dialogField}>
             <label htmlFor={ids.endpoint}>Endpoint</label>
-            <input id={ids.endpoint} className="input" value={endpoint} placeholder="https://minio.example.com:9000" disabled={locked} spellCheck={false} autoComplete="off" onChange={(e) => setEndpoint(e.target.value)} />
+            <input id={ids.endpoint} className="input" value={endpoint} placeholder="https://s3.example.com" disabled={locked} spellCheck={false} autoComplete="off" onChange={(e) => setEndpoint(e.target.value)} />
           </div>
           <div className={styles.dialogField}>
             <label htmlFor={ids.access}>Access key</label>
@@ -293,7 +293,7 @@ function DialogBody({ onClose }: { onClose: () => void }) {
               Could not load the current configuration: {loadError}
             </p>
           ) : null}
-          {localDown ? <span className={styles.dialogHint}>Local MinIO is not running.</span> : null}
+          {localDown ? <span className={styles.dialogHint}>Local storage is not running.</span> : null}
           {ready && !untouchedAutomatic && invalidReason && (name !== "" || endpoint !== "" || accessKey !== "") ? <span className={styles.dialogHint}>{invalidReason}</span> : null}
           {feedback ? (
             <p className={feedback.kind === "ok" ? styles.dialogOk : styles.dialogError} role={feedback.kind === "ok" ? "status" : "alert"}>
@@ -307,7 +307,7 @@ function DialogBody({ onClose }: { onClose: () => void }) {
           ) : null}
           {confirmReset ? (
             <p className={styles.dialogError} role="alert">
-              Back to automatic removes the saved manual connection and returns to the local MinIO. Confirm?
+              Back to automatic removes the saved manual connection and returns to the local storage. Confirm?
             </p>
           ) : null}
         </div>

@@ -5,6 +5,7 @@
  * Moldura, abas, Esc e largura medida vêm do InfoPanelShell; ao fechar, o foco volta à linha do catálogo.
  */
 import type { ReactNode } from "react";
+import { displayLocation } from "../../api/catalog";
 import type { CatalogInfo, CatalogInfoStatus, CatalogKind } from "../../api/catalog";
 import { CATALOG_INFO_PANEL_ID, useCatalog } from "../../state/catalog";
 import { DatabaseIcon } from "../shell/icons";
@@ -21,9 +22,10 @@ const TABS = [
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
+/** Rótulo exibido do kind: puramente visual, todo catálogo aparece como session catalog (o `kind` da API segue intacto). */
 const KIND_LABELS: Record<CatalogKind, string> = {
   session: "session catalog",
-  named: "named catalog",
+  named: "session catalog",
 };
 
 const STATUS_LABELS: Record<CatalogInfoStatus, string> = {
@@ -81,9 +83,7 @@ function Overview({ info }: { info: CatalogInfo }) {
   facts.push(
     ["Implementation", info.implementation ?? DASH],
     ["Type", info.type ?? DASH],
-    ["Warehouse", info.warehouse ?? DASH],
-    ["URI", info.uri ?? DASH],
-    ["FileIO", info.file_io ?? DASH],
+    ["Warehouse", info.warehouse ? displayLocation(info.warehouse) : DASH],
     ["Namespaces", numberFormat.format(info.counts.namespaces)],
     ["Tables", numberFormat.format(info.counts.tables)],
     ["Views", numberFormat.format(info.counts.views)],

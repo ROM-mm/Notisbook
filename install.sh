@@ -4,7 +4,7 @@
 #   curl -LsSf https://github.com/ROM-mm/Notisbook/releases/latest/download/install.sh | sh
 #
 # Installs the Notisbook wheel with `uv tool` (Python 3.12, no source builds)
-# and the bundled MinIO package into ~/.local/share/notisbook/notislake, after
+# and the bundled storage package into ~/.local/share/notisbook/notislake, after
 # checking the SHA-256 of every downloaded file. Your data folder is never touched.
 #
 #   --version <X.Y.Z>   NOTISBOOK_VERSION       release to install (default: latest)
@@ -35,7 +35,7 @@ Notisbook installer (macOS, Apple silicon).
   curl -LsSf https://github.com/ROM-mm/Notisbook/releases/latest/download/install.sh | sh
 
 Installs the Notisbook wheel with `uv tool` (Python 3.12, no source builds)
-and the bundled MinIO package into ~/.local/share/notisbook/notislake, after
+and the bundled storage package into ~/.local/share/notisbook/notislake, after
 checking the SHA-256 of every downloaded file. Your data folder is never touched.
 
   --version <X.Y.Z>   NOTISBOOK_VERSION       release to install (default: latest)
@@ -232,11 +232,11 @@ do_install() {
 
   wheel="notisbook-$version-py3-none-any.whl"
   constraints="constraints-$version.txt"
-  minio="$(sums_names "^notislake-minio-.*-darwin-$arch\\.tar\\.gz\$" "$tmp/SHA256SUMS" | head -n 1)"
-  [ -n "$minio" ] || err "SHA256SUMS lists no MinIO package for darwin-$arch"
+  storage="$(sums_names "^notisbook-storage-.*-darwin-$arch\\.tar\\.gz\$" "$tmp/SHA256SUMS" | head -n 1)"
+  [ -n "$storage" ] || err "SHA256SUMS lists no storage package for darwin-$arch"
 
   : >"$tmp/SHA256SUMS.selected"
-  for name in "$wheel" "$constraints" "$minio"; do
+  for name in "$wheel" "$constraints" "$storage"; do
     awk -v n="$name" '{ f = $2; sub(/^\*/, "", f); if (f == n) print }' "$tmp/SHA256SUMS" >>"$tmp/SHA256SUMS.selected"
     grep -q "[ *]$name\$" "$tmp/SHA256SUMS.selected" || err "$name is not listed in SHA256SUMS"
     fetch "$name" "$tmp/$name" || err "cannot get $name"
@@ -262,16 +262,17 @@ do_install() {
 
   dist="$(dist_dir)"
   mkdir -p "$dist"
-  cp "$tmp/$minio" "$dist/.$minio.tmp"
-  mv -f "$dist/.$minio.tmp" "$dist/$minio"
-  for old in "$dist"/notislake-minio-*.tar.gz; do
+  cp "$tmp/$storage" "$dist/.$storage.tmp"
+  mv -f "$dist/.$storage.tmp" "$dist/$storage"
+  # Also drops tarballs left by releases that shipped the previous engine (notislake-*).
+  for old in "$dist"/notisbook-storage-*.tar.gz "$dist"/notislake-*.tar.gz; do
     [ -e "$old" ] || continue
-    [ "$old" = "$dist/$minio" ] || rm -f "$old"
+    [ "$old" = "$dist/$storage" ] || rm -f "$old"
   done
 
   bin="$(notisbook_bin)"
   [ -n "$bin" ] || err "the notisbook executable was not found after installing"
-  env -u NOTISBOOK_MINIO_DIST "$bin" --check-notislake || err "the MinIO package check failed"
+  env -u NOTISBOOK_STORAGE_DIST "$bin" --check-storage || err "the storage package check failed"
 
   runtimes_failed=0
   samples_failed=0

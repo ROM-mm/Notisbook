@@ -1,6 +1,6 @@
 """Opções S3A a partir da conexão resolvida (módulo puro, sem I/O).
 
-Automático (MinIO local): chaves globais `fs.s3a.*` reais, de modo que qualquer bucket só alcance o MinIO local.
+Automático (storage local): chaves globais `fs.s3a.*` reais, de modo que qualquer bucket só alcance o storage local.
 Manual (S3 externo): só `fs.s3a.bucket.<bucket>.*` dos buckets conhecidos (`notislake` e o reservado
 `notisbook-managed`), sem afetar outros destinos S3. `scheme_options` mapeia `s3://`.
 O resultado de `s3a_options` carrega o segredo, então `repr`/`str` o mascaram; quem grava na sessão
@@ -34,10 +34,12 @@ _ANONYMOUS_PROVIDER = "org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider"
 _DEAD_ENDPOINT = "http://127.0.0.1:1"
 _S3A_FS = "org.apache.hadoop.fs.s3a.S3AFileSystem"
 _S3A_ABSTRACT_FS = "org.apache.hadoop.fs.s3a.S3A"
-# Sem retry/timeout curtos, uma queda do MinIO prende a célula por minutos (padrões do Hadoop).
+# Sem retry/timeout curtos, uma queda do storage prende a célula por minutos (padrões do Hadoop).
 _RETRIES = "2"
 _CONNECT_TIMEOUT_MS = "5000"
 _SOCKET_TIMEOUT_MS = "60000"
+# Storage local: o `DeleteObjects` de 1000 chaves leva ~30 s; páginas de 100 ficam dentro do timeout.
+_BULK_DELETE_PAGE_SIZE = "100"
 
 
 class S3AOptions(dict[str, str]):
@@ -114,6 +116,7 @@ def s3a_options(conn: Connection, *, docker: bool, automatic: bool) -> S3AOption
         )
     if automatic:
         options[_BUCKET_PROBE_KEY] = "0"
+        options[f"{_GLOBAL_PREFIX}bulk.delete.page.size"] = _BULK_DELETE_PAGE_SIZE
     return options
 
 

@@ -137,7 +137,7 @@ def build_bootstrap_code(
     """Snippet que prepara a conexão DuckDB do kernel; `options` são as opções S3A (com segredo) da sessão.
 
     `any` (automático): o secret real cobre `s3://`, `s3a://` e `s3n://` e não há secret deny, pois todo bucket só
-    alcança o MinIO local; o escopo mais longo vence, então bucket novo funciona sem reiniciar. Outro valor
+    alcança o storage local; o escopo mais longo vence, então bucket novo funciona sem reiniciar. Outro valor
     (manual): secret só nos buckets conhecidos e deny nos demais esquemas.
     """
     s3 = _s3_settings(options)

@@ -2,7 +2,7 @@
  * Árvore do Notislake (padrão ARIA "tree" plana, como o `FileTree`): cada bucket é
  * uma raiz `s3://<bucket>`; cada prefixo é listado ao expandir (sempre relista);
  * páginas extras vêm pela linha "Load more…". O botão direito copia o caminho
- * `s3://<bucket>/<chave>`, recarrega bucket/pasta e, só no MinIO local, exclui bucket,
+ * `s3://<bucket>/<chave>`, recarrega bucket/pasta e, só no storage local, exclui bucket,
  * pasta ou arquivo (sem proteção; bucket e pasta confirmam com a contagem de objetos).
  */
 import {
@@ -70,7 +70,7 @@ const SIZE_UNITS = ["B", "KB", "MB", "GB", "TB"];
 const MUTED_ROOT_DIRS = new Set(["landing"]);
 /**
  * Só no modo manual (S3 externo): pastas da raiz do bucket sempre exibidas, nesta ordem, porque
- * os prefixos podem não existir lá. Expandir uma pasta inexistente lista vazio. No MinIO local a
+ * os prefixos podem não existir lá. Expandir uma pasta inexistente lista vazio. No storage local a
  * raiz já vem ordenada pelo backend (landing, bronze, silver, gold e depois alfabética).
  */
 const FIXED_ROOT_DIRS = ["landing", "bronze", "silver", "gold"];
@@ -376,7 +376,7 @@ export function NotislakeTree() {
     if (node.isDir) {
       items.push({ label: "Refresh", onSelect: () => refreshNode(node), testId: "notislake-refresh-node" });
     }
-    // Criar/excluir só no MinIO local; nenhum bucket, pasta ou arquivo é protegido.
+    // Criar/excluir só no storage local; nenhum bucket, pasta ou arquivo é protegido.
     if (manageable) {
       const kind = deleteKind(node);
       items.push("separator", {
@@ -450,7 +450,7 @@ export function NotislakeTree() {
 
   return (
     <>
-      <div className={styles.treeBody} role="tree" aria-label="Notislake objects">
+      <div className={styles.treeBody} role="tree" aria-label="Storage objects">
         {rows.map((row) => {
           const indent = treeIndent(row.level);
           if (row.kind === "status") {

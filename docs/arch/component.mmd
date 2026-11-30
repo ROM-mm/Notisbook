@@ -4,45 +4,48 @@
     "fontSize":"14px","lineColor":"#1F2937",
     "clusterBkg":"#FFFFFF","clusterBorder":"#E2E8F0"}}}%%
 graph TB
-    SPA["SPA<br/>Navegador"]
-    KERN["Kernels<br/>Spark, DuckDB, Glue"]
+    SPA["Frontend SPA<br/>React"]
 
-    subgraph BACK["Backend notisbook"]
-        SEC["security<br/>Token, Host, Origin"]
-        ROUTERS["api<br/>17 routers FastAPI"]
-        STATIC["static<br/>SPA + CSP"]
-        KSVC["kernels.service<br/>Sessões jupyter_client"]
-        HOOKS["catalog_hook / sql_cell<br/>Módulos injetados"]
-        RUNT["spark / runtimes<br/>Instaladores"]
-        JOBS["jobs<br/>Registro em memória"]
-        CAT["catalog<br/>Registro nb_* e Iceberg"]
-        ICE["iceberg_rest<br/>Catálogo REST"]
-        LAKE["notislake<br/>Supervisor MinIO"]
-        NBS["notebooks.store<br/>.ipynb"]
-        EXP["export<br/>.py e HTML"]
-        LIFE["lifecycle<br/>Shutdown e versão"]
+    subgraph BACKEND["Backend notisbook (FastAPI)"]
+        SEC["security<br/>token, Host, Origin"]
+        ROUTERS["Routers /api<br/>contents, fs, export, system"]
+        SESS["sessions + kernels.service<br/>jupyter_client"]
+        HOOK["catalog_hook + sql_cell<br/>módulos injetados"]
+        RT["spark / duckdb / docker<br/>instaladores de runtime"]
+        JOBS["JobRegistry<br/>eventos em memória"]
+        CAT["catalog<br/>registry, store, glue_repo"]
+        ICE["iceberg_rest<br/>/iceberg"]
+        GLUEAPI["glue_rest<br/>/glue SigV4"]
+        RCAT["runtime_catalog<br/>/api/runtime-catalog"]
+        NLAPI["api.notislake<br/>/api/notislake"]
+        SUP["notislake.supervisor<br/>flock + backoff"]
+        OBJ["notislake.objectstore<br/>boto3 + conexão manual"]
+        LIFE["lifecycle<br/>troca de versão"]
     end
 
     CATDB[("catalog.db<br/>SQLite")]
-    MINIO["MinIO<br/>Processo filho"]
+    STORAGE[("RustFS<br/>loopback")]
+    KERNELS["Kernels<br/>Spark, DuckDB, Glue"]
 
-    SPA -->|"HTTP/WS"| SEC
-    SEC -->|"Autoriza"| ROUTERS
-    SPA -->|"GET /"| STATIC
-    ROUTERS -->|"Sessões e canal"| KSVC
-    ROUTERS -->|"Instalação"| RUNT
-    RUNT -->|"Publica eventos"| JOBS
-    ROUTERS -->|"Consulta"| CAT
-    ROUTERS -->|"Conteúdo"| NBS
-    ROUTERS -->|"Exporta"| EXP
-    ROUTERS -->|"Status"| LAKE
-    ROUTERS -->|"Encerra"| LIFE
-    KSVC -->|"execute silencioso"| HOOKS
-    KSVC -->|"Inicia"| KERN
-    KERN -->|"Token de runtime"| ICE
-    ICE -->|"CAS"| CAT
+    SPA -->|"HTTP + WS"| SEC
+    SEC -->|"Libera rota"| ROUTERS
+    SEC -->|"Libera rota"| SESS
+    SEC -->|"Libera rota"| NLAPI
+    SEC -->|"Libera rota"| RT
+    SESS -->|"Instala por execute silencioso"| HOOK
+    SESS -->|"Lança kernel"| KERNELS
+    RT -->|"Publica progresso"| JOBS
+    KERNELS -->|"Token de runtime"| ICE
+    KERNELS -->|"Token de runtime"| GLUEAPI
+    KERNELS -->|"Token de runtime"| RCAT
+    ICE -->|"Commit CAS"| CAT
+    GLUEAPI -->|"Operações Glue"| CAT
+    RCAT -->|"Plano de escrita"| CAT
     CAT -->|"SQL"| CATDB
-    LAKE -->|"Popen"| MINIO
+    NLAPI -->|"Estado e Retry"| SUP
+    NLAPI -->|"Buckets e objetos"| OBJ
+    SUP -->|"Sobe e vigia"| STORAGE
+    OBJ -->|"S3"| STORAGE
 
     classDef external    fill:#FFFFFF,stroke:#F97316,stroke-width:2px,color:#7C2D12
     classDef integration fill:#FFFFFF,stroke:#6366F1,stroke-width:2px,color:#312E81
@@ -50,8 +53,8 @@ graph TB
     classDef persistence fill:#FEF2F2,stroke:#EF4444,stroke-width:2px,color:#7F1D1D
     classDef support     fill:#FFFFFF,stroke:#38BDF8,stroke-width:2px,color:#075985
 
-    class SPA,KERN external
-    class SEC integration
-    class ROUTERS,STATIC,KSVC,HOOKS,RUNT,JOBS,CAT,ICE,NBS,EXP,LIFE,LAKE processing
-    class CATDB persistence
-    class MINIO support
+    class SPA,KERNELS external
+    class SEC,ICE,GLUEAPI,RCAT integration
+    class ROUTERS,SESS,HOOK,RT,CAT,NLAPI,SUP,OBJ processing
+    class JOBS,LIFE support
+    class CATDB,STORAGE persistence

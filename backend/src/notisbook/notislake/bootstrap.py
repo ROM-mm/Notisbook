@@ -1,4 +1,4 @@
-"""Preparação do MinIO local: espera da prontidão e criação do layout do lake.
+"""Preparação do storage local: espera da prontidão e criação do layout do lake.
 
 O boto3 é importado só dentro de `ensure_layout` para não pesar no import do backend.
 Nenhuma mensagem de erro contém credencial.
@@ -14,6 +14,7 @@ from collections.abc import Callable
 from .credentials import Credentials
 from .locations import BUCKET, MANAGED_BUCKET
 from .ports import LOOPBACK
+from .storage_engine import PROFILE
 
 # Pastas iniciais do `notislake`: só organização para o dev, sem significado para o catálogo.
 PREFIXES = tuple(f"{zone}/" for zone in ("landing", "bronze", "silver", "gold"))
@@ -34,11 +35,11 @@ def wait_ready(
     *,
     is_alive: Callable[[], bool] | None = None,
 ) -> bool:
-    """Sonda `/minio/health/ready` em 127.0.0.1:`port` até responder 200 ou vencer `timeout`.
+    """Sonda o endpoint de prontidão do perfil do motor em 127.0.0.1:`port` até responder 200 ou vencer `timeout`.
 
     Devolve False no prazo esgotado ou quando `is_alive` (se dado) indica que o processo morreu.
     """
-    url = f"http://{LOOPBACK}:{port}/minio/health/ready"
+    url = f"http://{LOOPBACK}:{port}{PROFILE.health_path}"
     deadline = time.monotonic() + timeout
     while True:
         if is_alive is not None and not is_alive():
@@ -61,7 +62,7 @@ def _client(port: int, credentials: Credentials):  # noqa: ANN202 - cliente boto
 
     config = Config(
         s3={"addressing_style": "path"},
-        # O MinIO não exige os checksums adicionais que o boto3 >= 1.36 envia por padrão.
+        # O storage não exige os checksums adicionais que o boto3 >= 1.36 envia por padrão.
         request_checksum_calculation="when_required",
         response_checksum_validation="when_required",
         proxies={},  # {} (e não None) desliga o proxy do ambiente
@@ -98,10 +99,10 @@ def ensure_layout(port: int, credentials: Credentials) -> None:
             client.put_object(Bucket=BUCKET, Key=prefix, Body=b"")
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "unknown")
-        raise BootstrapError(f"falha ao preparar o bucket '{BUCKET}' no MinIO local ({code})") from None
+        raise BootstrapError(f"falha ao preparar o bucket '{BUCKET}' no storage local ({code})") from None
     except BotoCoreError as exc:
         raise BootstrapError(
-            f"falha ao preparar o bucket '{BUCKET}' no MinIO local ({type(exc).__name__})"
+            f"falha ao preparar o bucket '{BUCKET}' no storage local ({type(exc).__name__})"
         ) from None
 
 
@@ -118,8 +119,8 @@ def ensure_managed_bucket(port: int, credentials: Credentials) -> None:
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "unknown")
         if code not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
-            raise BootstrapError(f"falha ao preparar o bucket reservado do app no MinIO local ({code})") from None
+            raise BootstrapError(f"falha ao preparar o bucket reservado do app no storage local ({code})") from None
     except BotoCoreError as exc:
         raise BootstrapError(
-            f"falha ao preparar o bucket reservado do app no MinIO local ({type(exc).__name__})"
+            f"falha ao preparar o bucket reservado do app no storage local ({type(exc).__name__})"
         ) from None

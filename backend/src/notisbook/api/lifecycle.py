@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 RUN_DIR = "run"
 BACKEND_FILE = "backend.json"
 SHUTDOWN_PATH = "/api/lifecycle/shutdown"
-# stop() do MinIO (até ~15 s) + fallback dos containers (até 20 s) + prazo do uvicorn (5 s).
+# stop() do storage (até ~15 s) + fallback dos containers (até 20 s) + prazo do uvicorn (5 s).
 EXIT_WAIT_S = 60.0
 REQUEST_TIMEOUT_S = 5.0
 # Janela entre gravar o registro e o uvicorn escutar (ou loop momentaneamente travado) com pid vivo.

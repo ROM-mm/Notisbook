@@ -345,7 +345,7 @@ def enqueue_deletion(conn, catalog, key, location, stamp):
 
 
 def folder_key(location):
-    """Forma de comparar pastas: minúsculas (o MinIO não distingue caixa) e com uma única `/` final."""
+    """Forma de comparar pastas: minúsculas (o storage não distingue caixa) e com uma única `/` final."""
     return location.rstrip("/").lower() + "/"
 
 
