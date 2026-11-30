@@ -59,8 +59,14 @@ if [[ "$needs_build" -eq 1 ]]; then
 fi
 
 # O backend aceita um diretório e escolhe o tarball da arquitetura pelo manifesto; o valor do operador prevalece.
-if [[ -z "${NOTISBOOK_MINIO_DIST:-}" && -d "$ROOT_DIR/backend/dist/notislake" ]]; then
-  export NOTISBOOK_MINIO_DIST="$ROOT_DIR/backend/dist/notislake"
+# NOTISBOOK_MINIO_DIST é alias de compatibilidade de NOTISBOOK_STORAGE_DIST e segue o mesmo valor.
+STORAGE_DIST_DIR="${NOTISBOOK_STORAGE_DIST:-${NOTISBOOK_MINIO_DIST:-}}"
+if [[ -z "$STORAGE_DIST_DIR" && -d "$ROOT_DIR/backend/dist/notislake" ]]; then
+  STORAGE_DIST_DIR="$ROOT_DIR/backend/dist/notislake"
+fi
+if [[ -n "$STORAGE_DIST_DIR" ]]; then
+  export NOTISBOOK_STORAGE_DIST="$STORAGE_DIST_DIR"
+  export NOTISBOOK_MINIO_DIST="$STORAGE_DIST_DIR"
 fi
 
 # O argparse aceita prefixos não ambíguos de opções longas (`--ro X`, `--roo=X`); `$1` é o argumento sem `=valor`,
