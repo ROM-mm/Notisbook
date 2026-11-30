@@ -435,7 +435,8 @@ def delete_keys(connection: Connection, bucket: str, keys: list[str]) -> int:
     """Remove `keys` em lotes via `DeleteObjects` e devolve quantas processou.
 
     Storage local (automático): lotes de 100, read timeout de 60 s e sem retry do botocore. S3 externo (manual):
-    lotes de `DELETE_BATCH_SIZE` e o timeout configurado, como antes. Chave ausente não é erro. Se o servidor recusar o lote (ou apontar falha por chave), recua para
+    lotes de `DELETE_BATCH_SIZE` e o timeout da conexão. Chave ausente não é erro. Se o servidor recusar o lote
+    (ou apontar falha por chave), recua para
     `delete_object` chave a chave nesse lote; falhas de conexão, credencial ou bucket inexistente
     sobem direto, pois repetir por chave não as resolveria.
     """
