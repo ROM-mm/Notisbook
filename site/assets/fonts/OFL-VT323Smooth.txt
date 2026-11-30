@@ -1,5 +1,11 @@
 Copyright 2011, The VT323 Project Authors (peter.hull@oikoi.com)
 
+VT323 Smooth is a Modified Version of VT323, derived from
+VT323-Regular.ttf: the glyph outlines were smoothed (pixel steps rounded)
+by the script scripts/fonts/smooth_vt323.py; glyph set, character map and
+metrics are preserved. VT323 declares no Reserved Font Name; the derivative
+is distributed under the name "VT323 Smooth" and under the same license.
+
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:
 https://openfontlicense.org
