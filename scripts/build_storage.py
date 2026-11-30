@@ -90,8 +90,12 @@ def source_text(profile) -> str:
     )
 
 
-def make_tarball(dest: Path, members: list[tuple[str, bytes, int]]) -> None:
-    """Escreve o tar.gz de forma determinística (mtime/uid/gid/owner fixos, ordem fixa)."""
+def make_tarball(dest: Path, members: list[tuple[str, bytes, int]], header_name: str) -> None:
+    """Escreve o tar.gz de forma determinística (mtime/uid/gid/owner fixos, ordem fixa).
+
+    `header_name` é o nome final do pacote e vai no campo FNAME do cabeçalho gzip (sem `.gz`);
+    ele entra no sha256, então não pode derivar do caminho temporário de `dest`.
+    """
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for name, data, mode in members:
@@ -100,7 +104,9 @@ def make_tarball(dest: Path, members: list[tuple[str, bytes, int]]) -> None:
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             tar.addfile(info, io.BytesIO(data))
-    with dest.open("wb") as fh, gzip.GzipFile(fileobj=fh, mode="wb", mtime=0, compresslevel=9) as gz:
+    with dest.open("wb") as fh, gzip.GzipFile(
+        filename=header_name, fileobj=fh, mode="wb", mtime=0, compresslevel=9
+    ) as gz:
         gz.write(raw.getvalue())
 
 
@@ -117,6 +123,7 @@ def package(profile, out: Path, work: Path) -> tuple[dict, Path, Path]:
             (profile.binary_name, binary, 0o755),
             ("SOURCE.txt", source_text(profile).encode(), 0o644),
         ],
+        header_name=name,
     )
     return {
         "schema": 2,
@@ -152,8 +159,9 @@ def verify_manifest(manifest: dict) -> None:
         f"  sha256 do tarball esperado: {want.get('sha256')}\n"
         f"  sha256 do tarball obtido:   {got['sha256']}\n"
         f"  sha256 do binário {'confere' if binary_ok else 'também diverge'} com o manifesto\n"
-        f"  zlib em uso: {zlib.ZLIB_RUNTIME_VERSION} (o sha do tarball comprimido depende da build da zlib)\n"
-        "  Gere o pacote com a zlib do manifesto ou aponte NOTISBOOK_STORAGE_DIST para um tarball já validado."
+        f"  zlib em uso: {zlib.ZLIB_RUNTIME_VERSION}\n"
+        "  Causas possíveis: nome/mtime no cabeçalho gzip, parâmetros de compressão ou build da zlib.\n"
+        "  Aponte NOTISBOOK_STORAGE_DIST para um tarball já validado."
     )
 
 
