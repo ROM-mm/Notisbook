@@ -66,12 +66,12 @@ ICEBERG_TYPE = "rest" if TRANSPORT == "http" else "jdbc"
 S3A = CONFIG.get("s3a") or {}
 S3A_BUCKET_PREFIX = "fs.s3a.bucket."  # per-bucket keys: Hadoop lets them win over the global ones
 S3A_BUCKET_PROBE = "fs.s3a.bucket.probe"  # a global key that merely shares the prefix
-# `any` (automatic MinIO): global real options, every bucket reaches the local MinIO; `notislake` (manual): per-bucket options of that bucket only.
+# `any` (automatic storage): global real options, every bucket reaches the local storage; `notislake` (manual): per-bucket options of that bucket only.
 S3A_SCOPE = CONFIG.get("s3a_scope") or "notislake"
 S3_SCHEME = CONFIG.get("s3_scheme") or {}  # `sparkconf.scheme_options()`: maps `s3://` to S3A (PySpark local has no mapping)
 S3A_CLOSED = CONFIG["s3a_closed"]  # `sparkconf.closed_options()`, the single source of the closed bucket config
 S3A_SCHEME = "s3a://"
-S3A_PROBE_TIMEOUT = 5.0  # one JVM call; with MinIO down only the first probe waits (the breaker then opens), so the hooks stay under 15 s
+S3A_PROBE_TIMEOUT = 5.0  # one JVM call; with the storage down only the first probe waits (the breaker then opens), so the hooks stay under 15 s
 S3A_DELETE_BUDGET = 15.0  # ONE bound for every folder delete of a cell (not per table): N dropped tables never add N waits
 S3A_PAUSE = 30.0  # circuit breaker: s3a probes stay suspended this long after a failure
 HTTP_TIMEOUT = 8.0
@@ -466,8 +466,13 @@ def delete_managed_s3a(session, items):
     folder); here it must also have the `managed_table` shape, so never the bucket, a schema folder or a prefix of it.
     One thread deletes them in order within `S3A_DELETE_BUDGET`. When the budget runs out the thread is cancelled
     before its next folder (a table recreated with the same name must not lose its new files); only the delete already
-    running can still land. Folders without a result are reported as kept. Texts are fixed: Hadoop messages may echo the endpoint.
+    running can still land. Folders without a result are reported as kept; if a previous delete is still running nothing is reported (no attempt counted). Texts are fixed: Hadoop messages may echo the endpoint.
     """
+    previous = STATE.get("s3a_bulk")
+    if previous is not None and previous.is_alive():
+        # An earlier delete is still running: nothing starts, no result is reported, so no attempt is counted.
+        STATE["drain_again"] = True
+        return {}
     outcome, todo, done = {}, [], {}
     for row_id, location in items:
         uri = s3_uri(location)
@@ -649,7 +654,7 @@ def report_deletions(outcome):
 def drain_deletions(session):
     """Delete the bucket folders queued by DROPs of managed tables, then report each result.
 
-    Idempotent: a folder already gone counts as done; a failure (MinIO down, timeout) keeps the row for the next cell,
+    Idempotent: a folder already gone counts as done; a failure (storage down, timeout) keeps the row for the next cell,
     one more attempt counted. The registry drops from the queue any folder a table uses again, so a recreated table never
     loses files. Only this kernel deletes files.
     """
@@ -658,6 +663,8 @@ def drain_deletions(session):
         STATE["drain_again"] = False
         return
     outcome = delete_managed_s3a(session, items)
+    if not outcome:
+        return  # an earlier delete is still running; the rows stay as they are for the next cell
     report_deletions(outcome)
     STATE["drain_again"] = any(outcome.values())
     for row_id, error in outcome.items():
@@ -984,8 +991,8 @@ def renew_s3a_fs(session, hadoop_conf):
 def prepare_bucket_fs(session, bucket):
     """`any` scope: build the FileSystems of `bucket` from the real Hadoop conf before Spark creates them from a session conf.
 
-    Once per session and bucket, only after a working setup. `bucket.probe=0` keeps it local (no request to MinIO), so a
-    missing bucket fails later with MinIO's own error. A failure here is not the user's: the access goes on and reports it.
+    Once per session and bucket, only after a working setup. `bucket.probe=0` keeps it local (no request to the storage), so a
+    missing bucket fails later with the storage's own error. A failure here is not the user's: the access goes on and reports it.
     """
     skey = session_key(session)
     seen = STATE.setdefault("s3a_buckets", {}).setdefault(skey, set())
@@ -1519,7 +1526,7 @@ def check_bucket(location):
     """Refuse a bucket before anything is read or written; nothing was touched yet.
 
     Scope `notislake` (manual): an s3/s3a/s3n bucket outside `LOCATIONS.KNOWN_BUCKETS`. Scope `any`: only a name that
-    breaks `LOCATIONS.valid_bucket_name`; a valid one gets its FileSystem prepared and a missing one fails in MinIO.
+    breaks `LOCATIONS.valid_bucket_name`; a valid one gets its FileSystem prepared and a missing one fails in the storage.
     """
     if S3A_SCOPE != "any":
         bucket = LOCATIONS.unknown_bucket(location)

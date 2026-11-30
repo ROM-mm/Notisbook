@@ -38,6 +38,8 @@ _S3A_ABSTRACT_FS = "org.apache.hadoop.fs.s3a.S3A"
 _RETRIES = "2"
 _CONNECT_TIMEOUT_MS = "5000"
 _SOCKET_TIMEOUT_MS = "60000"
+# Storage local: o `DeleteObjects` de 1000 chaves leva ~30 s; páginas de 100 ficam dentro do timeout.
+_BULK_DELETE_PAGE_SIZE = "100"
 
 
 class S3AOptions(dict[str, str]):
@@ -114,6 +116,7 @@ def s3a_options(conn: Connection, *, docker: bool, automatic: bool) -> S3AOption
         )
     if automatic:
         options[_BUCKET_PROBE_KEY] = "0"
+        options[f"{_GLOBAL_PREFIX}bulk.delete.page.size"] = _BULK_DELETE_PAGE_SIZE
     return options
 
 
