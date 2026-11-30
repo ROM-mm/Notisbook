@@ -57,7 +57,7 @@ def download(url: str, dest: Path, expected_sha: str) -> None:
     print(f"baixando {url}", flush=True)
     digest = hashlib.sha256()
     try:
-        with urllib.request.urlopen(url, timeout=TIMEOUT_S) as resp, dest.open("wb") as out:  # noqa: S310
+        with urllib.request.urlopen(url, timeout=TIMEOUT_S) as resp, dest.open("wb") as out:
             while chunk := resp.read(_CHUNK):
                 digest.update(chunk)
                 out.write(chunk)

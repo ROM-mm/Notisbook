@@ -77,7 +77,7 @@ async def _install_all(home: Path) -> int:
     return 1 if any(r is False for r in results) else 0
 
 
-def _take_lock(home: Path):  # noqa: ANN202 - HomeLock
+def _take_lock(home: Path):
     """Flock do home sem bloquear (o mesmo do app); cria `storage/run`, que `ensure_home` não cria."""
     lock_path(home).parent.mkdir(parents=True, exist_ok=True, mode=LOCK_DIR_MODE)
     return acquire_home_lock(home)

@@ -30,7 +30,13 @@ import psutil
 
 from ..config import default_home
 from . import binary, migration
-from .bootstrap import READY_TIMEOUT_S, BootstrapError, ensure_layout, ensure_managed_bucket, wait_ready
+from .bootstrap import (
+    READY_TIMEOUT_S,
+    BootstrapError,
+    ensure_layout,
+    ensure_managed_bucket,
+    wait_ready,
+)
 from .credentials import Credentials, CredentialsError, load_or_create
 from .paths import StoragePaths, legacy_lock
 from .ports import LOOPBACK, is_free, pick_free_ports

@@ -25,11 +25,17 @@ from ..catalog import glue_repo, iceberg_jdbc
 from ..config import Settings
 from ..notislake import objectstore, settings_store
 from ..notislake.bootstrap import BUCKET, PREFIXES
+from ..notislake.locations import (
+    MANAGED_BUCKET,
+    bucket_of,
+    canonical,
+    overlaps,
+    valid_bucket_name,
+)
 from ..notislake.objectstore import Connection, ObjectStoreError, Unavailable
-from ..notislake.locations import MANAGED_BUCKET, bucket_of, canonical, overlaps, valid_bucket_name
 from ..notislake.ports import LOOPBACK
-from ..notislake.storage_engine import PROFILE
 from ..notislake.settings_store import ConfigInvalid, ManualConfig
+from ..notislake.storage_engine import PROFILE
 from ..notislake.supervisor import LocalConnection, NotislakeSupervisor
 from ..security import require_token, require_trusted_host
 
