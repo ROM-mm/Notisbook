@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Notisbook — Data Workstation · Process anything. Locally.</title>
-<meta name="description" content="A Data Workstation from an alternate 1970s, for macOS: Spark (local and AWS Glue 6.0) and DuckDB runtimes side by side, Delta Lake, Apache Iceberg, Apache Hudi and Parquet tables, one persistent catalog with a local AWS Glue catalog, managed and external tables, and a local S3 notislake, all on 127.0.0.1.">
+<title>Notisbook — Local data notebook · Process anything. Locally.</title>
+<meta name="description" content="A local notebook for data engineering on macOS: build Spark (local and AWS Glue 6.0) and DuckDB pipelines against a local S3, a local AWS Glue catalog and Delta Lake, Apache Iceberg, Apache Hudi and Parquet tables, all on 127.0.0.1.">
 <link rel="icon" href="assets/favicon-light.svg" media="(prefers-color-scheme: light)">
 <link rel="icon" href="assets/favicon-dark.svg" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="styles.css">
@@ -120,10 +120,10 @@
     <div class="hero-text">
       <span class="hero-badge"><span class="dot" aria-hidden="true"></span><span data-i18n="hero.badge">v0.15.0 · macOS · Apache 2.0</span></span>
       <h1>
-        <span data-i18n="hero.title">A 1970s Data Workstation. Any engine.</span>
+        <span data-i18n="hero.title">Build data pipelines locally. Ship them to AWS.</span>
         <span class="slogan"><mark>Process anything. Locally.</mark></span>
       </h1>
-      <p class="lead" data-i18n="hero.lead">What would processing big data on a 1970s computer feel like? Notisbook is a Data Workstation from an alternate timeline, where the engines already sit in the cabinet. Spark (local, or AWS Glue 6.0 in Docker) and DuckDB run side by side as runtimes; Delta Lake, Apache Iceberg, Apache Hudi and Parquet are the table formats. Every table lands in one persistent catalog, and the Glue runtime writes to a local AWS Glue catalog. A table without <code>LOCATION</code> is managed and lives in <code>s3a://notisbook-managed/&lt;schema&gt;/&lt;table&gt;</code>; one with <code>LOCATION</code> is external and keeps its files. Everything listens on <code>127.0.0.1</code>.</p>
+      <p class="lead" data-i18n="hero.lead">Notisbook is a local notebook for data engineers. Write Spark and DuckDB pipelines on your Mac against the same pieces you run on AWS: S3, the Glue catalog and Glue 6.0, with Delta Lake, Iceberg, Hudi and Parquet tables. Everything runs on <code>127.0.0.1</code>.</p>
     </div>
   </div>
 
@@ -265,7 +265,7 @@ spark = <span class="ty">SparkSession</span>.<span class="ty">builder</span>.<sp
         </div>
       </figure>
     </div>
-    <p class="hero-hint" data-i18n="hero.hint">Scroll sideways to see the whole workstation.</p>
+    <p class="hero-hint" data-i18n="hero.hint">Scroll sideways to see the whole app.</p>
   </div>
 
   <div class="wrap hero-after">
@@ -1027,7 +1027,7 @@ duckdb.__version__</pre></div>
     <div class="section-head">
       <p class="eyebrow" data-i18n="cmp.eyebrow">SECTION 4 · COMPATIBILITY TABLE</p>
       <h2 data-i18n="cmp.title">Why not wire it up yourself with pip install?</h2>
-      <p class="lead" data-i18n="cmp.lead">You can assemble a local data stack by hand, as operators once did with cables and patience. Notisbook does the assembly for you and keeps it consistent.</p>
+      <p class="lead" data-i18n="cmp.lead">You can assemble a local data stack by hand: Spark, a Glue catalog, an S3 endpoint and the table formats. Notisbook does the assembly for you and keeps it consistent.</p>
     </div>
     <div class="tbl-wrap">
       <table class="tbl">
@@ -1134,7 +1134,7 @@ duckdb.__version__</pre></div>
       <img class="brand-mark mark-dark" src="assets/favicon-dark.svg" alt="" width="24" height="24" style="width:24px;height:24px">
       <span class="wordmark">Notisbook</span>
     </a>
-    <span data-i18n="ft.foot">END OF MANUAL · Apache 2.0 · macOS · Process anything. Locally.</span>
+    <span data-i18n="ft.foot">Apache 2.0 · macOS · Process anything. Locally.</span>
   </div>
 </footer>
 
@@ -1143,15 +1143,15 @@ duckdb.__version__</pre></div>
   "use strict";
 
   var PT = {
-    "meta.title": "Notisbook — Data Workstation local para macOS · Process anything. Locally.",
-    "meta.desc": "Uma Data Workstation de uma linha do tempo alternativa dos anos 1970, para macOS: runtimes Spark (local e AWS Glue 6.0) e DuckDB lado a lado, tabelas Delta Lake, Apache Iceberg, Apache Hudi e Parquet, um catálogo persistente com um catálogo AWS Glue local, tabelas gerenciadas e externas e um notislake S3 local, tudo em 127.0.0.1.",
+    "meta.title": "Notisbook — Notebook de dados local para macOS · Process anything. Locally.",
+    "meta.desc": "Um notebook local para engenharia de dados no macOS: construa pipelines em Spark (local e AWS Glue 6.0) e DuckDB sobre um S3 local, um catálogo AWS Glue local e tabelas Delta Lake, Apache Iceberg, Apache Hudi e Parquet, tudo em 127.0.0.1.",
     "skip": "Pular para o conteúdo",
     "nav.how": "Como funciona", "nav.examples": "Exemplos", "nav.features": "Recursos", "nav.compare": "Comparativo", "nav.install": "Instalação",
     "nav.metadata": "Metadados",
     "nav.tables": "Tabelas",
     "aria.icons": "Ícones coloridos",
     "aria.wsregion": "Ilustração do app Notisbook",
-    "hero.hint": "Role para o lado para ver a estação inteira.",
+    "hero.hint": "Role para o lado para ver o app inteiro.",
     "tb.eyebrow": "SEÇÃO 1.1 · MAPA DE ARMAZENAMENTO",
     "tb.title": "Dois buckets. O LOCATION escolhe um.",
     "tb.lead": "Para onde vão os arquivos de uma tabela depende de uma coisa só: se o <code>CREATE TABLE</code> tem <code>LOCATION</code>. Sem ele, a tabela é gerenciada e vai para o bucket reservado <code>notisbook-managed</code>; com ele, a tabela é externa e fica onde você apontar, no <code>notislake</code> ou em outro bucket do MinIO local. O Spark, o Iceberg e o catálogo AWS Glue local seguem as mesmas regras; a Seção 2 mostra isso na prática.",
@@ -1182,8 +1182,8 @@ duckdb.__version__</pre></div>
     "aria.metadata": "Painéis de metadados",
     "copy": "Copiar", "copied": "Copiado",
     "hero.badge": "v0.15.0 · macOS · Apache 2.0",
-    "hero.title": "Uma Data Workstation dos anos 1970. Qualquer engine.",
-    "hero.lead": "Como seria processar big data em um computador dos anos 1970? O Notisbook é uma Data Workstation de uma linha do tempo alternativa, onde as engines já estão instaladas no gabinete. Spark (local, ou AWS Glue 6.0 em Docker) e DuckDB rodam lado a lado como runtimes; Delta Lake, Apache Iceberg, Apache Hudi e Parquet são os formatos de tabela. Cada tabela fica em um único catálogo persistente, e o runtime Glue grava em um catálogo AWS Glue local. Uma tabela sem <code>LOCATION</code> é gerenciada e fica em <code>s3a://notisbook-managed/&lt;schema&gt;/&lt;tabela&gt;</code>; uma com <code>LOCATION</code> é externa e mantém seus arquivos. Tudo escuta em <code>127.0.0.1</code>.",
+    "hero.title": "Construa pipelines localmente. Leve para a AWS.",
+    "hero.lead": "O Notisbook é um notebook local para engenharia de dados. Escreva pipelines em Spark e DuckDB no seu Mac usando as mesmas peças que você roda na AWS: S3, catálogo Glue e Glue 6.0, com tabelas Delta Lake, Iceberg, Hudi e Parquet. Tudo roda em <code>127.0.0.1</code>.",
     "hero.cta1": "Começar agora", "hero.cta2": "Explorar o código",
     "hero.termcomment": "# abre http://127.0.0.1:8765/?token=&lt;token&gt; no navegador",
     "how.eyebrow": "SEÇÃO 1 · PROCEDIMENTO DE OPERAÇÃO",
@@ -1258,7 +1258,7 @@ duckdb.__version__</pre></div>
     "mx.caption": "Cada jar é fixado com seu sha256 e conferido no download.",
     "cmp.eyebrow": "SEÇÃO 4 · TABELA DE COMPATIBILIDADE",
     "cmp.title": "Por que não montar tudo à mão com pip install?",
-    "cmp.lead": "Você pode montar uma stack de dados local manualmente, como os operadores faziam com cabos e paciência. O Notisbook faz essa montagem por você e a mantém consistente.",
+    "cmp.lead": "Você pode montar uma stack de dados local manualmente: Spark, um catálogo Glue, um endpoint S3 e os formatos de tabela. O Notisbook faz essa montagem por você e a mantém consistente.",
     "cmp.c0": "Recurso", "cmp.c2": "Jupyter + engines instaladas à mão", "cmp.c3": "Notebooks gerenciados na nuvem",
     "cmp.r1": "Jars de Delta, Iceberg e Hudi", "cmp.r1a": "Fixados por linha do Spark, verificados por sha256", "cmp.r1b": "Você resolve versões e downloads", "cmp.r1c": "Depende do provedor",
     "cmp.r2": "Catálogo de tabelas persistente", "cmp.r2a": "SQLite, visível sem nenhum kernel", "cmp.r2b": "Você configura um metastore", "cmp.r2c": "Fornecido pela plataforma",
@@ -1296,7 +1296,7 @@ duckdb.__version__</pre></div>
     "lk.1t": "Listagem do código-fonte", "lk.1p": "A listagem completa: navegue pelo repositório, abra issues e acompanhe o desenvolvimento.",
     "lk.2t": "Releases", "lk.2p": "Wheel, constraints, pacotes do MinIO, SHA256SUMS e install.sh.",
     "lk.4t": "Histórico de revisões", "lk.4p": "Notas de versão de cada release, a partir da 0.1.0.",
-    "ft.foot": "FIM DO MANUAL · Apache 2.0 · macOS · Process anything. Locally."
+    "ft.foot": "Apache 2.0 · macOS · Process anything. Locally."
   };
   var EN = {};
   var current = "en";
