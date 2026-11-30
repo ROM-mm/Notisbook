@@ -1,9 +1,9 @@
-"""Supervisor do MinIO local (notislake): sobe, vigia, reinicia e para o processo.
+"""Supervisor do storage local (notislake): sobe, vigia, reinicia e para o processo.
 
-Um `NOTISBOOK_HOME` tem um único supervisor: `flock` exclusivo em `<home>/minio/run/notislake.lock`
-(fd não herdável) vale até em SIGKILL. O MinIO roda em sessão própria, com a credencial só no `env`
-do `Popen` (nunca em argv nem em `os.environ`). Um órfão de execução anterior é achado pelo pidfile
-(pid + create_time) e por varredura psutil, e encerrado antes da nova subida.
+Um `NOTISBOOK_HOME` tem um único supervisor: `flock` exclusivo em `<home>/storage/run/notislake.lock`
+(fd não herdável) vale até em SIGKILL. O storage roda em sessão própria, com a credencial só no `env`
+do `Popen` (nunca em argv nem em `os.environ`), ligado só em loopback. Um órfão de execução anterior é
+achado pelo pidfile (pid + create_time) e por varredura psutil, e encerrado antes da nova subida.
 
 `start()` é síncrono e levanta `StartError`; depois disso uma thread monitora o processo e o reinicia
 com backoff. Mensagens ao operador vão para stderr; `snapshot()` só expõe códigos e textos fixos.
@@ -29,9 +29,17 @@ import psutil
 
 from ..config import default_home
 from . import binary
-from .bootstrap import READY_TIMEOUT_S, BootstrapError, ensure_layout, ensure_managed_bucket, wait_ready
+from .bootstrap import (
+    READY_TIMEOUT_S,
+    BootstrapError,
+    ensure_layout,
+    ensure_managed_bucket,
+    wait_ready,
+)
 from .credentials import Credentials, CredentialsError, load_or_create
+from .paths import StoragePaths
 from .ports import LOOPBACK, is_free, pick_free_ports
+from .storage_engine import PROFILE
 
 STOP_GRACE_S = 10.0
 KILL_WAIT_S = 5.0
@@ -59,19 +67,19 @@ class State(StrEnum):
 # Textos fixos expostos pela API; detalhes (caminhos, causas) vão só para o stderr.
 _MESSAGES = {
     "locked": "A pasta de dados já está em uso por outro Notisbook.",
-    "binary_missing": "MinIO indisponível: binário ausente ou não instalado.",
-    "binary_invalid": "MinIO indisponível: o pacote do binário foi recusado na verificação.",
-    "unsupported_platform": "MinIO indisponível: sistema ou arquitetura sem binário.",
-    "permission": "Sem permissão para usar a pasta de dados do MinIO.",
-    "io_error": "Falha de disco ao preparar a pasta do MinIO.",
-    "credentials": "A credencial do MinIO está ilegível ou inválida.",
-    "port_conflict": "Não foi possível obter portas livres para o MinIO.",
-    "start_failed": "O MinIO encerrou ao subir.",
-    "not_ready": "O MinIO não ficou pronto no prazo.",
+    "binary_missing": "Storage indisponível: binário ausente ou não instalado.",
+    "binary_invalid": "Storage indisponível: o pacote do binário foi recusado na verificação.",
+    "unsupported_platform": "Storage indisponível: sistema ou arquitetura sem binário.",
+    "permission": "Sem permissão para usar a pasta de dados do storage.",
+    "io_error": "Falha de disco ao preparar a pasta do storage.",
+    "credentials": "A credencial do storage está ilegível ou inválida.",
+    "port_conflict": "Não foi possível obter portas livres para o storage.",
+    "start_failed": "O storage encerrou ao subir.",
+    "not_ready": "O storage não ficou pronto no prazo.",
     "layout": "Não foi possível criar o bucket e os prefixos do notislake.",
-    "orphan": "Não foi possível encerrar um MinIO órfão de execução anterior.",
-    "crash_loop": "O MinIO encerrou repetidamente e deixou de ser reiniciado.",
-    "internal": "Erro interno ao supervisionar o MinIO.",
+    "orphan": "Não foi possível encerrar um storage órfão de execução anterior.",
+    "crash_loop": "O storage encerrou repetidamente e deixou de ser reiniciado.",
+    "internal": "Erro interno ao supervisionar o storage.",
 }
 
 
@@ -117,46 +125,13 @@ class LocalConnection:
     __str__ = __repr__
 
 
-@dataclass(frozen=True)
-class _Paths:
-    root: Path
-
-    @property
-    def run(self) -> Path:
-        return self.root / "run"
-
-    @property
-    def data(self) -> Path:
-        return self.root / "data"
-
-    @property
-    def logs(self) -> Path:
-        return self.root / "logs"
-
-    @property
-    def lock(self) -> Path:
-        return self.run / "notislake.lock"
-
-    @property
-    def pidfile(self) -> Path:
-        return self.run / "minio.pid"
-
-    @property
-    def log(self) -> Path:
-        return self.logs / "minio.log"
-
-    @property
-    def layout_marker(self) -> Path:
-        return self.run / "layout.state"
-
-
 class LockBusyError(Exception):
     """O flock da pasta de dados está com outro processo."""
 
 
 def lock_path(home: Path) -> Path:
     """Arquivo do flock que garante um único backend por `NOTISBOOK_HOME`."""
-    return _Paths(home / "minio").lock
+    return StoragePaths.for_home(home).lock
 
 
 def acquire_flock(path: Path) -> int:
@@ -173,6 +148,29 @@ def acquire_flock(path: Path) -> int:
     return fd
 
 
+class HomeLock:
+    """Flocks do home retidos juntos."""
+
+    def __init__(self, fds: list[int]) -> None:
+        self._fds = fds
+
+    def release(self) -> None:
+        fds, self._fds = self._fds, []
+        for fd in fds:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def acquire_home_lock(home: Path) -> HomeLock:
+    """Toma sem bloquear o flock do home (app e `--install-default-runtimes` compartilham este).
+
+    `LockBusyError` se está com outro processo.
+    """
+    return HomeLock([acquire_flock(lock_path(home))])
+
+
 def _say(message: str) -> None:
     print(f"Notisbook: {message}", file=sys.stderr, flush=True)
 
@@ -182,10 +180,9 @@ def _now() -> datetime:
 
 
 def _child_env(credentials: Credentials) -> dict[str, str]:
-    """Ambiente do MinIO: sem `MINIO_*`/`MC_*` herdados; a credencial existe só aqui."""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("MINIO_", "MC_"))}
-    env["MINIO_ROOT_USER"] = credentials.user
-    env["MINIO_ROOT_PASSWORD"] = credentials.password
+    """Ambiente do storage: sem as variáveis do motor herdadas; a credencial existe só aqui."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(PROFILE.env_prefixes)}
+    env.update(PROFILE.credential_env(credentials.user, credentials.password))
     return env
 
 
@@ -206,16 +203,16 @@ def _terminate(proc: subprocess.Popen) -> None:
             pass
 
 
-def _looks_like_minio(cmdline: list[str]) -> bool:
-    return bool(cmdline) and os.path.basename(cmdline[0]).startswith("minio")
+def _looks_like_storage(cmdline: list[str]) -> bool:
+    return bool(cmdline) and os.path.basename(cmdline[0]).startswith(PROFILE.binary_name)
 
 
 class NotislakeSupervisor:
-    """Ciclo de vida do MinIO local; thread-safe. `home` default: `default_home()`."""
+    """Ciclo de vida do storage local; thread-safe. `home` default: `default_home()`."""
 
     def __init__(self, home: Path | None = None) -> None:
         self._home = home if home is not None else default_home()
-        self._paths = _Paths(self._home / "minio")
+        self._paths = StoragePaths.for_home(self._home)
         self._lock = threading.RLock()
         self._stop_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -226,10 +223,10 @@ class NotislakeSupervisor:
         self._last_ports: tuple[int, int] | None = None
         self._error: SupervisorError | None = None
         self._credentials: Credentials | None = None
-        self._minio: Path | None = None
+        self._binary: Path | None = None
         self._proc: subprocess.Popen | None = None
         self._started_at = 0.0
-        self._lock_fd: int | None = None
+        self._home_lock: HomeLock | None = None
         self._thread: threading.Thread | None = None
 
     def __repr__(self) -> str:
@@ -242,7 +239,7 @@ class NotislakeSupervisor:
 
 
     def start(self) -> None:
-        """Sobe o MinIO e só retorna em `running`; levanta `StartError` (estado fica `failed`).
+        """Sobe o storage e só retorna em `running`; levanta `StartError` (estado fica `failed`).
 
         Exige `stopped`. Após falha, o flock continua retido até `stop()` (ou `retry()`).
         """
@@ -263,11 +260,11 @@ class NotislakeSupervisor:
             raise exc from None
         except Exception as exc:  # noqa: BLE001
             self._fail(StartError("internal"))
-            raise StartError("internal", f"erro interno ao subir o MinIO ({type(exc).__name__})") from None
+            raise StartError("internal", f"erro interno ao subir o storage ({type(exc).__name__})") from None
         self._spawn_thread(self._monitor, proc)
 
     def stop(self) -> None:
-        """Para o MinIO (SIGTERM, 10 s, SIGKILL), remove o pidfile e solta o flock; idempotente."""
+        """Para o storage (SIGTERM, 10 s, SIGKILL), remove o pidfile e solta o flock; idempotente."""
         with self._stop_lock:
             with self._lock:
                 if self._state is State.STOPPED:
@@ -301,7 +298,7 @@ class NotislakeSupervisor:
             )
 
     def connection(self) -> LocalConnection | None:
-        """Endpoint e credenciais do MinIO local; `None` fora de `running`."""
+        """Endpoint e credenciais do storage local; `None` fora de `running`."""
         with self._lock:
             if self._state is not State.RUNNING or self._ports is None or self._credentials is None:
                 return None
@@ -356,12 +353,12 @@ class NotislakeSupervisor:
 
 
     def _bring_up(self) -> tuple[subprocess.Popen, tuple[int, int]]:
-        """Prepara pastas, trava, encerra órfãos, instala o binário e sobe o MinIO até a prontidão."""
+        """Prepara pastas, trava, encerra órfãos, instala o binário e sobe o storage até a prontidão."""
         self._prepare_dirs()
         self._acquire_lock()
         self._reap_orphans()
         self._credentials = self._load_credentials()
-        self._minio = self._install()
+        self._binary = self._install()
         return self._launch(None)
 
     def _prepare_dirs(self) -> None:
@@ -377,10 +374,10 @@ class NotislakeSupervisor:
             raise StartError("permission", f"sem permissão de leitura/escrita em {paths.data}")
 
     def _acquire_lock(self) -> None:
-        if self._lock_fd is not None:
+        if self._home_lock is not None:
             return
         try:
-            self._lock_fd = acquire_flock(self._paths.lock)
+            self._home_lock = acquire_home_lock(self._home)
         except LockBusyError:
             raise StartError(
                 "locked", f"a pasta de dados {self._home} já está em uso por outro Notisbook; use outro NOTISBOOK_HOME"
@@ -389,34 +386,30 @@ class NotislakeSupervisor:
             raise StartError("io_error", f"não foi possível abrir {self._paths.lock} ({exc.strerror})") from None
 
     def _release_lock(self) -> None:
-        fd, self._lock_fd = self._lock_fd, None
-        if fd is None:
-            return
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        held, self._home_lock = self._home_lock, None
+        if held is not None:
+            held.release()
 
     def _load_credentials(self) -> Credentials:
         try:
             return load_or_create(self._home)
         except CredentialsError as exc:
-            raise StartError("credentials", f"credencial do MinIO inválida: {exc}") from None
+            raise StartError("credentials", f"credencial do storage inválida: {exc}") from None
         except OSError as exc:
             raise StartError("io_error", f"falha ao preparar a credencial ({exc.strerror})") from None
 
     def _install(self) -> Path:
         try:
-            return binary.install(self._home).minio
+            return binary.install(self._home).binary
         except binary.BinaryNotInstalledError as exc:
-            raise StartError("binary_missing", f"MinIO indisponível: binário ausente. {exc}") from None
+            raise StartError("binary_missing", f"storage indisponível: binário ausente. {exc}") from None
         except binary.BinaryIntegrityError as exc:
-            raise StartError("binary_invalid", f"MinIO indisponível: pacote recusado. {exc}") from None
+            raise StartError("binary_invalid", f"storage indisponível: pacote recusado. {exc}") from None
         except binary.UnsupportedPlatformError as exc:
-            raise StartError("unsupported_platform", f"MinIO indisponível: {exc}") from None
+            raise StartError("unsupported_platform", f"storage indisponível: {exc}") from None
         except binary.BinaryError as exc:
             code = "permission" if isinstance(exc.__cause__, PermissionError) else "io_error"
-            raise StartError(code, f"MinIO indisponível: {exc}") from None
+            raise StartError(code, f"storage indisponível: {exc}") from None
         except OSError as exc:
             raise StartError("io_error", f"falha ao instalar o binário ({exc.strerror})") from None
 
@@ -439,23 +432,23 @@ class NotislakeSupervisor:
             proc = psutil.Process(pid)
             if abs(proc.create_time() - created) > _CREATE_TIME_TOLERANCE_S:
                 return None  # pid reutilizado por outro processo
-            return proc if _looks_like_minio(proc.cmdline()) else None
+            return proc if _looks_like_storage(proc.cmdline()) else None
         except (OSError, ValueError, TypeError, KeyError, psutil.Error):
             return None
 
     def _sweep(self) -> Iterator[psutil.Process]:
-        """Processos `minio server` que usam o `data/` deste home (cobre pidfile perdido)."""
+        """Processos do storage (`<binário> server`) que usam o `data/` deste home (cobre pidfile perdido)."""
         data = str(self._paths.data)
         real = os.path.realpath(data)
         for proc in psutil.process_iter(["pid", "cmdline"]):
             cmd = proc.info.get("cmdline") or []
-            if proc.pid == os.getpid() or "server" not in cmd or not _looks_like_minio(cmd):
+            if proc.pid == os.getpid() or "server" not in cmd or not _looks_like_storage(cmd):
                 continue
             if any(a == data or (a.startswith("/") and os.path.realpath(a) == real) for a in cmd[1:]):
                 yield proc
 
     def _kill_orphan(self, proc: psutil.Process) -> None:
-        _say(f"encerrando MinIO órfão (pid {proc.pid}) de uma execução anterior.")
+        _say(f"encerrando storage órfão (pid {proc.pid}) de uma execução anterior.")
         try:
             proc.terminate()
             _, alive = psutil.wait_procs([proc], timeout=STOP_GRACE_S)
@@ -467,7 +460,7 @@ class NotislakeSupervisor:
         except psutil.AccessDenied:
             alive = [proc]
         if alive:
-            raise StartError("orphan", f"não foi possível encerrar o MinIO órfão (pid {proc.pid})")
+            raise StartError("orphan", f"não foi possível encerrar o storage órfão (pid {proc.pid})")
 
 
     def _launch(self, preferred: tuple[int, int] | None) -> tuple[subprocess.Popen, tuple[int, int]]:
@@ -491,7 +484,7 @@ class NotislakeSupervisor:
                 if not ok:
                     _terminate(proc)
                     self._remove_pidfile()
-            _say(f"porta do MinIO ocupada ({ports[0]}/{ports[1]}); tentando outras ({attempt + 1}/{PORT_ATTEMPTS}).")
+            _say(f"porta do storage ocupada ({ports[0]}/{ports[1]}); tentando outras ({attempt + 1}/{PORT_ATTEMPTS}).")
         raise StartError("port_conflict")
 
     @staticmethod
@@ -547,10 +540,10 @@ class NotislakeSupervisor:
         if self._stop_event.is_set():
             raise _StopRequested
         if proc.poll() is None:
-            raise StartError("not_ready", f"o MinIO não respondeu em {READY_TIMEOUT_S:g}s; veja {self._paths.log}")
+            raise StartError("not_ready", f"o storage não respondeu em {READY_TIMEOUT_S:g}s; veja {self._paths.log}")
         if any(not is_free(p) for p in ports):
             return
-        raise StartError("start_failed", f"o MinIO encerrou ao subir (código {proc.returncode}); veja {self._paths.log}")
+        raise StartError("start_failed", f"o storage encerrou ao subir (código {proc.returncode}); veja {self._paths.log}")
 
     def _rotate_log(self) -> None:
         log = self._paths.log
@@ -563,13 +556,10 @@ class NotislakeSupervisor:
     def _spawn(self, ports: tuple[int, int]) -> subprocess.Popen:
         if self._stop_event.is_set():
             raise _StopRequested
-        assert self._credentials is not None and self._minio is not None
-        argv = [
-            str(self._minio), "server", str(self._paths.data),
-            "--address", f"{LOOPBACK}:{ports[0]}",
-            "--console-address", f"{LOOPBACK}:{ports[1]}",
-            "--quiet",
-        ]  # fmt: skip
+        assert self._credentials is not None and self._binary is not None
+        argv = PROFILE.server_argv(
+            str(self._binary), str(self._paths.data), f"{LOOPBACK}:{ports[0]}", f"{LOOPBACK}:{ports[1]}"
+        )
         self._rotate_log()
         try:
             log_fd = os.open(self._paths.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, _FILE_MODE)
@@ -586,9 +576,9 @@ class NotislakeSupervisor:
                 start_new_session=True,
             )
         except PermissionError as exc:
-            raise StartError("permission", f"sem permissão para executar {self._minio} ({exc.strerror})") from None
+            raise StartError("permission", f"sem permissão para executar {self._binary} ({exc.strerror})") from None
         except OSError as exc:
-            raise StartError("start_failed", f"não foi possível executar {self._minio} ({exc.strerror})") from None
+            raise StartError("start_failed", f"não foi possível executar {self._binary} ({exc.strerror})") from None
         finally:
             os.close(log_fd)
         with self._lock:
@@ -600,16 +590,16 @@ class NotislakeSupervisor:
         try:
             created = psutil.Process(proc.pid).create_time()
             payload = json.dumps({"pid": proc.pid, "create_time": created, "api_port": ports[0], "console_port": ports[1]})
-            fd, tmp = tempfile.mkstemp(dir=self._paths.run, prefix=".minio-", suffix=".tmp")
+            fd, tmp = tempfile.mkstemp(dir=self._paths.run, prefix=".storage-", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
             os.replace(tmp, self._paths.pidfile)
         except (OSError, psutil.Error) as exc:
-            _say(f"não foi possível gravar o pidfile do MinIO ({type(exc).__name__}); órfãos serão achados por varredura.")
+            _say(f"não foi possível gravar o pidfile do storage ({type(exc).__name__}); órfãos serão achados por varredura.")
 
     def _remove_pidfile(self) -> None:
         """Remove o pidfile só se esta instância detém o flock; sem ele o arquivo é de outro Notisbook."""
-        if self._lock_fd is None:
+        if self._home_lock is None:
             return
         self._paths.pidfile.unlink(missing_ok=True)
 
@@ -621,14 +611,14 @@ class NotislakeSupervisor:
         except _StopRequested:
             return
         except StartError as exc:
-            _say(f"nova tentativa do MinIO falhou: {exc}")
+            _say(f"nova tentativa do storage falhou: {exc}")
             self._fail(exc)
             return
         except Exception as exc:  # noqa: BLE001
-            _say(f"erro interno ao tentar subir o MinIO ({type(exc).__name__}).")
+            _say(f"erro interno ao tentar subir o storage ({type(exc).__name__}).")
             self._fail(StartError("internal"))
             return
-        _say(f"MinIO (notislake) em execução na porta {ports[0]}.")
+        _say(f"Storage (notislake) em execução na porta {ports[0]}.")
         self._monitor(proc)
 
     def _monitor(self, proc: subprocess.Popen) -> None:
@@ -637,7 +627,7 @@ class NotislakeSupervisor:
         except _StopRequested:
             return
         except Exception as exc:  # noqa: BLE001
-            _say(f"erro interno no monitor do MinIO ({type(exc).__name__}).")
+            _say(f"erro interno no monitor do storage ({type(exc).__name__}).")
             self._fail(StartError("internal"))
 
     def _wait_exit(self, proc: subprocess.Popen) -> bool:
@@ -659,7 +649,7 @@ class NotislakeSupervisor:
                 self._remove_pidfile()
                 code = proc.returncode
             if consecutive >= len(BACKOFF_S):
-                _say(f"MinIO (notislake) falhou após {len(BACKOFF_S)} reinícios; veja {self._paths.log}.")
+                _say(f"Storage (notislake) falhou após {len(BACKOFF_S)} reinícios; veja {self._paths.log}.")
                 self._fail(StartError("crash_loop"))
                 return
             delay = BACKOFF_S[consecutive]
@@ -675,7 +665,7 @@ class NotislakeSupervisor:
             if not self._transition(State.RESTARTING):
                 return False
             self._restarts += 1
-        _say(f"MinIO (notislake) encerrou (código {code}); reiniciando em {delay:g}s ({attempt}/{len(BACKOFF_S)}).")
+        _say(f"Storage (notislake) encerrou (código {code}); reiniciando em {delay:g}s ({attempt}/{len(BACKOFF_S)}).")
         return True
 
     def _respawn(self) -> subprocess.Popen | None:
@@ -683,8 +673,8 @@ class NotislakeSupervisor:
         try:
             proc, ports = self._launch(self._last_ports)
         except StartError as exc:
-            _say(f"MinIO (notislake) não voltou: {exc}")
+            _say(f"Storage (notislake) não voltou: {exc}")
             return None
         self._enter_running(proc, ports)
-        _say(f"MinIO (notislake) voltou a responder na porta {ports[0]}.")
+        _say(f"Storage (notislake) voltou a responder na porta {ports[0]}.")
         return proc

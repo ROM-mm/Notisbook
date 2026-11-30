@@ -5,7 +5,6 @@ import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .spark.bundles import WAREHOUSE_DIR
 from .spark.kernelspec import ENVS_DIR
 
 # Bind is always loopback; there is intentionally no way to configure it.
@@ -21,7 +20,7 @@ def default_root(home: Path) -> Path:
 
 
 def default_home() -> Path:
-    """Notisbook data root: `$NOTISBOOK_HOME` or `~/.notisbook`; holds `envs/`, `warehouse/` and `catalog.db`."""
+    """Notisbook data root: `$NOTISBOOK_HOME` or `~/.notisbook`; holds `envs/` and `catalog.db`."""
     configured = os.environ.get("NOTISBOOK_HOME")
     return Path(configured).expanduser() if configured else Path.home() / ".notisbook"
 
@@ -31,7 +30,6 @@ def ensure_home(settings:"Settings") -> None:
     for folder in (
         settings.home,
         settings.home / ENVS_DIR,
-        settings.home / WAREHOUSE_DIR,
     ):
         folder.mkdir(parents=True, exist_ok=True)
 

@@ -221,7 +221,7 @@ def _home(request: Request) -> Path:
 
 
 def _is_s3a(location: str) -> bool:
-    return location.startswith(S3A_PREFIX)
+    return locations.canonical(location).startswith(S3A_PREFIX)  # `s3://` é sinônimo de entrada
 
 
 class _Store:
@@ -241,7 +241,7 @@ class _Store:
             return self._writer
         expected = self._grant.s3a_fingerprint
         if expected is None:
-            raise _s3a_refused("O kernel foi aberto sem conexão S3A; reinicie-o para gravar em s3a", commit)
+            raise _s3a_refused("O kernel foi aberto sem conexão S3; reinicie-o para gravar em s3", commit)
         try:
             conn = self.opener()
         except ConfigInvalid:
@@ -249,7 +249,7 @@ class _Store:
         except objectstore.Unavailable:
             raise _unavailable("O armazenamento S3 está indisponível", commit) from None
         if not hmac.compare_digest(expected, fingerprint(conn)):
-            raise _s3a_refused("A conexão do S3 mudou depois da abertura do kernel; reinicie-o para gravar em s3a", commit)
+            raise _s3a_refused("A conexão do S3 mudou depois da abertura do kernel; reinicie-o para gravar em s3", commit)
         self._writer = conn
         return conn
 
@@ -511,6 +511,7 @@ def _read_raw_metadata(location: str, grant: RuntimeGrant, store: _Store) -> dic
     """`metadata.json` local (dentro das pastas montadas) ou em `s3a://<bucket>/...` (lido com teto)."""
     if not _is_s3a(location):
         return iceberg_jdbc.read_metadata_within(location, grant.roots)
+    location = locations.canonical(location)
     try:
         locations.parse_location(location)
     except locations.InvalidLocation:
@@ -531,7 +532,7 @@ def _table_path(location: str, grant: RuntimeGrant) -> Path:
         real_root = Path(os.path.realpath(root))
         if real != real_root and is_within(real, real_root):
             return real
-    raise _bad_request("A location deve ficar numa pasta montada no container ou em s3a://<bucket>/<pasta>")
+    raise _bad_request("A location deve ficar numa pasta montada no container ou em s3://<bucket>/<pasta>")
 
 
 def _s3a_table(location: str) -> locations.Location:
@@ -542,7 +543,7 @@ def _s3a_table(location: str) -> locations.Location:
     try:
         return locations.parse_location(location)
     except locations.InvalidLocation:
-        raise _bad_request("A location s3a deve ser s3a://<bucket>/<pasta> sem segmentos vazios, '.' ou '..'") from None
+        raise _bad_request("A location s3 deve ser s3://<bucket>/<pasta> sem segmentos vazios, '.' ou '..'") from None
 
 
 def _table_target(location: str, grant: RuntimeGrant) -> Path | locations.Location:
@@ -573,11 +574,11 @@ _DESTINATION_MESSAGES = {
     "overlaps_table": "A location se sobrepõe à pasta de outra tabela registrada",
     "pending_cleanup": "A pasta da tabela anterior ainda aguarda exclusão por um kernel Spark/Glue; rode uma célula nele e tente de novo",
     "managed_rename": "Tabela gerenciada não pode ser renomeada: a pasta fica em notisbook-managed/<namespace>/<tabela>; crie a nova e copie os dados",
-    "too_shallow": "A location s3a deve ter ao menos uma pasta dentro do bucket",
+    "too_shallow": "A location s3 deve ter ao menos uma pasta dentro do bucket",
     "bad_segment": "A location, o namespace ou o nome da tabela tem segmento inválido",
     "bad_bucket": "O nome do bucket da location é inválido",
-    "not_s3": "A location deve ser s3a://<bucket>/<pasta>",
-    "schema_location_not_managed": "A location do namespace deve ser s3a://notisbook-managed/<namespace>",
+    "not_s3": "A location deve ser s3://<bucket>/<pasta>",
+    "schema_location_not_managed": "A location do namespace deve ser s3://notisbook-managed/<namespace>",
     "namespace_case_collision": "Já existe um namespace que difere só pela caixa de letras",
 }
 
@@ -930,11 +931,15 @@ def _commit_table(
                 raise IcebergError(409, "CommitFailedException", f"Requisito não atendido: {requirement.type}") from None
         if base is not None:  # a pasta antiga deixaria de ser protegida no purge e os write.*.path gravados não seriam reavaliados
             for update in updates:
-                if isinstance(update, SetLocationUpdate) and update.location.rstrip("/") != base.location.rstrip("/"):
+                if isinstance(update, SetLocationUpdate) and locations.canonical(update.location).rstrip("/") != locations.canonical(base.location).rstrip("/"):
                     raise _bad_request("Alterar a location de uma tabela existente não é suportado")
+        applied = [  # metadata guarda a forma interna (`s3a://`), mesmo que o cliente envie `s3://`
+            u.model_copy(update={"location": locations.canonical(u.location)}) if isinstance(u, SetLocationUpdate) else u
+            for u in updates
+        ]
         try:
             new = update_table_metadata(
-                base or _empty_metadata(), updates, enforce_validation=base is None, metadata_location=location or None
+                base or _empty_metadata(), applied, enforce_validation=base is None, metadata_location=location or None
             )
         except Exception as exc:  # noqa: BLE001 - o pyiceberg levanta ValueError, ValidationError e exceções próprias
             log.info("atualização de metadata recusada: %s", type(exc).__name__)
@@ -967,7 +972,7 @@ def _drop_table(
         if location:
             _require_inside_roots(location, grant)
         if purge and location and _is_s3a(location):  # S3 não tem rename: nada de `s3a` é apagado
-            raise _bad_request("O purge de tabelas em s3a não é suportado: o purge foi recusado e nada foi removido")
+            raise _bad_request("O purge de tabelas em s3 não é suportado: o purge foi recusado e nada foi removido")
         # Sem warehouse local, nenhuma tabela é apagada pelo backend: o purge de tabela local só remove a linha e a
         # gerenciada (`<warehouse>/<ns>/<t>`) entra na fila de exclusão, que o kernel executa depois de rechecar o uso.
         managed = bool(location) and _is_s3a(location) and iceberg_jdbc.is_managed_s3a(location, ns, table)

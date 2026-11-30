@@ -17,20 +17,20 @@ export interface NotislakeLocal {
   error: { code: string; message: string } | null;
 }
 
-/** `local` é `null` quando o app sobe sem supervisor do MinIO. */
+/** `local` é `null` quando o app sobe sem supervisor do storage local. */
 export interface NotislakeStatus {
   mode: NotislakeMode;
   local: NotislakeLocal | null;
 }
 
-/** Conexão do MinIO local exibida no modo automático; nunca inclui a secret key. */
+/** Conexão do storage local exibida no modo automático; nunca inclui a secret key. */
 export interface NotislakeLocalConnection {
   endpoint: string;
   access_key: string;
   region: string;
 }
 
-/** `mode=invalid` traz só o campo inconsistente; `automatic` traz o MinIO local (`null` se parado). */
+/** `mode=invalid` traz só o campo inconsistente; `automatic` traz o storage local (`null` se parado). */
 export type NotislakeConfig =
   | { mode: "automatic"; local: NotislakeLocalConnection | null }
   | { mode: "invalid"; field: string | null }
@@ -90,12 +90,12 @@ export function getNotislakeStatus(signal?: AbortSignal): Promise<NotislakeStatu
   return request<NotislakeStatus>(`${BASE}/status`, { signal });
 }
 
-/** 202 com o estado; 409 `not_failed` se o MinIO local não está em falha. */
+/** 202 com o estado; 409 `not_failed` se o storage local não está em falha. */
 export function retryNotislake(): Promise<{ state: NotislakeLocalState }> {
   return request<{ state: NotislakeLocalState }>(`${BASE}/retry`, { method: "POST" });
 }
 
-/** Credencial do MinIO local, sob demanda e só para cópia; 409 `not_running` fora de `running`. Nunca guardar nem logar. */
+/** Credencial do storage local, sob demanda e só para cópia; 409 `not_running` fora de `running`. Nunca guardar nem logar. */
 export function getNotislakeLocalCredentials(): Promise<{ user: string; password: string }> {
   return request<{ user: string; password: string }>(`${BASE}/local/credentials`);
 }
@@ -220,8 +220,8 @@ const MANAGE_MESSAGES: Record<NotislakeManageErrorCode, string> = {
   catalog_unavailable: "Could not read the catalog, so nothing was deleted. Try again.",
   content_changed: "The content changed since the confirmation. Review and confirm again.",
   delete_in_progress: "Another delete is in progress. Try again when it finishes.",
-  manual_mode_unsupported: "Creating and deleting is only available with the local MinIO.",
-  notislake_unavailable: "MinIO is not running.",
+  manual_mode_unsupported: "Creating and deleting is only available with the local storage.",
+  notislake_unavailable: "Local storage is not running.",
   table_location_in_use: "A registered table uses this location. Drop the table first.",
 };
 

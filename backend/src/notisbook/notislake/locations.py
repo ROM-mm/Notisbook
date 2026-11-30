@@ -1,4 +1,4 @@
-"""Locations S3 do MinIO: bucket gerenciado reservado, regra única de destino das tabelas e sobreposição.
+"""Locations S3 do storage: bucket gerenciado reservado, regra única de destino das tabelas e sobreposição.
 
 Módulo autocontido (só stdlib) para ser importado por catálogo, REST e hook sem ciclos; o hook o recebe como
 texto. Não consulta rede nem disco: toda decisão é sintática e a sobreposição recebe as locations já conhecidas
@@ -185,7 +185,7 @@ def managed_table(uri: str) -> bool:
 
 
 def _folded(location: Location) -> tuple[str, tuple[str, ...]]:
-    """Bucket e segmentos sem caixa: o MinIO roda em disco que não distingue `Silver` de `silver`."""
+    """Bucket e segmentos sem caixa: o storage roda em disco que não distingue `Silver` de `silver`."""
     return location.bucket, tuple(part.casefold() for part in location.segments)
 
 

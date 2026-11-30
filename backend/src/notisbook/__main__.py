@@ -36,6 +36,7 @@ from .maintenance import (
     update,
 )
 from .notislake import binary
+from .notislake.storage_engine import PROFILE
 from .notislake.supervisor import NotislakeSupervisor, StartError
 from .onboarding import run_onboarding, saved_or_default_root
 from .runtimes.docker import catalog as docker_catalog
@@ -48,8 +49,8 @@ GRACEFUL_SHUTDOWN_S = 5
 # Prazo total do fallback que para os containers do app depois que o servidor sai.
 FALLBACK_STOP_BUDGET_S = 20.0
 FALLBACK_STOP_GRACE_S = 10
-# Prazo do `minio --version` na checagem do pacote.
-CHECK_MINIO_TIMEOUT_S = 30
+# Prazo do `--version` do binário na checagem do pacote.
+CHECK_STORAGE_TIMEOUT_S = 30
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -59,9 +60,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--root", type=Path, default=None)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument(
-        "--check-notislake",
+        "--check-storage",
         action="store_true",
-        help="install the bundled MinIO into a temporary home, verify it and exit (starts no server)",
+        help="install the bundled storage into a temporary home, verify it and exit (starts no server)",
     )
     parser.add_argument(
         "--stop-running",
@@ -97,7 +98,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     actions = [
         flag
         for flag, active in (
-            ("--check-notislake", args.check_notislake),
+            ("--check-storage", args.check_storage),
             ("--stop-running", args.stop_running),
             ("--install-default-runtimes", args.install_default_runtimes),
             ("--runtimes-summary", args.runtimes_summary),
@@ -131,7 +132,7 @@ def _server_flags_set(args: argparse.Namespace) -> bool:
     """True se alguma flag do modo servidor foi passada (argparse aceitaria `--port 1 update` em silêncio)."""
     return (
         _serve_options_set(args)
-        or args.check_notislake
+        or args.check_storage
         or args.stop_running
         or args.install_default_runtimes
         or args.runtimes_summary
@@ -140,8 +141,8 @@ def _server_flags_set(args: argparse.Namespace) -> bool:
     )
 
 
-def _check_notislake() -> int:
-    """Instala o pacote MinIO num home temporário, confere o sha e roda `minio --version`; 0 = válido.
+def _check_storage() -> int:
+    """Instala o pacote de storage num home temporário, confere o sha e roda `--version`; 0 = válido.
 
     Nunca toca no home real nem sobe servidor. As mensagens saem em inglês (stderr em falha).
     """
@@ -149,36 +150,32 @@ def _check_notislake() -> int:
         with tempfile.TemporaryDirectory(prefix="notisbook-check-") as tmp:
             installed = binary.install(Path(tmp))
             result = subprocess.run(
-                [str(installed.minio), "--version"],
+                [str(installed.binary), *PROFILE.version_args],
                 capture_output=True,
                 text=True,
-                timeout=CHECK_MINIO_TIMEOUT_S,
+                timeout=CHECK_STORAGE_TIMEOUT_S,
                 check=False,
             )
-    except binary.BinaryNotInstalledError:
-        print(
-            f"Notisbook: notislake check failed: package not found; {binary.DIST_ENV} is unset or points to a missing "
-            f"path, and the default directory {binary.default_dist_dir()} does not exist.",
-            file=sys.stderr,
-        )
+    except binary.BinaryNotInstalledError as exc:
+        print(f"Notisbook: storage check failed: {exc}.", file=sys.stderr)
         return 1
     except binary.BinaryIntegrityError:
-        print("Notisbook: notislake check failed: the package does not match the checksums in the manifest.", file=sys.stderr)
+        print("Notisbook: storage check failed: the package does not match the checksums in the manifest.", file=sys.stderr)
         return 1
     except binary.UnsupportedPlatformError:
-        print("Notisbook: notislake check failed: no MinIO build for this platform.", file=sys.stderr)
+        print("Notisbook: storage check failed: no storage build for this platform.", file=sys.stderr)
         return 1
     except binary.BinaryError as exc:
-        print(f"Notisbook: notislake check failed: could not install the package ({exc}).", file=sys.stderr)
+        print(f"Notisbook: storage check failed: could not install the package ({exc}).", file=sys.stderr)
         return 1
     except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"Notisbook: notislake check failed: could not run minio --version ({exc}).", file=sys.stderr)
+        print(f"Notisbook: storage check failed: could not run the storage binary ({exc}).", file=sys.stderr)
         return 1
     if result.returncode != 0:
-        print(f"Notisbook: notislake check failed: minio --version exited with {result.returncode}.", file=sys.stderr)
+        print(f"Notisbook: storage check failed: the storage binary exited with {result.returncode}.", file=sys.stderr)
         return 1
     first_line = (result.stdout.strip().splitlines() or ["(no output)"])[0]
-    print(f"Notisbook: notislake OK (MinIO {installed.tag}: {first_line})")
+    print(f"Notisbook: storage OK (version {installed.version}: {first_line})")
     return 0
 
 
@@ -237,8 +234,8 @@ def _stop_owned_containers() -> None:
 
 
 def _start_notislake(supervisor: NotislakeSupervisor, sock: socket.socket) -> None:
-    """Sobe o MinIO ou sai: falha de subida (exit 1) e sinal/Ctrl+C na subida (128+sinal). A parada fica no `finally` do `main`."""
-    print("Notisbook: iniciando o MinIO (notislake)…", file=sys.stderr, flush=True)
+    """Sobe o storage ou sai: falha de subida (exit 1) e sinal/Ctrl+C na subida (128+sinal). A parada fica no `finally` do `main`."""
+    print("Notisbook: iniciando o storage (notislake)…", file=sys.stderr, flush=True)
     try:
         supervisor.start()
     except StartError as exc:
@@ -257,7 +254,7 @@ def _start_notislake(supervisor: NotislakeSupervisor, sock: socket.socket) -> No
 
 
 def _stop_notislake(supervisor: NotislakeSupervisor) -> None:
-    """Para o MinIO; SIGINT é ignorado (como no fallback dos containers) para um Ctrl+C a mais não abortar a parada."""
+    """Para o storage; SIGINT é ignorado (como no fallback dos containers) para um Ctrl+C a mais não abortar a parada."""
     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         supervisor.stop()
@@ -276,7 +273,7 @@ class TerminationSignal(KeyboardInterrupt):
 class _ShutdownSignals:
     """SIGTERM/SIGHUP pelo caminho ordenado: antes do servidor interrompem a subida; com ele, pedem `should_exit`.
 
-    Depois que o servidor sai (`close()`), os sinais são ignorados para não interromper a parada do MinIO.
+    Depois que o servidor sai (`close()`), os sinais são ignorados para não interromper a parada do storage.
     """
 
     SIGNALS = (signal.SIGTERM, signal.SIGHUP)
@@ -328,8 +325,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(update.run(args.target_version))
     if args.command == "uninstall":
         sys.exit(uninstall.run(assume_yes=args.yes))
-    if args.check_notislake:
-        sys.exit(_check_notislake())
+    if args.check_storage:
+        sys.exit(_check_storage())
     if args.stop_running:
         sys.exit(_stop_running())
     if args.install_default_runtimes:
@@ -363,7 +360,7 @@ def _serve(args: argparse.Namespace, signals: _ShutdownSignals) -> None:
     run_onboarding(settings.home, args.root)
     root, source, locked = _resolve_root(args.root, settings.home)
     settings = dataclasses.replace(settings, root=root, root_source=source, root_locked=locked)
-    # Antes do bind e do supervisor: uma versão diferente ainda viva precisa soltar a porta e o MinIO.
+    # Antes do bind e do supervisor: uma versão diferente ainda viva precisa soltar a porta e o storage.
     try:
         lifecycle.stop_previous_instance(settings.home, __version__)
     except lifecycle.PreviousInstanceError as exc:
@@ -410,7 +407,7 @@ def _serve(args: argparse.Namespace, signals: _ShutdownSignals) -> None:
                 _stop_owned_containers()
     finally:
         # Depois dos containers e fora do lifespan: o duplo SIGINT do `uv run` pula o lifespan, o `finally` não.
-        # Daqui em diante SIGTERM/SIGHUP não interrompem a parada do MinIO.
+        # Daqui em diante SIGTERM/SIGHUP não interrompem a parada do storage.
         signals.close()
         sock.close()
         _stop_notislake(supervisor)

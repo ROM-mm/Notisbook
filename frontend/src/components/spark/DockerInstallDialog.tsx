@@ -148,7 +148,7 @@ export function DockerInstallDialog({ runtime, recreate, connectionsDir, job, on
         <dd className={styles.mono}>{runtime.container_name}</dd>
         <dt>Mounted folders</dt>
         <dd className={styles.mono} data-testid="docker-install-mounts">
-          {mounts ? mounts.join(" · ") : connectionsDir ? `notebooks · warehouse · ${connectionsDir}` : "notebooks · warehouse"}
+          {mounts ? mounts.join(" · ") : connectionsDir ? `notebooks · ${connectionsDir}` : "notebooks"}
         </dd>
       </dl>
 

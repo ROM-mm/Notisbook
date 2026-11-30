@@ -1,117 +1,98 @@
-<div align="center">
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="frontend/public/favicon-dark.svg">
-  <img alt="Notisbook" src="frontend/public/favicon-light.svg" width="96" height="96">
-</picture>
-
 # Notisbook
 
-**A local data workstation for notebooks with Spark, DuckDB and AWS Glue on your Mac.**
+Notisbook é uma interface local de notebooks com gerenciador de ambientes Spark, pensada para quem desenvolve pipelines de dados no Mac e quer um lakehouse completo rodando na própria máquina: notebooks `.ipynb`, kernels Spark/PySpark, DuckDB e AWS Glue (via Docker), um storage S3 local (RustFS) e um catálogo de tabelas Delta, Iceberg, Hudi e Parquet — tudo sem nuvem e sem servidor compartilhado.
 
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/ROM-mm/Notisbook)](https://github.com/ROM-mm/Notisbook/releases)
-[![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20silicon-lightgrey)](#requirements)
+## Problema que Resolve
 
-</div>
+Montar um ambiente local fiel a um lakehouse costuma exigir a combinação manual de várias peças: versão de Spark compatível com a JDK, jars de Delta/Iceberg/Hudi casados com a linha do Spark, o conector S3A certo para a versão do Hadoop, um object storage compatível com S3, um catálogo de metadados e um editor de notebooks. Cada peça tem sua própria versão, credencial e configuração, e um erro de combinação só aparece em tempo de execução.
 
-## Overview
+O Notisbook empacota essas escolhas: instala runtimes com versões e hashes fixados, sobe e supervisiona o storage local, mantém um catálogo único das tabelas e entrega uma interface web local para escrever e executar os notebooks.
 
-Notisbook runs notebooks on your own machine with everything a lakehouse workflow needs: Apache Spark environments, DuckDB, an AWS Glue 6.0 container, a table catalog for Delta Lake, Apache Iceberg and Apache Hudi, and local S3-compatible storage. It installs as a single command-line tool and opens in your browser.
+## Como Funciona (conceito)
 
-## The problem it solves
+- **Uma aplicação local, um processo:** o comando `notisbook` sobe um servidor em `127.0.0.1` que serve a interface web e a API, e abre o navegador já autenticado com um token gerado a cada execução.
+- **Runtimes isolados e versionados:** cada runtime (Spark local, DuckDB, AWS Glue 6.0 em Docker) é instalado num ambiente próprio, imutável, com seus kernels Jupyter registrados só para o Notisbook.
+- **Storage S3 local:** o Notisbook sobe e vigia um servidor RustFS ligado só em loopback, com credencial gerada localmente. Os buckets aparecem no painel **Storage** como `s3://<bucket>`. Também é possível apontar para um endpoint S3 externo (conexão manual).
+- **Catálogo único:** as tabelas criadas pelos notebooks são registradas num catálogo local; o painel de catálogo mostra catálogos, schemas e tabelas sem precisar de kernel em execução.
+- **Regras de destino:** tabelas gerenciadas ficam no bucket reservado `notisbook-managed`; tabelas externas podem ficar em qualquer outro bucket. Escritas que violariam essas regras são recusadas antes de gravar.
 
-Trying lakehouse code locally usually means assembling a Spark distribution, matching table-format jars to Spark and Scala versions, finding the right JDK, running an object store, configuring a metastore and wiring credentials into every session. Notisbook manages those pieces for you and keeps them consistent across Spark, DuckDB and Glue.
+## Benefícios
 
-## How it works
+- Ambiente reproduzível: versões e hashes SHA-256 fixados para runtimes, jars, extensões DuckDB e o pacote do storage.
+- Nada é exposto na rede: servidor e storage escutam só em `127.0.0.1`.
+- Os dados do usuário (lake, catálogo, notebooks e preferências) são preservados na desinstalação.
+- Um só lugar para notebooks, storage e catálogo, com instalação e atualização por linha de comando.
 
-- **One local app.** A Python backend serves the web UI and an API on `127.0.0.1`, protected by a token printed at startup.
-- **Managed runtimes.** You install Spark versions, DuckDB versions and the AWS Glue 6.0 Docker runtime from the settings page. Each installation is validated before it becomes available.
-- **Shared catalog.** Tables created from any runtime are registered in one catalog, so a Delta, Hudi or Iceberg table written in one notebook is visible in the others.
-- **Local storage.** A bundled MinIO server, called *notislake*, stores table data in a bucket organized as `landing`, `bronze`, `silver` and `gold`. You can point Notisbook to another S3-compatible store instead.
-- **Mixed cells.** A notebook can combine Python, Spark SQL and DuckDB cells, depending on the runtime.
+Ganhos de produtividade ou desempenho não são mensurados no código e não são afirmados aqui.
 
-## Benefits
+## Casos de Uso
 
-- **Fewer setup steps:** Spark, table-format jars, S3 support and catalog configuration are installed and checked by the app.
-- **Version side by side:** several Spark and DuckDB versions can coexist; a failed installation never breaks a working one.
-- **Glue compatibility checks:** run notebooks against the AWS Glue 6.0 libraries in a local container, without an AWS account.
-- **Your data stays local:** the server listens only on your machine, and notebooks are plain `.ipynb` files.
-- **Portable output:** export notebooks as Databricks source (`.py`), `.ipynb` or a self-contained HTML report.
+- Desenvolver e testar notebooks PySpark com Delta Lake, Apache Iceberg ou Apache Hudi antes de levá-los para a nuvem.
+- Validar jobs no runtime AWS Glue 6.0 localmente, com o catálogo Glue respondido pelo próprio Notisbook.
+- Explorar dados com DuckDB lendo as mesmas tabelas Iceberg do catálogo local.
+- Organizar arquivos num lake local com as pastas `landing/`, `bronze/`, `silver/` e `gold/` criadas no bucket `notislake`.
+- Exportar notebooks como `.ipynb`, `.py` (formato de fonte Databricks) ou relatório HTML estático.
 
-## Use cases
+## Para Quem é
 
-- Prototype Delta Lake, Iceberg or Hudi pipelines before moving them to a cluster.
-- Test a PySpark job against a specific Spark version or the AWS Glue 6.0 runtime.
-- Query lakehouse tables quickly with DuckDB.
-- Learn the medallion layout (`bronze`, `silver`, `gold`) with the bundled sample notebooks.
-- Prepare a notebook locally and export it to Databricks.
+Engenheiras e engenheiros de dados e analytics que trabalham num **Mac com Apple silicon** (a aplicação só suporta essa plataforma) e querem um lakehouse local para desenvolvimento.
 
-## Who it is for
+## Começo Rápido (básico)
 
-Data engineers, analytics engineers and students who work with Spark and lakehouse formats and want a local environment on a Mac with Apple silicon.
+Pré-requisitos: macOS em Apple silicon. Para runtimes Spark, uma JDK 17 ou 21; para o runtime AWS Glue, Docker (por exemplo, Colima) em execução.
 
-## Requirements
-
-- macOS on Apple silicon (native or Rosetta shell).
-- A JDK for local Spark: 17 for Spark 3.x; 21 or 17 for Spark 4.x.
-- Docker through Colima, only for the AWS Glue runtime (at least 15 GiB free to build the image).
-- `uv` is installed automatically by the installer when missing.
-
-## Quick start
-
-Install the latest release:
+Instalação a partir da última release publicada:
 
 ```bash
 curl -LsSf https://github.com/ROM-mm/Notisbook/releases/latest/download/install.sh | sh
 ```
 
-Start the app:
+O instalador usa `uv tool` com Python 3.12, confere o SHA-256 de cada arquivo baixado, instala o pacote do storage em `~/.local/share/notisbook/notislake` e, numa instalação nova, instala os runtimes padrão (DuckDB e Spark local) e os notebooks de exemplo.
+
+Para abrir a aplicação:
 
 ```bash
 notisbook
 ```
 
-It prints an address like `http://127.0.0.1:8765/?token=…` and opens it in your browser. On first run, sample notebooks for Spark, Glue and DuckDB are added to your notebooks folder.
+Para desenvolver a partir do código-fonte, o script `./start.sh` na raiz do repositório compila o frontend quando necessário, gera o pacote do storage e sobe o backend com `uv run` (requer `uv`, `node` e `npm`).
 
-## Usage examples
-
-```bash
-notisbook --port 9000                 # use another port
-notisbook --root ~/projects/notebooks # use a specific notebooks folder
-notisbook --no-browser                # do not open the browser
-notisbook --stop-running              # stop the running instance
-notisbook update                      # update to the latest release
-notisbook update --version X.Y.Z      # install a specific release
-notisbook uninstall                   # remove the app, keep your data
-```
-
-Your data lives in `~/.notisbook` (or `$NOTISBOOK_HOME`) and is kept on uninstall.
-
-To run from a source checkout (requires `uv`, `node` and `npm`):
+## Exemplos de Uso
 
 ```bash
-./start.sh
+notisbook --port 9000 --no-browser   # outra porta, sem abrir o navegador
+notisbook --root ~/meus-notebooks    # fixa a pasta de notebooks nesta execução (a interface não a troca)
+notisbook --check-storage            # confere o pacote do storage numa pasta temporária
+notisbook --runtimes-summary         # lista os runtimes Spark e DuckDB instalados
+notisbook update                     # atualiza para a última release (--version X.Y.Z escolhe outra; downgrade é recusado)
+notisbook uninstall                  # remove a aplicação; preserva os dados
 ```
 
-## More details
+Num notebook com runtime Spark local, tabelas sem `LOCATION` vão para o bucket gerenciado e caminhos `s3://` são aceitos:
 
-- [Architecture](docs/ARCHITECTURE.md) and [diagrams](docs/arch/)
-- [Architecture decision records](docs/adr/)
-- [HTTP API (OpenAPI)](docs/api/swagger.yaml)
-- [Changelog](CHANGELOG.md)
-- [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+```python
+spark.sql("CREATE TABLE bronze.vendas (id INT, valor DOUBLE) USING delta")
+spark.read.parquet("s3://notislake/landing/vendas/")
+```
 
-## License
+## Onde Encontrar Mais Detalhes
 
-Notisbook is licensed under the [Apache License 2.0](LICENSE). The MinIO binaries distributed with releases keep their own license (GNU AGPLv3), included in the MinIO package.
+- [Arquitetura](docs/ARCHITECTURE.md)
+- [Diagramas](docs/arch/) — contexto, containers, componentes, implantação e fluxo de dados
+- [Decisões arquiteturais](docs/adr/)
+- [Contrato da API HTTP](docs/api/swagger.yaml)
+- [Histórico de versões](CHANGELOG.md), [Como contribuir](CONTRIBUTING.md) e [Segurança](SECURITY.md)
+
+## Licença
+
+Apache License 2.0 — ver [LICENSE](LICENSE).
 
 ---
 
-**Author:** Romerito Morais
+**Autor:** DataEduca Platform
 
-**Version:** 20261124164049
+**Versão:** 20261130191730
 
-**Date:** 2026-11-24 16:40:49
+**Data:** 2026-11-30 19:17:30
 
 **SKILL:** Document

@@ -4,7 +4,7 @@ Uso: uv run --project backend python scripts/build_release.py [--checksums-only]
 Etapas: build do frontend, cópia para `_frontend/`, `uv build`, conferência
 do `index.html`, constraints do uv.lock, gate de wheel binária (macOS arm64),
 SHA256SUMS (inclui o install.sh) e sha256 da wheel e do sdist.
-`--checksums-only` só regenera o SHA256SUMS, exigindo os tarballs do MinIO.
+`--checksums-only` só regenera o SHA256SUMS, exigindo os tarballs do storage.
 """
 
 from __future__ import annotations
@@ -28,8 +28,8 @@ BACKEND = ROOT / "backend"
 DIST = BACKEND / "dist"
 EMBEDDED = BACKEND / "src" / "notisbook" / "_frontend"
 INDEX_IN_ARCHIVE = "notisbook/_frontend/index.html"
-MINIO_DIST = DIST / "notislake"
-MINIO_MANIFEST = BACKEND / "src" / "notisbook" / "notislake" / "minio_manifest.json"
+STORAGE_DIST = DIST / "notislake"
+STORAGE_MANIFEST = BACKEND / "src" / "notisbook" / "notislake" / "storage_manifest.json"
 SUMS_NAME = "SHA256SUMS"
 # Publicado como asset ao lado da wheel; `notisbook update` o confere contra o SHA256SUMS antes de executá-lo.
 INSTALL_SCRIPT = ROOT / "install.sh"
@@ -160,43 +160,43 @@ def check_binary_wheels(constraints: Path) -> None:
             print(f"gate de wheel binária ok: {platform} ({len(resolved)} pacotes)", flush=True)
 
 
-def minio_tarball_names() -> list[str]:
-    with MINIO_MANIFEST.open("rb") as fh:
+def storage_tarball_names() -> list[str]:
+    with STORAGE_MANIFEST.open("rb") as fh:
         archs = json.load(fh)["archs"]
     return [archs[key]["tarball"] for key in sorted(archs)]
 
 
-def stage_minio_tarballs(*, required: bool) -> list[str]:
+def stage_storage_tarballs(*, required: bool) -> list[str]:
     """Copia os tarballs de `dist/notislake/` para `dist/`.
 
     O SHA256SUMS usa nomes base e é conferido num diretório plano com os assets
     baixados da release; por isso os tarballs precisam estar ao lado da wheel.
     """
-    names = minio_tarball_names()
-    missing = [n for n in names if not (MINIO_DIST / n).is_file()]
+    names = storage_tarball_names()
+    missing = [n for n in names if not (STORAGE_DIST / n).is_file()]
     if missing and required:
-        raise ReleaseError(f"tarballs do MinIO ausentes em {MINIO_DIST}: {', '.join(missing)}")
+        raise ReleaseError(f"tarballs do storage ausentes em {STORAGE_DIST}: {', '.join(missing)}")
     if missing:
         print(
-            f"aviso: tarballs do MinIO ausentes em {MINIO_DIST} ({', '.join(missing)}); "
-            f"{SUMS_NAME} sai sem eles. Rode build_minio.py e depois "
+            f"aviso: tarballs do storage ausentes em {STORAGE_DIST} ({', '.join(missing)}); "
+            f"{SUMS_NAME} sai sem eles. Rode build_storage.py e depois "
             "`build_release.py --checksums-only`.",
             file=sys.stderr,
         )
         return []
     for name in names:
-        shutil.copy2(MINIO_DIST / name, DIST / name)
+        shutil.copy2(STORAGE_DIST / name, DIST / name)
     return names
 
 
-def write_checksums(version: str, *, require_minio: bool) -> Path:
+def write_checksums(version: str, *, require_storage: bool) -> Path:
     wheels = list(DIST.glob(f"notisbook-{version}-*.whl"))
     constraints = DIST / f"constraints-{version}.txt"
     if len(wheels) != 1 or not constraints.is_file():
         raise ReleaseError(f"wheel e constraints de {version} não encontradas em {DIST}")
     if not INSTALL_SCRIPT.is_file():
         raise ReleaseError(f"{INSTALL_SCRIPT.name} não encontrado em {ROOT}")
-    names = [wheels[0].name, constraints.name, *stage_minio_tarballs(required=require_minio)]
+    names = [wheels[0].name, constraints.name, *stage_storage_tarballs(required=require_storage)]
     entries = [(DIST / n, n) for n in names] + [(INSTALL_SCRIPT, INSTALL_SCRIPT.name)]
     sums = DIST / SUMS_NAME
     sums.write_text("".join(f"{sha256(path)}  {name}\n" for path, name in entries))
@@ -221,13 +221,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--checksums-only",
         action="store_true",
-        help="só regenera o SHA256SUMS (wheel, constraints e tarballs do MinIO, que passam a ser obrigatórios)",
+        help="só regenera o SHA256SUMS (wheel, constraints e tarballs do storage, que passam a ser obrigatórios)",
     )
     args = parser.parse_args(argv)
     try:
         version = read_version()
         if args.checksums_only:
-            print(f"{SUMS_NAME}: {write_checksums(version, require_minio=True)}")
+            print(f"{SUMS_NAME}: {write_checksums(version, require_storage=True)}")
             return 0
         build_frontend(skip_npm_ci=args.skip_npm_ci)
         embed_frontend()
@@ -235,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         check_contains_index(sdist, wheel, version)
         constraints = export_constraints(version)
         check_binary_wheels(constraints)
-        sums = write_checksums(version, require_minio=False)
+        sums = write_checksums(version, require_storage=False)
     except ReleaseError as exc:
         print(f"erro: {exc}", file=sys.stderr)
         return 1

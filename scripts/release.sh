@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Publica uma versão do Notisbook: versão + tag + build + release no GitHub
-# com wheel, constraints, binários do MinIO, SHA256SUMS e install.sh.
+# com wheel, constraints, pacote do storage, SHA256SUMS e install.sh.
 # Uso: ./scripts/release.sh [--dry-run | --local-install] <versão X.Y.Z>
 # --local-install é o ensaio: instala a versão neste Mac sem publicar nada.
 set -euo pipefail
@@ -24,7 +24,7 @@ uso() {
 Uso: scripts/release.sh [--dry-run | --local-install] <versão>
 
 Publica o Notisbook <versão> (formato X.Y.Z) no GitHub (wheel, constraints,
-binários do MinIO, SHA256SUMS e install.sh).
+pacote do storage, SHA256SUMS e install.sh).
 
 Opções:
   --dry-run          executa só as conferências e imprime os comandos de
@@ -32,8 +32,8 @@ Opções:
   --local-install    ensaio: gera o build da versão e a instala neste Mac a
                      partir de backend/dist/local-<versão>/, sem commit, tag,
                      push nem release (o pyproject.toml é restaurado ao fim).
-                     Reaproveita o tarball do MinIO de backend/dist/notislake/
-                     ou o da última release; só compila (Docker) se não houver.
+                     Reaproveita o tarball do storage de backend/dist/notislake/;
+                     sem ele, baixa e reempacota o binário upstream.
                      Não combina com --dry-run
   -h, --help         mostra esta ajuda
 EOF
@@ -146,9 +146,9 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 TAG="v$VERSION"
-# notislake: tarballs do minio/mc compilados por scripts/build_minio.py (saem em backend/dist, ignorado pelo git)
-MINIO_MANIFEST="backend/src/notisbook/notislake/minio_manifest.json"
-MINIO_DIST="backend/dist/notislake"
+# notislake: tarball do storage gerado por scripts/build_storage.py (sai em backend/dist, ignorado pelo git)
+STORAGE_MANIFEST="backend/src/notisbook/notislake/storage_manifest.json"
+STORAGE_DIST="backend/dist/notislake"
 DIST="backend/dist"
 CONSTRAINTS_PATH="$DIST/constraints-$VERSION.txt"
 SUMS_PATH="$DIST/SHA256SUMS"
@@ -165,16 +165,9 @@ info "Conferindo pré-requisitos"
 for cmd in git gh uv npm shasum python3; do
   command -v "$cmd" >/dev/null 2>&1 || die "comando não encontrado: $cmd"
 done
-# O build do notislake roda num container; em --dry-run nada é compilado e,
-# em --local-install, o Docker só é exigido se o MinIO precisar ser compilado
-if [ "$DRY_RUN" -eq 0 ] && [ "$LOCAL_INSTALL" -eq 0 ]; then
-  command -v docker >/dev/null 2>&1 || die "comando não encontrado: docker"
-  docker info >/dev/null 2>&1 || die "docker indisponível (daemon parado?)"
-fi
-
 cd "$ROOT"
 [ "$(git rev-parse --show-toplevel)" = "$ROOT" ] || die "$ROOT não é a raiz de um repositório git próprio"
-[ -f scripts/build_release.py ] && [ -f scripts/build_minio.py ] && [ -f "$INSTALL_SH" ] && [ -f backend/pyproject.toml ] && [ -f frontend/package.json ] \
+[ -f scripts/build_release.py ] && [ -f scripts/build_storage.py ] && [ -f "$INSTALL_SH" ] && [ -f backend/pyproject.toml ] && [ -f frontend/package.json ] \
   || die "$ROOT não parece a raiz do Notisbook-app"
 
 # Notas da release: corpo da seção "## [X.Y.Z]" do CHANGELOG.md, sem o cabeçalho,
@@ -244,32 +237,29 @@ versao_maior "$VERSION" "$versao_atual" || die "a versão $VERSION deve ser maio
 
 info "Conferências ok para $TAG"
 
-# Preenche MINIO_NAMES/MINIO_SHAS com os tarballs e sha256 do manifesto
-carregar_manifesto_minio() {
-  MINIO_NAMES=()
-  MINIO_SHAS=()
+# Preenche STORAGE_NAMES/STORAGE_SHAS com os tarballs e sha256 do manifesto
+carregar_manifesto_storage() {
+  STORAGE_NAMES=()
+  STORAGE_SHAS=()
   local nome sha
   while read -r nome sha; do
-    MINIO_NAMES+=("$nome")
-    MINIO_SHAS+=("$sha")
+    STORAGE_NAMES+=("$nome")
+    STORAGE_SHAS+=("$sha")
   done < <(python3 -c 'import json, sys
 for _, a in sorted(json.load(open(sys.argv[1]))["archs"].items()):
-    print(a["tarball"], a["sha256"])' "$MINIO_MANIFEST")
-  [ "${#MINIO_NAMES[@]}" -gt 0 ] || die "nenhum tarball listado em $MINIO_MANIFEST"
+    print(a["tarball"], a["sha256"])' "$STORAGE_MANIFEST")
+  [ "${#STORAGE_NAMES[@]}" -gt 0 ] || die "nenhum tarball listado em $STORAGE_MANIFEST"
 }
 
-# Baixa o tarball <nome> da última release para $MINIO_DIST, se o sha256 bater com
-# o manifesto (<sha esperado>). Retorna 1 se não houver release/asset para baixar.
-baixar_minio() {
-  local nome="$1" esperado="$2" destino="$WORKDIR/minio-download" sha_arquivo
-  rm -rf "$destino" && mkdir -p "$destino"
-  info "Baixando $nome da última release publicada"
-  gh release download --repo "$REPO_SLUG" -p "$nome" --dir "$destino" >/dev/null 2>&1 || return 1
-  [ -f "$destino/$nome" ] || return 1
-  sha_arquivo="$(shasum -a 256 "$destino/$nome" | awk '{print $1}')"
-  [ "$sha_arquivo" = "$esperado" ] \
-    || die "o $nome da última release tem sha256 diferente do manifesto ($sha_arquivo != $esperado); a release mais recente usa outro build do MinIO. Compile com Docker removendo o tarball de $MINIO_DIST ou atualize o manifesto"
-  mkdir -p "$MINIO_DIST" && mv "$destino/$nome" "$MINIO_DIST/$nome"
+# Confere que cada tarball do manifesto existe em $STORAGE_DIST com o sha256 esperado.
+conferir_tarballs_storage() {
+  local i sha_arquivo
+  for i in "${!STORAGE_NAMES[@]}"; do
+    [ -f "$STORAGE_DIST/${STORAGE_NAMES[$i]}" ] || die "tarball esperado não encontrado: $STORAGE_DIST/${STORAGE_NAMES[$i]}"
+    sha_arquivo="$(shasum -a 256 "$STORAGE_DIST/${STORAGE_NAMES[$i]}" | awk '{print $1}')"
+    [ "$sha_arquivo" = "${STORAGE_SHAS[$i]}" ] \
+      || die "sha256 de ${STORAGE_NAMES[$i]} difere do manifesto ($sha_arquivo != ${STORAGE_SHAS[$i]}); remova o arquivo de $STORAGE_DIST para gerar de novo"
+  done
 }
 
 # Ensaio local: gera a versão pedida e a instala neste Mac. Sem commit, tag, push
@@ -279,33 +269,25 @@ local_install() {
 
   WORKDIR="$(mktemp -d)"
 
-  # MinIO antes de tocar no pyproject: uma falha aqui não deixa nada alterado
+  # Storage antes de tocar no pyproject: uma falha aqui não deixa nada alterado
   ETAPA="build notislake"
-  info "Preparando os binários do notislake"
-  carregar_manifesto_minio
-  for i in "${!MINIO_NAMES[@]}"; do
-    nome="${MINIO_NAMES[$i]}"
-    if [ -f "$MINIO_DIST/$nome" ]; then
-      info "Reaproveitando $MINIO_DIST/$nome"
-    elif ! baixar_minio "$nome" "${MINIO_SHAS[$i]}"; then
+  info "Preparando o pacote do storage"
+  carregar_manifesto_storage
+  for i in "${!STORAGE_NAMES[@]}"; do
+    nome="${STORAGE_NAMES[$i]}"
+    if [ -f "$STORAGE_DIST/$nome" ]; then
+      info "Reaproveitando $STORAGE_DIST/$nome"
+    else
       faltando+=("$nome")
     fi
   done
   if [ "${#faltando[@]}" -gt 0 ]; then
-    aviso "sem tarball reaproveitável (${faltando[*]}); será preciso compilar o MinIO"
-    command -v docker >/dev/null 2>&1 || die "comando não encontrado: docker (necessário para compilar o MinIO)"
-    docker info >/dev/null 2>&1 || die "docker indisponível (daemon parado?)"
-    rm -rf "$MINIO_DIST"
-    run uv run --frozen --project backend python scripts/build_minio.py --out "$MINIO_DIST"
-    git diff --quiet -- "$MINIO_MANIFEST" || die "$MINIO_MANIFEST mudou após o build; revise e faça commit antes de ensaiar"
+    aviso "sem tarball reaproveitável (${faltando[*]}); será gerado a partir do binário upstream"
+    rm -rf "$STORAGE_DIST"
+    run uv run --frozen --project backend python scripts/build_storage.py --out "$STORAGE_DIST"
+    git diff --quiet -- "$STORAGE_MANIFEST" || die "$STORAGE_MANIFEST mudou após o build; revise e faça commit antes de ensaiar"
   fi
-  for i in "${!MINIO_NAMES[@]}"; do
-    nome="${MINIO_NAMES[$i]}"
-    [ -f "$MINIO_DIST/$nome" ] || die "tarball esperado não encontrado: $MINIO_DIST/$nome"
-    sha_arquivo="$(shasum -a 256 "$MINIO_DIST/$nome" | awk '{print $1}')"
-    [ "$sha_arquivo" = "${MINIO_SHAS[$i]}" ] \
-      || die "sha256 de $MINIO_DIST/$nome difere do manifesto ($sha_arquivo != ${MINIO_SHAS[$i]}); remova o arquivo para baixar/compilar de novo"
-  done
+  conferir_tarballs_storage
 
   # Versão só durante o build (restaurada logo após, ou por limpar em erro/Ctrl+C)
   ETAPA="versão"
@@ -336,8 +318,8 @@ local_install() {
   info "Montando $local_dir"
   rm -rf "$local_dir" && mkdir -p "$local_dir"
   cp "${wheels[0]}" "$CONSTRAINTS_PATH" "$SUMS_PATH" "$INSTALL_SH" "$local_dir/"
-  for nome in "${MINIO_NAMES[@]}"; do
-    cp "$MINIO_DIST/$nome" "$local_dir/"
+  for nome in "${STORAGE_NAMES[@]}"; do
+    cp "$STORAGE_DIST/$nome" "$local_dir/"
   done
   (cd "$local_dir" && shasum -a 256 -c SHA256SUMS) || die "SHA256SUMS não confere com os arquivos de $local_dir"
 
@@ -426,26 +408,21 @@ fi
 
 # notislake: antes do push, para que uma falha aqui ainda não tenha publicado nada
 ETAPA="build notislake"
-info "Compilando os binários do notislake"
-carregar_manifesto_minio
-MINIO_ASSETS=()
-for nome in "${MINIO_NAMES[@]}"; do
-  MINIO_ASSETS+=("$DIST/$nome")
+info "Gerando o pacote do storage"
+carregar_manifesto_storage
+STORAGE_ASSETS=()
+for nome in "${STORAGE_NAMES[@]}"; do
+  STORAGE_ASSETS+=("$DIST/$nome")
 done
 if [ "$DRY_RUN" -eq 0 ]; then
-  rm -rf "$MINIO_DIST"
+  rm -rf "$STORAGE_DIST"
 fi
-run uv run --project backend python scripts/build_minio.py --out "$MINIO_DIST"
+run uv run --project backend python scripts/build_storage.py --out "$STORAGE_DIST"
 if [ "$DRY_RUN" -eq 0 ]; then
-  # O build regrava o manifesto; ele precisa já estar commitado e igual ao que foi compilado
-  git diff --quiet -- "$MINIO_MANIFEST" || die "$MINIO_MANIFEST mudou após o build; revise, faça commit e rode a release de novo"
-  for i in "${!MINIO_NAMES[@]}"; do
-    [ -f "$MINIO_DIST/${MINIO_NAMES[$i]}" ] || die "tarball esperado não encontrado: $MINIO_DIST/${MINIO_NAMES[$i]}"
-    # O install.sh valida o tarball pelo SHA256SUMS; o arquivo publicado precisa bater com o manifesto
-    sha_arquivo="$(shasum -a 256 "$MINIO_DIST/${MINIO_NAMES[$i]}" | awk '{print $1}')"
-    [ "$sha_arquivo" = "${MINIO_SHAS[$i]}" ] \
-      || die "sha256 de ${MINIO_NAMES[$i]} difere do manifesto ($sha_arquivo != ${MINIO_SHAS[$i]})"
-  done
+  # O build regrava o manifesto; ele precisa já estar commitado e igual ao que foi gerado
+  git diff --quiet -- "$STORAGE_MANIFEST" || die "$STORAGE_MANIFEST mudou após o build; revise, faça commit e rode a release de novo"
+  # O install.sh valida o tarball pelo SHA256SUMS; o arquivo publicado precisa bater com o manifesto
+  conferir_tarballs_storage
 fi
 
 # SHA256SUMS definitivo: exige os tarballs, que são copiados para backend/dist
@@ -454,7 +431,7 @@ info "Gerando SHA256SUMS"
 run uv run --project backend python scripts/build_release.py --checksums-only
 if [ "$DRY_RUN" -eq 0 ]; then
   [ -f "$SUMS_PATH" ] || die "artefato esperado não encontrado: $SUMS_PATH"
-  for asset in "${MINIO_ASSETS[@]}"; do
+  for asset in "${STORAGE_ASSETS[@]}"; do
     [ -f "$asset" ] || die "tarball esperado não encontrado: $asset"
     grep -q "  $(basename "$asset")\$" "$SUMS_PATH" || die "$SUMS_PATH não lista $(basename "$asset")"
   done
@@ -464,9 +441,9 @@ if [ "$DRY_RUN" -eq 0 ]; then
 fi
 
 # Criação da release e envio dos assets num passo só: não há estado "release sem os binários"
-N_ASSETS=$((4 + ${#MINIO_ASSETS[@]}))
+N_ASSETS=$((4 + ${#STORAGE_ASSETS[@]}))
 CMD_RELEASE=(gh release create "$TAG" "$WHEEL_PATH" "$CONSTRAINTS_PATH"
-  "${MINIO_ASSETS[@]}" "$SUMS_PATH" "$INSTALL_SH"
+  "${STORAGE_ASSETS[@]}" "$SUMS_PATH" "$INSTALL_SH"
   --repo "$REPO_SLUG" --title "$TAG" --notes-file "$NOTES_FILE" --verify-tag)
 
 # Push e release

@@ -14,7 +14,7 @@ export function getDockerDetails(key: string, connectionsDir: string | null, sig
   return request<DockerRuntimeDetails>(`${runtimePath(key)}/details`, { query: connectionsQuery(connectionsDir), signal });
 }
 
-/** 202 com `job_id`; 422 por campo (`connections_dir`, `notebooks_root`, `warehouse`), 409 em alteração/sessão aberta, 404 runtime desconhecido. */
+/** 202 com `job_id`; 422 por campo (`connections_dir`, `notebooks_root`), 409 em alteração/sessão aberta, 404 runtime desconhecido. */
 export function installDockerRuntime(key: string, connectionsDir: string | null, recreate: boolean): Promise<JobAccepted> {
   return request<JobAccepted>(`${runtimePath(key)}/install`, {
     method: "POST",

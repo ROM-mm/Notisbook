@@ -1,8 +1,8 @@
 """`notisbook uninstall`: remove o software e preserva os dados do usuário.
 
-Remove: container e kernelspecs desta pasta de dados (`kernels/` dela e os legados da pasta global do Jupyter), `envs/`, `jars/` (cache compartilhado), `run/`, `minio/{bin,logs,run}`, o pacote
-MinIO e, por último, o próprio `uv tool`. Mantém `minio/data`, credenciais, `catalog.db`, warehouses,
-preferências e notebooks. Cada passo é idempotente (ausente = ok); a remoção do tool é um `execv`
+Remove: container e kernelspecs desta pasta de dados (`kernels/` dela e os legados da pasta global do Jupyter), `envs/`, `jars/` (cache compartilhado), `run/`, `storage/{bin,logs,run}`, o pacote do storage e, por último, o próprio
+`uv tool`. Mantém `storage/{data,credentials.json}`, `catalog.db`, warehouses, preferências e notebooks; o que não está na lista
+de remoção explícita não é tocado. Cada passo é idempotente (ausente = ok); a remoção do tool é um `execv`
 final porque o Python não sobrevive ao ambiente que o hospeda. As mensagens saem em inglês.
 """
 
@@ -15,14 +15,24 @@ from pathlib import Path
 from ..api import lifecycle
 from ..config import default_home
 from ..notislake import binary
-from ..notislake.supervisor import LockBusyError, acquire_flock, lock_path
+from ..notislake.paths import StoragePaths
+from ..notislake.supervisor import (
+    HomeLock,
+    LockBusyError,
+    acquire_home_lock,
+)
 from ..runtimes.docker import catalog as docker_catalog
 from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_kernelspec
-from ..runtimes.docker.service import ContainerInfo, inspect_container
+from ..runtimes.docker.service import (
+    HOME_LABEL,
+    LEGACY_WAREHOUSE_DIR,
+    ContainerInfo,
+    inspect_container,
+)
 from ..runtimes.duckdb import kernelspec as duckdb_kernelspec
 from ..spark import kernelspec as spark_kernelspec
-from ..spark.bundles import SAFETY_WAREHOUSE_DIR, WAREHOUSE_DIR
+from ..spark.bundles import SAFETY_WAREHOUSE_DIR
 from ..spark.jar_cache import JARS_DIR
 from . import toolenv
 
@@ -30,15 +40,21 @@ DOCKER_STOP_GRACE_S = 10
 DOCKER_TIMEOUT_S = 60.0
 LEGACY_ENV_GLOB = f"{spark_kernelspec.LEGACY_PREFIX}*"
 # Presença de qualquer um prova que a pasta é uma home do Notisbook (pastas como `envs/` e `run/` são genéricas).
-HOME_MARKERS = ("catalog.db", "preferences.json", "minio/credentials.json", "notislake-connection.json")
+_REL = StoragePaths.for_home(Path())
+HOME_MARKERS = (
+    "catalog.db",
+    "preferences.json",
+    _REL.credentials.as_posix(),
+    "notislake-connection.json",
+)
 # Dados que nunca são tocados (relativos à pasta de dados), só listados para o operador.
 KEEP_NAMES = (
-    "minio/data",
-    "minio/credentials.json",
+    _REL.data.as_posix(),
+    _REL.credentials.as_posix(),
     "catalog.db",
     "catalog.db-wal",
     "catalog.db-shm",
-    WAREHOUSE_DIR,
+    LEGACY_WAREHOUSE_DIR,
     SAFETY_WAREHOUSE_DIR,
     "preferences.json",
     "notebooks",
@@ -91,23 +107,23 @@ def _home_skip_reason(home: Path) -> str | None:
     return None
 
 
-def _lock_dir(home: Path) -> Path:
-    """Pasta do flock do backend (a do `lock_path` do supervisor); só pode sumir depois de o lock ser liberado."""
-    return lock_path(home).parent
+def _lock_dirs(home: Path) -> list[Path]:
+    """Pasta do flock do backend; só some depois de o lock ser solto."""
+    return [StoragePaths.for_home(home).lock.parent]
 
 
 def _remove_paths(home: Path) -> list[Path]:
     """Pastas de software desta home que existem agora (a ordem é a da remoção); vazio se `home` não for validada."""
     if _home_skip_reason(home) is not None:
         return []
-    minio = home / "minio"
-    candidates = [home / spark_kernelspec.ENVS_DIR, spark_kernelspec.kernels_dir(home), home / JARS_DIR, *sorted(home.glob(LEGACY_ENV_GLOB)), minio / "bin", minio / "logs"]
-    candidates += [home / lifecycle.RUN_DIR, _lock_dir(home)]
+    storage = StoragePaths.for_home(home)
+    candidates = [home / spark_kernelspec.ENVS_DIR, spark_kernelspec.kernels_dir(home), home / JARS_DIR, *sorted(home.glob(LEGACY_ENV_GLOB)), storage.bin, storage.logs]
+    candidates += [home / lifecycle.RUN_DIR, *_lock_dirs(home)]
     return [p for p in candidates if p.exists() or p.is_symlink()]
 
 
 def _dist_dir() -> Path | None:
-    """Pacote MinIO padrão; nunca `NOTISBOOK_MINIO_DIST`, que é do operador."""
+    """Pacote do storage padrão; nunca o pacote apontado por `NOTISBOOK_STORAGE_DIST`, que é do operador."""
     dist = binary.default_dist_dir()
     if dist.name != "notislake" or dist.parent.name != "notisbook":
         return None
@@ -133,8 +149,16 @@ def _same_path(a: str, b: Path) -> bool:
 
 
 def _mounted_from(info: ContainerInfo, home: Path) -> bool:
-    """O container foi criado a partir desta pasta de dados: monta o `warehouse/` dela."""
-    return any(_same_path(mount, home / WAREHOUSE_DIR) for mount in info.mounts)
+    """O container foi criado a partir desta pasta de dados.
+
+    Vale a label `notisbook.home` (containers novos, mesmo com a raiz dos notebooks fora da pasta de dados) ou, nos
+    criados antes dela, a montagem exata do `<home>/warehouse` legado.
+    """
+    labeled = info.labels.get(HOME_LABEL)
+    if labeled is not None:
+        return _same_path(labeled, home)
+    legacy = home / LEGACY_WAREHOUSE_DIR
+    return any(_same_path(mount, legacy) for mount in info.mounts)
 
 
 def _assess_container(home: Path) -> str:
@@ -199,7 +223,7 @@ def _print_inventory(home: Path, env: toolenv.ToolEnv, container: str) -> None:
     remove = [_Item(f"uv tool 'notisbook' {env.version}" if env.managed else "uv tool 'notisbook' (not installed as a uv tool; skipped)")]
     dist = _dist_dir()
     if dist is not None:
-        remove.append(_Item(f"MinIO package {dist}", _path_size(dist)))
+        remove.append(_Item(f"Storage package {dist}", _path_size(dist)))
     remove += [_Item(str(p), _path_size(p)) for p in _remove_paths(home)]
     remove += [_Item(f"Jupyter kernel '{name}'") for name in _kernel_names(home)]
     remove.append(_Item(_container_line(container)))
@@ -299,16 +323,16 @@ def _clean_home(home: Path) -> list[str]:
     reason = _home_skip_reason(home)
     if reason is not None:
         print(f"Notisbook: skipped removing folders inside {home}: {reason}.", file=sys.stderr)
-    lock_dir = _lock_dir(home)
-    _clean_paths([p for p in _remove_paths(home) if p != lock_dir], failures)
+    lock_dirs = _lock_dirs(home)
+    _clean_paths([p for p in _remove_paths(home) if p not in lock_dirs], failures)
     _clean_dist(failures)
     return failures
 
 
-def _take_lock(home: Path) -> int | None:
-    """Toma o flock do backend sem bloquear; None se a pasta ainda não tem `minio/run` (nada a travar)."""
+def _take_lock(home: Path) -> HomeLock | None:
+    """Toma o flock do home sem bloquear; None se não há pasta de lock a travar."""
     try:
-        return acquire_flock(lock_path(home))
+        return acquire_home_lock(home)
     except FileNotFoundError:
         return None
 
@@ -329,7 +353,7 @@ def run(*, assume_yes: bool) -> int:
         print(f"Notisbook: {exc}", file=sys.stderr)
         return 1
     try:
-        lock_fd = _take_lock(home)
+        lock = _take_lock(home)
     except LockBusyError:
         print(f"Notisbook: another Notisbook is using the data folder {home}; close it and retry.", file=sys.stderr)
         return 1
@@ -337,9 +361,9 @@ def run(*, assume_yes: bool) -> int:
         print(f"Notisbook: cannot check the lock in {home} ({exc.strerror}).", file=sys.stderr)
         return 1
     failures = _clean_home(home)
-    if lock_fd is not None:
-        os.close(lock_fd)
-    _clean_paths([p for p in _remove_paths(home) if p == _lock_dir(home)], failures)
+    if lock is not None:
+        lock.release()
+    _clean_paths([p for p in _remove_paths(home) if p in _lock_dirs(home)], failures)
     if failures:
         print("Notisbook: some items could not be removed; the tool was kept so you can retry:", file=sys.stderr)
         for failure in failures:

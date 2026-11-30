@@ -1,0 +1,30 @@
+{
+  "archs": {
+    "darwin-arm64": {
+      "binary": {
+        "name": "rustfs",
+        "sha256": "05646b53bc37cc8d0c418158859cfd42a12cfbc2f2bf0588edc1612c506094ef"
+      },
+      "sha256": "7f9547e66a4b3f33030956b74f581da614a63bbed53d6943935cef4add4dd0bb",
+      "tarball": "notisbook-storage-1.0.7-darwin-arm64.tar.gz"
+    }
+  },
+  "engine": {
+    "access_key_env": "RUSTFS_ACCESS_KEY",
+    "binary_name": "rustfs",
+    "console_path": "/rustfs/console/",
+    "env_prefixes": [
+      "RUSTFS_"
+    ],
+    "health_path": "/health/ready",
+    "secret_key_env": "RUSTFS_SECRET_KEY",
+    "upstream_source_url": "https://github.com/rustfs/rustfs/tree/1.0.7",
+    "upstream_zip_sha256": "4b8c7cf06c9b1c640bf48efdb92f0ab6857cac2836f591f3642c81d2d2f0813f",
+    "upstream_zip_url": "https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-macos-aarch64-v1.0.7.zip",
+    "version_args": [
+      "--version"
+    ]
+  },
+  "schema": 3,
+  "version": "1.0.7"
+}

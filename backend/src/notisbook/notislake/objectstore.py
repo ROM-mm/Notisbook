@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -35,7 +35,12 @@ _LIST_RETRIES = 1
 _PROBE_RETRIES = 0  # o prazo do teste é o timeout configurado, sem multiplicar por tentativas
 _BUCKET_RETRIES = 0  # um retry após timeout com sucesso no servidor viraria um falso "já existe"/"não existe"
 _PREFIX_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f\\]")  # controle e barra invertida
-DELETE_BATCH_SIZE = 1000  # máximo de chaves por `DeleteObjects`
+DELETE_BATCH_SIZE = 1000  # máximo de chaves por `DeleteObjects` (S3 externo)
+# No storage local o `DeleteObjects` de 1000 chaves leva ~30 s: lote menor, leitura mais longa e sem retry
+# (repetir um lote lento só somaria carga; a exclusão é idempotente e o chamador pode tentar de novo).
+_LOCAL_DELETE_BATCH_SIZE = 100
+_LOCAL_DELETE_READ_TIMEOUT_S = 60.0
+_DELETE_RETRIES = 0
 
 AUTH_FAILED = "auth_failed"
 UNREACHABLE = "unreachable"
@@ -80,7 +85,7 @@ _AUTH_CODES = frozenset(
 )
 _REDIRECT_CODES = frozenset({"PermanentRedirect", "TemporaryRedirect", "Redirect"})
 _BUCKET_MISSING_CODES = frozenset({"NoSuchBucket", "404"})
-# O MinIO responde 501 NotImplemented a um ContinuationToken que ele não reconhece.
+# Alguns motores S3 respondem 501 NotImplemented a um ContinuationToken que não reconhecem.
 _TOKEN_CODES = frozenset({"InvalidArgument", "InvalidContinuationToken", "NotImplemented"})
 _TOKEN_STATUSES = frozenset({400, 501})
 _OBJECT_MISSING_CODES = frozenset({"NoSuchKey"})
@@ -95,7 +100,7 @@ _NO_FALLBACK = frozenset({AUTH_FAILED, UNREACHABLE, TIMEOUT, REDIRECT_REFUSED, B
 
 
 class Unavailable(Exception):
-    """Sem conexão utilizável: sem configuração manual e o MinIO local não está em `running`."""
+    """Sem conexão utilizável: sem configuração manual e o storage local não está em `running`."""
 
 
 class ObjectStoreError(Exception):
@@ -145,7 +150,7 @@ class _Supervisor(Protocol):
 
 
 def resolve(home: Path, supervisor: _Supervisor) -> Connection:
-    """Manual válido → manual; manual inválido → `ConfigInvalid`; sem arquivo → MinIO local ou `Unavailable`."""
+    """Manual válido → manual; manual inválido → `ConfigInvalid`; sem arquivo → storage local ou `Unavailable`."""
     manual = settings_store.load(home)
     if manual is not None:
         return Connection(
@@ -159,7 +164,7 @@ def resolve(home: Path, supervisor: _Supervisor) -> Connection:
         )
     local = supervisor.connection()
     if local is None:
-        raise Unavailable("MinIO local indisponível")
+        raise Unavailable("storage local indisponível")
     return Connection(
         source="automatic",
         endpoint=local.endpoint,
@@ -182,19 +187,24 @@ def resolve_from_app(home: Path, supervisor: _Supervisor | None) -> Connection:
 
 
 _cache_lock = threading.Lock()
-_cache: tuple[Connection, dict[int, Any]] | None = None
+_cache: tuple[Connection, dict[tuple[int, float | None], Any]] | None = None
 
 
-def make_client(connection: Connection, *, retries: int = _LIST_RETRIES) -> Any:
-    """Cliente S3 path-style para `connection`, reaproveitado por perfil de retries; só a conexão mais recente fica em cache."""
+def make_client(connection: Connection, *, retries: int = _LIST_RETRIES, read_timeout_s: float | None = None) -> Any:
+    """Cliente S3 path-style para `connection`, reaproveitado por perfil (retries, read timeout); só a conexão mais recente fica em cache.
+
+    `read_timeout_s` substitui o da conexão quando informado.
+    """
     global _cache
     with _cache_lock:
         if _cache is None or _cache[0] != connection:
             _cache = (connection, {})
         clients = _cache[1]
-        if retries not in clients:
-            clients[retries] = _build_client(connection, retries)
-        return clients[retries]
+        profile = (retries, read_timeout_s)
+        if profile not in clients:
+            effective = connection if read_timeout_s is None else replace(connection, read_timeout_s=read_timeout_s)
+            clients[profile] = _build_client(effective, retries)
+        return clients[profile]
 
 
 def _build_client(connection: Connection, retries: int) -> Any:
@@ -345,6 +355,7 @@ def create_bucket_with_folders(connection: Connection, bucket: str) -> None:
     if not valid_bucket_name(bucket):
         raise ValueError("nome de bucket inválido")
     client = make_client(connection, retries=_BUCKET_RETRIES)
+    _refuse_existing_bucket(client, bucket)
     try:
         client.create_bucket(Bucket=bucket)
     except _upstream_errors() as exc:
@@ -356,6 +367,23 @@ def create_bucket_with_folders(connection: Connection, bucket: str) -> None:
         error = _classify_bucket(exc)
         _undo_create(client, bucket)
         raise error from None
+
+
+def _refuse_existing_bucket(client: Any, bucket: str) -> None:
+    """`BUCKET_EXISTS` se `head_bucket` achar o bucket: o storage local responde 200 a `create_bucket` de bucket existente."""
+    from botocore.exceptions import ClientError
+
+    try:
+        client.head_bucket(Bucket=bucket)
+    except ClientError as exc:
+        status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if status == 404 or code in _BUCKET_MISSING_CODES:
+            return  # não existe: segue para a criação
+        raise _classify(exc) from None
+    except _upstream_errors() as exc:
+        raise _classify(exc) from None
+    raise ObjectStoreError(BUCKET_EXISTS)
 
 
 def _undo_create(client: Any, bucket: str) -> None:
@@ -404,17 +432,24 @@ def count_keys_under(connection: Connection, bucket: str, prefix: str = "") -> i
 
 
 def delete_keys(connection: Connection, bucket: str, keys: list[str]) -> int:
-    """Remove `keys` em lotes de até `DELETE_BATCH_SIZE` via `DeleteObjects` e devolve quantas processou.
+    """Remove `keys` em lotes via `DeleteObjects` e devolve quantas processou.
 
-    Chave ausente não é erro. Se o servidor recusar o lote (ou apontar falha por chave), recua para
+    Storage local (automático): lotes de 100, read timeout de 60 s e sem retry do botocore. S3 externo (manual):
+    lotes de `DELETE_BATCH_SIZE` e o timeout da conexão. Chave ausente não é erro. Se o servidor recusar o lote
+    (ou apontar falha por chave), recua para
     `delete_object` chave a chave nesse lote; falhas de conexão, credencial ou bucket inexistente
     sobem direto, pois repetir por chave não as resolveria.
     """
     if any(not key for key in keys):
         raise ValueError("chave de objeto inválida")
-    client = make_client(connection)
-    for start in range(0, len(keys), DELETE_BATCH_SIZE):
-        batch = keys[start : start + DELETE_BATCH_SIZE]
+    if connection.source == "automatic":
+        batch_size = _LOCAL_DELETE_BATCH_SIZE
+        client = make_client(connection, retries=_DELETE_RETRIES, read_timeout_s=_LOCAL_DELETE_READ_TIMEOUT_S)
+    else:
+        batch_size = DELETE_BATCH_SIZE
+        client = make_client(connection)
+    for start in range(0, len(keys), batch_size):
+        batch = keys[start : start + batch_size]
         try:
             response = client.delete_objects(
                 Bucket=bucket,
@@ -433,7 +468,7 @@ def delete_keys(connection: Connection, bucket: str, keys: list[str]) -> int:
 
 
 def delete_bucket(connection: Connection, bucket: str) -> None:
-    """Remove `bucket` vazio, sem `x-minio-force-delete`.
+    """Remove `bucket` vazio, sem forçar a remoção de objetos.
 
     Bucket com objetos levanta `ObjectStoreError(BUCKET_NOT_EMPTY)`; inexistente, `BUCKET_MISSING`.
     """

@@ -1,5 +1,5 @@
 /**
- * Estado do painel Notislake (MinIO/S3): status da conexão com polling, lista
+ * Estado do painel Notislake (storage local/S3): status da conexão com polling, lista
  * de buckets (cada um é uma raiz da árvore) e listagens por prefixo sob demanda.
  * Os nós são indexados por `<bucket>/<prefixo>` (raiz do bucket = `<bucket>/`). O polling usa setTimeout encadeado (nunca
  * sobrepõe leituras), é contado por consumidor (`start`/`stop`) e pausa com a
@@ -105,12 +105,12 @@ function parentKey(key: string): string {
   return nodeKey(bucket, cut < 0 ? "" : trimmed.slice(0, cut + 1));
 }
 
-/** Criar/excluir só no MinIO local (modo automático em `running`); no manual a API devolve 409. */
+/** Criar/excluir só no storage local (modo automático em `running`); no manual a API devolve 409. */
 export function isNotislakeManageable(status: NotislakeStatus | null): boolean {
   return status?.mode === "automatic" && status.local?.state === "running";
 }
 
-/** A árvore só é consultável com conexão manual ou com o MinIO local em `running`. */
+/** A árvore só é consultável com conexão manual ou com o storage local em `running`. */
 export function isNotislakeTreeAvailable(status: NotislakeStatus | null): boolean {
   if (!status) return false;
   if (status.mode === "manual") return true;
@@ -148,7 +148,7 @@ function clearTimer(): void {
 
 function nextDelay(status: NotislakeStatus | null): number {
   if (failures >= BACKOFF_AFTER_FAILURES) return SLOW_INTERVAL_MS;
-  // Só o MinIO local gerenciado muda de estado sozinho; os demais casos são estáveis.
+  // Só o storage local gerenciado muda de estado sozinho; os demais casos são estáveis.
   const transient = status?.mode === "automatic" && status.local !== null && status.local.state !== "running";
   return transient || status === null ? FAST_INTERVAL_MS : SLOW_INTERVAL_MS;
 }

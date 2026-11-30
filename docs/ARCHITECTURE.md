@@ -1,336 +1,164 @@
 # Arquitetura do Notisbook
 
-## Pré-requisitos
-
-- macOS em Apple Silicon (`darwin-arm64`). O instalador recusa outras plataformas (`install.sh`), e o MinIO e as extensões DuckDB exigem arm64 (`backend/src/notisbook/platform_support.py`).
-- Python `>=3.12` (`backend/pyproject.toml`), gerenciado pelo `uv` na instalação (`uv tool install --python 3.12 --managed-python`).
-- JDK 17 ou 21 para os runtimes Spark locais (`backend/src/notisbook/spark/prereqs.py`).
-- Docker (por exemplo, Colima) apenas para o runtime AWS Glue.
-- Para desenvolvimento: `uv`, `node` e `npm` (`start.sh`).
-
-Os caminhos citados neste documento são relativos à raiz do repositório. `notisbook/` abrevia `backend/src/notisbook/`.
+Este documento descreve a estrutura observada no código do repositório `Notisbook-app` (versão `0.16.0` em `backend/pyproject.toml`). Caminhos curtos como `kernels/service.py` são relativos a `backend/src/notisbook/`. O que é inferência está marcado como tal; desempenho, carga e topologia de produção não são estabelecidos pelo código.
 
 ## 1. Visão geral
 
-O Notisbook é uma estação de dados local: uma aplicação de notebooks que roda inteira na máquina da pessoa usuária, com runtimes Spark, DuckDB e AWS Glue (em Docker) e um data lake local em MinIO.
+O Notisbook é uma aplicação **local, de usuário único, para macOS em Apple silicon** (`platform_support.py`). Um único processo Python (FastAPI + Uvicorn) serve a SPA React embutida e a API HTTP/WebSocket, gerencia kernels Jupyter, instala runtimes, mantém o catálogo de tabelas em SQLite e supervisiona um servidor de object storage S3 local (**RustFS**). Tudo escuta só em `127.0.0.1`.
 
-A aplicação é **um único processo Python** (FastAPI + uvicorn). Esse processo:
+Diagramas (fonte Mermaid):
 
-- serve a SPA React já compilada e a API REST/WebSocket na mesma origem;
-- gerencia kernels Jupyter via `jupyter_client`;
-- instala e versiona os ambientes de execução (Spark, DuckDB e Glue);
-- supervisiona um processo MinIO local;
-- expõe um catálogo Iceberg REST, usado pelos kernels Docker e DuckDB.
-
-Tudo escuta só em loopback (`127.0.0.1`). O host está fixado em `notisbook/config.py` (`HOST = "127.0.0.1"`), sem opção de configuração.
+| Vista | Arquivo |
+|---|---|
+| Contexto | [docs/arch/context.mmd](arch/context.mmd) |
+| Containers | [docs/arch/container.mmd](arch/container.mmd) |
+| Componentes do backend | [docs/arch/component.mmd](arch/component.mmd) |
+| Implantação (máquina local) | [docs/arch/deployment.mmd](arch/deployment.mmd) |
+| Fluxo de dados de uma escrita de tabela | [docs/arch/data-flow.mmd](arch/data-flow.mmd) |
 
 ## 2. Estrutura do repositório
 
 | Caminho | Conteúdo |
 |---|---|
-| `backend/src/notisbook/` | backend Python: CLI, app FastAPI, kernels, runtimes, catálogo, notislake |
-| `frontend/` | SPA React 19 + TypeScript + Vite |
-| `scripts/` | `release.sh`, `build_release.py`, `build_minio.py`, `clean.py` |
-| `install.sh` | instalador publicado como asset da release |
-| `start.sh` | execução em desenvolvimento |
-| `site/` | landing page estática, publicada no GitHub Pages (`.github/workflows/pages.yml`) |
+| `backend/src/notisbook/` | Pacote Python: servidor, API, kernels, runtimes, catálogo, storage, exportação, manutenção |
+| `frontend/src/` | SPA React 19 + zustand + CodeMirror 6, compilada pelo Vite |
+| `scripts/` | `release.sh`, `build_release.py`, `build_storage.py`, `clean.py` |
+| `install.sh`, `start.sh` | Instalador de release e lançador de desenvolvimento |
+| `site/`, `.github/workflows/pages.yml` | Página estática publicada no GitHub Pages (único workflow de CI) |
 
-## 3. Processo e ciclo de vida
+## 3. Processo e servidor
 
-### 3.1 Ponto de entrada
+- **CLI** (`__main__.py`): `notisbook [--port N] [--root DIR] [--no-browser]`, ações exclusivas `--check-storage`, `--stop-running`, `--install-default-runtimes`, `--runtimes-summary`, `--seed-samples [--if-missing]` e subcomandos `update [--version X.Y.Z]` e `uninstall [--yes]`.
+- **Endereço:** `HOST = "127.0.0.1"`, sem forma de configurar (`config.py:10-11`); porta padrão `8765` (`config.py:12`). O socket é pré-ligado antes do Uvicorn e a aplicação sai com código 1 se a porta estiver ocupada (`__main__.py:304-319`).
+- **Pasta de dados:** `$NOTISBOOK_HOME` ou `~/.notisbook` (`config.py:22-25`); pasta padrão de notebooks `<home>/notebooks` (`config.py:17-19`). A raiz de notebooks resolve por `--root` (fixa na interface) > preferência salva > padrão (`__main__.py:_resolve_root`).
+- **Ordem de subida** (`__main__.py:_serve`): cria o home → garante `catalog.db` → onboarding (exemplos) → resolve a raiz → encerra instância anterior de outra versão → liga o socket → sobe o storage → grava `run/backend.json` → `uvicorn.Server.run`.
+- **Encerramento:** para os containers próprios (sem removê-los), para o storage e remove o registro (`__main__.py:400-414`). SIGTERM/SIGHUP disparam o encerramento ordenado.
+- **App FastAPI** (`app.py`): sem rotas de OpenAPI/docs (`docs_url=None, redoc_url=None, openapi_url=None`); toda resposta leva o cabeçalho `X-Notisbook: 1`, usado por `start.sh` e pela sonda de ciclo de vida para reconhecer o serviço. A SPA é montada por último (`static.py`).
+- **Troca de versão** (`api/lifecycle.py`): `<home>/run/backend.json` (0600) guarda `{pid, port, version, token}`. Uma instância viva de outra versão recebe `POST /api/lifecycle/shutdown` com o token do registro e tem até 60 s para sair; a mesma versão viva é recusada.
 
-O script de console `notisbook` aponta para `notisbook.__main__:main` (`backend/pyproject.toml`).
+## 4. Segurança e acesso local
 
-- **Flags do servidor:** `--port` (padrão `8765`, `notisbook/config.py`), `--root`, `--no-browser`, `--check-notislake`, `--stop-running`.
-- **Subcomandos:** `update [--version X.Y.Z]` e `uninstall [--yes]` (`notisbook/maintenance/`).
-
-### 3.2 Subida (`notisbook/__main__.py`, `_serve`)
-
-1. Cria a raiz de dados e prepara e migra o `catalog.db`.
-2. Roda o onboarding (cópia dos notebooks de exemplo).
-3. Resolve a raiz dos notebooks, nesta ordem: `--root` (que trava a troca pela UI), a preferência salva, `<home>/notebooks`.
-4. **Troca de versão:** lê `<home>/run/backend.json`.
-   - Se a instância viva for de outra versão, pede `POST /api/lifecycle/shutdown` com o token de lifecycle e espera até 60 s.
-   - Se for da mesma versão, encerra com erro.
-5. Abre o socket em `127.0.0.1:<porta>` antes do uvicorn. Porta ocupada encerra o processo.
-6. Inicia o supervisor do MinIO.
-7. Grava `backend.json` (pid, porta, versão e token de lifecycle; modo 0600, escrita atômica).
-8. Imprime a URL `http://127.0.0.1:<porta>/?token=…` e abre o navegador.
-9. Executa o uvicorn com `access_log=False`, porque o token trafega na query.
-
-O lifespan do app (`notisbook/app.py`) limpa os resíduos na subida: connection files órfãos, kernelspecs órfãos, containers e imagens Docker com o label de dono e pastas `.trash-*`.
-
-### 3.3 Encerramento
-
-- SIGTERM e SIGHUP acionam o encerramento ordenado.
-- O lifespan para installers, sessões de kernel e runtimes Docker.
-- Um fallback síncrono roda `docker stop -t 10` nos containers do app, com orçamento de 20 s.
-- Por fim, o MinIO é parado (SIGTERM, 10 s, SIGKILL) e `backend.json` é removido.
-
-## 4. Backend — componentes
-
-| Subpacote | Responsabilidade | Arquivos-chave |
+| Controle | Implementação | Evidência |
 |---|---|---|
-| raiz | CLI, fábrica do app, configuração, segurança, SPA, jobs, preferências, onboarding | `__main__.py`, `app.py`, `config.py`, `security.py`, `static.py`, `jobs.py` |
-| `api/` | routers FastAPI (seção 5) | 17 routers |
-| `kernels/` | sessões `jupyter_client`, protocolo WebSocket, módulos injetados no kernel | `service.py`, `protocol.py`, `catalog_hook.py`, `sql_cell.py`, `languages.py` |
-| `spark/` | matriz de bundles, instalador via uv, kernelspec, cache de jars, JDK, catálogo PyPI, libs | `bundles.py`, `installer.py`, `kernelspec.py`, `jar_cache.py`, `prereqs.py` |
-| `runtimes/docker/` | runtime AWS Glue em container persistente | `service.py`, `launch.py`, `incontainer.py`, `catalog.py` |
-| `runtimes/glue/` | Dockerfile da imagem e validador executado dentro do container | `Dockerfile`, `validate_runtime.py` |
-| `runtimes/duckdb/` | ambiente DuckDB por versão e extensões offline | `installer.py`, `manifest.py`, `extensions.json`, `hook.py` |
-| `catalog/` | `catalog.db`: registro `nb_*` e tabelas do Iceberg JdbcCatalog | `store.py`, `registry.py`, `iceberg_jdbc.py`, `schemas.py` |
-| `notislake/` | MinIO local: binário, supervisor, credencial, layout medalhão, conexão S3 manual, opções S3A | `binary.py`, `supervisor.py`, `objectstore.py`, `sparkconf.py` |
-| `notebooks/` | armazenamento de `.ipynb` isolado sob uma raiz | `store.py` |
-| `files/`, `fonts/` | listagem de pastas, seletor nativo e fontes do macOS (via `osascript`) | `browser.py`, `native_picker.py`, `system_fonts.py` |
-| `export/` | export `.py` (formato Databricks) e HTML autocontido | `py_source.py`, `html_report.py` |
-| `maintenance/` | `update` (install.sh conferido por `SHA256SUMS`) e `uninstall` (preserva dados) | `update.py`, `uninstall.py` |
+| Só loopback | Servidor e storage ligados em `127.0.0.1` | `config.py:10-11`, `notislake/storage_engine.py`, `notislake/ports.py` |
+| Token da interface | Gerado por processo (`token_urlsafe(32)`); aceito como Bearer, cookie `notisbook_token` ou `?token=`, que vira cookie `HttpOnly`/`SameSite=Strict` | `config.py:64`, `security.py:31-47` |
+| Anti DNS rebinding | Cabeçalho `Host` precisa estar na allowlist; WebSockets também conferem `Origin` | `security.py:109-137` |
+| Credenciais disjuntas | Token da UI, token de runtime por sessão (Docker/DuckDB, em memória) e token de ciclo de vida são independentes | `security.py:1-6,65-106`, `api/lifecycle.py` |
+| Log de acesso | Desligado, porque o token trafega em `?token=` na primeira carga | `__main__.py:387-395` |
+| CSP da SPA | `default-src 'self'` com `frame-ancestors 'none'`, `object-src 'none'` | `static.py:10-16` |
+| Saídas de células | DOMPurify + Shadow DOM; imagens (inclusive SVG) só como `data:` em `<img>`; `dangerouslySetInnerHTML` restrito a `components/outputs/` | `frontend/src/components/outputs/` |
+| Relatório HTML exportado | Sem JavaScript, sanitizado com `nh3`, CSP restritiva | `export/html_report.py`, `api/export.py` |
+| Segredos | Credencial do storage só no `env` do processo filho; variáveis `RUSTFS_*` herdadas são removidas; `repr` mascara segredos | `notislake/supervisor.py`, `notislake/credentials.py` |
 
-## 5. API HTTP e WebSocket
+No frontend, o token é trocado por cookie em `/api/health?token=`, mantido só em memória e retirado da URL (`frontend/src/api/auth.ts`). Esses controles são configurados no código; não substituem a segurança do próprio sistema operacional do usuário.
 
-Os routers são registrados em `notisbook/app.py`. A documentação automática do FastAPI (`/docs`, `/redoc`, `/openapi.json`) está desligada. O contrato detalhado está em `docs/api/swagger.yaml`.
+## 5. Kernels e protocolo
 
-| Prefixo | Finalidade |
+- **Gerência:** `jupyter_client` (`AsyncKernelManager`) isolado em `kernels/service.py`. Só kernelspecs de `<home>/kernels` são listados ou lançados; kernels de terceiros ficam de fora.
+- **Protocolo WebSocket v1** (`kernels/protocol.py`): canal `/api/sessions/{id}/channel`; cliente envia `execute`, `interrupt`, `restart`; servidor envia `status`, `execute_input`, `output`, `clear_output`, `execute_reply`, `error`. Códigos de fechamento 4404 (sessão desconhecida) e 4409 (conexão substituída).
+- **Linguagens por kernel** (`kernels/service.py:217-223`), recusadas no backend quando não permitidas:
+
+| Kernel | Células |
 |---|---|
-| `/api` (system) | health, pré-requisitos (uv/JDK), recursos da máquina, `/api/ws/ping` |
-| `/api/contents` | CRUD de notebooks e pastas |
-| `/api/notebooks-root` | ler e trocar a raiz dos notebooks |
-| `/api/fs` | seletor de pasta, atalhos, listagem, exclusão de pasta |
-| `/api` (sessions) | kernelspecs, sessões e canal WebSocket do kernel |
-| `/api/catalog` | árvore do catálogo, tabelas, info e schemas |
-| `/api/spark`, `/api/duckdb`, `/api/docker` | instalação, remoção e libs dos runtimes |
-| `/api` (jobs) | estado do job e stream `/api/jobs/{id}/events` |
-| `/api/notislake` | estado do MinIO, retry, credencial local, conexão S3 manual, listagem |
-| `/api/export`, `/api/samples`, `/api/appearance` | export, exemplos e fontes |
-| `/api/lifecycle` | shutdown ordenado (só loopback, com token próprio) |
-| `/api/runtime-catalog`, `/iceberg` | rotas exclusivas dos kernels de runtime (seção 8.3) |
+| Spark local | python, sql, duckdb |
+| DuckDB | python, duckdb |
+| Docker (Glue) | python, sql |
 
-### 5.1 Protocolo do canal de kernel (v1)
+- **Módulos ocultos:** uma execução silenciosa instala `_notisbook_display` (células SQL, `display`/`echo`, limite de 1000 linhas) e `_notisbook_catalog` (hook de catálogo) no kernel (`kernels/sql_cell.py`, `kernels/catalog_hook.py`). Segredos trafegam só dentro do literal do código injetado, nunca em variáveis de ambiente ou argv.
+- **Limite de saída:** 1 MB de stream por célula, depois aviso de truncamento.
 
-Definido em `notisbook/kernels/protocol.py` e espelhado em `frontend/src/ws/protocol.ts`. Todo frame é JSON com `v: 1` e `type`.
+## 6. Runtimes
 
-- **Cliente → servidor:** `execute` (`cell_id`, `code`, `language` ∈ `python|sql|duckdb`), `interrupt`, `restart`.
-- **Servidor → cliente:** `status`, `execute_input`, `output`, `clear_output`, `execute_reply`, `error`.
-- **Códigos de fechamento:** `4409` quando outra conexão assume a sessão; `4404` para sessão desconhecida.
-- Ao reconectar, as saídas não são reenviadas: o primeiro frame é sempre `status`.
+### Spark local (`spark/`)
+- Ambientes **imutáveis e versionados** em `<home>/envs/spark-<versão>-<hash>`, criados com `uv` (Python 3.12). Falha na instalação descarta o ambiente novo e preserva o anterior.
+- Versão padrão `4.1.4` (`runtimes/defaults.py`); oferta da linha 3.5 e linhas ≥ 4.0 a partir do PyPI.
+- **Matriz de formatos** com SHA-256 por jar (`spark/bundles.py`): linhas `3.5` e `4.1` têm Delta, Iceberg e Hudi; outras linhas recebem só S3A.
+- **Conector S3A** escolhido pela versão do Hadoop embutida no pyspark (3.3.4, 3.4.1, 3.4.2, 3.5.0); versão desconhecida falha fechada.
+- **JDK:** Spark 3 → 17; demais → 21, depois 17 (`spark/prereqs.py`).
+- **Cache de jars** endereçado por conteúdo em `<home>/jars/<sha256>/`, somente leitura, com coleta por referência (`spark/jar_cache.py`).
 
-### 5.2 SPA
+### DuckDB (`runtimes/duckdb/`)
+- Ambiente próprio `<home>/envs/duckdb-<versão>-<hash>`; versão padrão `2.0.1`.
+- Extensões (`httpfs`, `iceberg`, `avro`, `excel`, `sqlite_scanner`, `postgres_scanner`, `spatial`) baixadas uma vez com dois hashes e carregadas **offline**, com autoinstall desligado (`runtimes/duckdb/extensions.json`, `installer.py`).
+- Lê o catálogo Iceberg pelo endpoint REST do backend (`ATTACH 'notislake' (TYPE iceberg, ENDPOINT 'http://127.0.0.1:<porta>/iceberg')`).
 
-`notisbook/static.py` serve `/assets` e devolve `index.html` para as rotas da SPA, sempre com CSP. A pasta do frontend vem, nesta ordem, de `NOTISBOOK_FRONTEND_DIST`, `frontend/dist` (desenvolvimento) ou `notisbook/_frontend` (pacote).
+### AWS Glue 6.0 em Docker (`runtimes/docker/`, `runtimes/glue/Dockerfile`)
+- Imagem `notisbook/glue:6.0` sobre `public.ecr.aws/glue/aws-glue-libs:6.0` fixada por digest; container persistente `notisbook-glue` com `--network host`, `--cap-drop ALL`, `no-new-privileges`, tmpfs `/run/notisbook` e labels `notisbook.owner`/`notisbook.runtime`/`notisbook.home`.
+- Montagens no mesmo caminho dos dois lados, limitadas a pastas dentro de `$HOME` (sem `.aws`, `.ssh`, a pasta de dados etc.). O container nunca enxerga `catalog.db` nem `~/.aws`.
+- O container alcança o backend por `host.lima.internal` (Docker via Colima/Lima — `config.py:13-14`). O catálogo Glue é respondido pelo backend em `/glue`, autenticado com SigV4 (access key = id da sessão, secret = token de runtime).
 
-## 6. Frontend
+## 7. Catálogo de tabelas
 
-| Aspecto | Implementação |
-|---|---|
-| Stack | React 19, TypeScript (strict), Vite, Zustand (`frontend/package.json`) |
-| Roteamento | store próprio sobre a History API (`frontend/src/state/router.ts`): `/`, `/tree/…`, `/notebooks/…`, `/settings`, `/settings/appearance` |
-| Estado | um store de notebook e um de kernel **por aba** (`frontend/src/state/workspace.ts`, `notebook.ts`, `kernel.ts`) |
-| Editor | CodeMirror 6, com Python, Spark SQL e Markdown |
-| HTTP | `fetch` relativo a `/api` (`frontend/src/api/http.ts`) |
-| WebSocket | `JsonSocket` com reconexão e backoff exponencial (`frontend/src/ws/socket.ts`) |
+- **Um arquivo SQLite** `<home>/catalog.db` em WAL (`catalog/store.py`) com três famílias: `nb_*` (registro próprio de Delta/Parquet/Hudi e fila de remoção), `iceberg_*` (compatível com o `JdbcCatalog` do Iceberg) e `glue_*` (bancos, tabelas e partições do catálogo Glue).
+- Um banco novo nasce com os schemas `default`, `bronze`, `silver` e `gold` em `s3://notisbook-managed/<schema>`.
 
-**Autenticação no navegador** (`frontend/src/api/auth.ts`): a página abre com `?token=`, chama `GET /api/health?token=…` (o backend grava o cookie `notisbook_token`, `httponly` e `samesite=strict`), retira o token da URL e o mantém só em memória para o cabeçalho `Authorization: Bearer`.
-
-**Saídas de célula** (`frontend/src/components/outputs/`):
-
-- `text/html` passa por DOMPurify e é anexado a um Shadow DOM, sem iframe e sem `script`.
-- SVG é exibido via `<img>` com data URI, nunca inline.
-- Markdown (`marked`) e texto ANSI (`ansi_up`) também passam por DOMPurify.
-- Saídas JavaScript e ipywidgets não são renderizadas.
-
-Em desenvolvimento, o Vite (porta `5173`) encaminha `/api` para `127.0.0.1:8765` e recusa upgrades WebSocket de outras origens (`frontend/vite.config.ts`).
-
-## 7. Kernels e runtimes
-
-### 7.1 Kernels
-
-Só `notisbook/kernels/service.py` usa `jupyter_client`. Os kernelspecs ficam numa pasta exclusiva do app, `<home>/kernels`, com `ensure_native_kernel=False`: kernels de terceiros não aparecem.
-
-| Runtime | Nome do kernel | Linguagens de célula |
+| Runtime | Delta / Parquet / Hudi | Iceberg |
 |---|---|---|
-| Spark local | `spark<versão sem pontos>` | python, sql, duckdb |
-| AWS Glue (Docker) | `notisbook-docker-glue` | python, sql |
-| DuckDB | `duckdb-<maj>-<min>-<patch>` | python, duckdb |
+| Spark local | `spark_catalog` (DeltaCatalog em memória, reidratado de `nb_tables`) | catálogo nomeado `iceberg`, JDBC sobre `catalog.db` |
+| Glue (Docker) | `spark_catalog` via Glue → backend `/glue` | `glue_catalog` → backend `/glue` |
+| DuckDB | — | `notislake` via Iceberg REST → backend `/iceberg` |
 
-O backend valida a linguagem pedida contra o tipo do kernel. Ao iniciar uma sessão, um `execute` silencioso instala dois módulos ocultos:
+- **Backend como servidor de catálogo:** Iceberg REST em `/iceberg` (commits com `pyiceberg` e compare-and-swap; tokens de Glue recusados), API compatível com Glue em `/glue` e `/api/runtime-catalog` para os hooks de kernels Docker.
+- **Regras de destino** (`notislake/locations.py`, `catalog/registry.py`), checadas no kernel antes da escrita e de novo no registro:
+  - tabela gerenciada (sem `LOCATION`) → `s3a://notisbook-managed/<schema>/<tabela>`;
+  - tabela externa → qualquer outro bucket, sem sobrepor outra tabela nem pasta com remoção pendente;
+  - nome `<schema>.<tabela>` único entre os três catálogos;
+  - o tipo (MANAGED/EXTERNAL) é **derivado da location**, não declarado pelo cliente.
+- **Remoção:** o backend nunca apaga arquivos. DROP de tabela gerenciada enfileira a pasta em `nb_pending_deletions`; kernels Spark/Glue drenam a fila entre células, reconferindo o uso.
+- **Esquema `s3://`:** aceito como sinônimo na entrada; a forma interna gravada é sempre `s3a://`. `s3n://` é recusado.
 
-- `_notisbook_display` (`kernels/sql_cell.py`): executa células SQL/DuckDB e renderiza tabelas, até 1000 linhas.
-- `_notisbook_catalog` (`kernels/catalog_hook.py`): intercepta `SparkSession`, writers e `createTable` para manter o registro `nb_*` e aplicar o layout medalhão.
+## 8. Storage local (RustFS)
 
-Limites: 1 MB de saída por célula e 60 s para o kernel ficar pronto.
-
-### 7.2 Spark local
-
-O instalador (`notisbook/spark/installer.py`) roda como job, nas fases `prereqs → python → venv → install → bundle → validate → kernelspec → cleanup`:
-
-1. Cria um ambiente imutável com `uv` em `<home>/envs/spark-<versão>-<hash>`, com `pyspark`, `ipykernel` e `duckdb`.
-2. Detecta a versão do Hadoop embutida e escolhe os jars S3A correspondentes.
-3. Baixa os jars do bundle (Delta, Iceberg, Hudi, `sqlite-jdbc`) do Maven Central. Cada jar tem sha256 fixado em `spark/bundles.py`, e o cache é endereçado por conteúdo (`<home>/jars/<sha256>/`).
-4. Roda um smoke test (até 300 s) e grava o kernelspec de forma atômica.
-
-Se a instalação falhar, o ambiente novo é descartado e o anterior continua intacto.
-
-O JDK é escolhido pela linha do Spark: 17 para Spark 3.x, 21 ou 17 para as demais (`spark/prereqs.py`).
-
-**Rede do driver.** Todo `spark-defaults.conf` gerado por `render_base_defaults()` (`spark/bundles.py`) contém:
-
-```
-spark.sql.catalogImplementation in-memory
-spark.driver.bindAddress 127.0.0.1
-spark.driver.host 127.0.0.1
-spark.ui.killEnabled false
-```
-
-O kernelspec define `SPARK_LOCAL_IP=127.0.0.1` (`spark/kernelspec.py`), porque a Web UI do Spark ignora `spark.driver.bindAddress` e usa essa variável. Assim, o RPC do driver, o block manager e a Web UI ficam restritos à loopback. A UI continua ativa, mas sem a ação de matar jobs e stages. Kernelspecs gravados antes dessa mudança não são migrados: o efeito vale para runtimes (re)instalados.
-
-### 7.3 AWS Glue em Docker
-
-- **Imagem:** `notisbook/glue:6.0`, construída a partir de `public.ecr.aws/glue/aws-glue-libs:6.0` (fixada por digest) com `ipykernel` (`runtimes/glue/Dockerfile`). O build exige 15 GiB livres.
-- **Container persistente** `notisbook-glue` (`runtimes/docker/service.py`), iniciado com `--network host`, `--cap-drop ALL`, `--security-opt no-new-privileges`, usuário `hadoop` e bind mounts no mesmo caminho do host. Pastas sensíveis do home (`.aws`, `.ssh`, `.gnupg`, `.kube`, `.docker`) são recusadas como montagem.
-- **Kernel:** `runtimes/docker/launch.py` executa `docker exec -i` no container e entrega o código de bootstrap e o connection file pelo stdin.
-- **Acesso ao backend:** o container alcança o backend por `host.lima.internal` (`notisbook/config.py`), só nas rotas de runtime.
-- O CLI `docker` respeita `DOCKER_HOST` e o contexto ativo.
-
-> Observação: os argumentos de submit do kernel Glue (`runtimes/docker/incontainer.py`) não definem `spark.driver.bindAddress`/`host`. O alcance de rede das portas do Spark no container depende da rede da VM Docker. Isso não foi verificado em execução.
-
-### 7.4 DuckDB
-
-- O instalador (`runtimes/duckdb/installer.py`) cria um ambiente `uv` com `duckdb` e `ipykernel`.
-- As extensões listadas em `runtimes/duckdb/extensions.json` são baixadas de `extensions.duckdb.org`, conferidas por sha256 (`.gz` e descompactado) e validadas com autoinstall e autoload desligados.
-- O bootstrap do kernel (`runtimes/duckdb/hook.py`) cria os secrets S3 e anexa o catálogo `notislake` via Iceberg REST.
-
-## 8. Dados e catálogo
-
-### 8.1 Raiz de dados
-
-`$NOTISBOOK_HOME` ou `~/.notisbook` (`notisbook/config.py`):
-
-| Caminho | Uso |
-|---|---|
-| `envs/`, `kernels/`, `jars/` | ambientes, kernelspecs e cache de jars |
-| `catalog.db` | catálogo SQLite |
-| `notebooks/` | raiz padrão dos notebooks |
-| `minio/` | binário, dados, logs e credencial do MinIO (0600) |
-| `duckdb/extensions` | extensões DuckDB |
-| `run/backend.json`, `preferences.json`, `notislake-connection.json` | registro da instância, preferências e conexão S3 manual (0600) |
-| `warehouse/`, `spark-warehouse/` | warehouses de segurança |
-
-### 8.2 `catalog.db`
-
-Um único SQLite (`notisbook/catalog/store.py`) com WAL e `busy_timeout`:
-
-- `iceberg_tables` e `iceberg_namespace_properties`: o esquema do Iceberg JdbcCatalog, usado diretamente pelo Spark local (`type=jdbc`, `warehouse=s3a://notislake`).
-- `nb_namespaces`, `nb_tables` e `nb_meta`: o registro de tabelas Delta, Parquet e Hudi do `spark_catalog`. `nb_meta.generation` sinaliza às sessões que é preciso reconciliar.
-
-No Spark local, Delta e Hudi usam o `spark_catalog` da sessão (`DeltaCatalog`) e Iceberg usa o catálogo nomeado `iceberg` (`spark/bundles.py`).
-
-### 8.3 Catálogo para runtimes fora do processo
-
-Kernels Docker e DuckDB não acessam o SQLite diretamente. O backend expõe:
-
-- `/iceberg/v1/...` (`notisbook/api/iceberg_rest.py`): catálogo Iceberg REST. O próprio servidor grava o `metadata.json` usando `pyiceberg`, com controle de concorrência no SQLite. `register` e `transactions/commit` são recusados (403), e o purge de `s3a` também.
-- `/api/runtime-catalog` (`notisbook/api/runtime_catalog.py`): o registro `nb_*` para o hook do kernel Docker.
-
-### 8.4 Notislake (MinIO local)
-
-- **Binário:** o tarball do MinIO vem com a instalação, nunca é baixado em execução. Ele é conferido contra `notislake/minio_manifest.json` (sha256 do tarball e de cada binário) e instalado em `<home>/minio/bin` (`notislake/binary.py`).
+- **Motor:** RustFS `1.0.7`, definido no bloco `engine` de `notislake/storage_manifest.json` (schema 3); `notislake/storage_engine.py` monta o perfil a partir dele e o resto do código fala só em "storage". A versão é fixa: o docstring registra que o motor não suporta rollback e só certifica upgrade de versões adjacentes, então cada atualização é tratada como migração.
+- **Pacote:** tarball `notisbook-storage-1.0.7-darwin-arm64.tar.gz` gerado por `scripts/build_storage.py` a partir do ZIP oficial do RustFS (SHA-256 conferido) e reempacotado de forma determinística. É procurado em `$NOTISBOOK_STORAGE_DIST` ou em `${XDG_DATA_HOME:-~/.local/share}/notisbook/notislake`; tarball e binário são conferidos contra o manifesto antes de instalar em `<home>/storage/bin/rustfs-1.0.7` (`notislake/binary.py`).
+- **Layout** (`notislake/paths.py`): `<home>/storage/{bin, data, logs, run, credentials.json}`.
 - **Supervisor** (`notislake/supervisor.py`):
-  - `flock` garante um único backend por home;
-  - reaproveita ou encerra processos órfãos;
-  - escolhe portas livres em loopback e inicia `minio server --address 127.0.0.1:<p> --console-address 127.0.0.1:<p>`.
-- **Layout:** bucket `notislake` com prefixos `landing/`, `bronze/`, `silver/` e `gold/`, criados via `boto3` (`notislake/bootstrap.py`). O hook do kernel aplica as regras de camada nas escritas.
-- **Conexão:** um arquivo de conexão S3 manual válido tem prioridade sobre o MinIO local (`notislake/objectstore.py`).
-- **Credenciais S3A:** o `spark-defaults.conf` só contém uma configuração fechada (endpoint inválido `http://127.0.0.1:1` e provider anônimo). A conexão real, com a chave secreta, é injetada por sessão pelo hook (`notislake/sparkconf.py`, `kernels/service.py`). No Docker, o endpoint de loopback é trocado por `host.lima.internal`.
+  - um único supervisor por home via `flock` em `storage/run/notislake.lock` (o mesmo lock é usado por `--install-default-runtimes` e `uninstall`);
+  - credencial root gerada uma vez (`storage/credentials.json`, 0600), passada só no `env` do processo;
+  - duas portas livres em loopback (API e console), com até 3 tentativas;
+  - prontidão em `/health/ready` em até 30 s;
+  - reinício com backoff 1, 2, 4, 8, 16 s; após 5 falhas seguidas o estado vai a `failed` (`crash_loop`), com botão **Retry** na interface;
+  - órfãos de execuções anteriores são encerrados via pidfile e varredura `psutil`.
+- **Buckets** (`notislake/bootstrap.py`): na primeira subida, `notislake` com as pastas vazias `landing/`, `bronze/`, `silver/`, `gold/` (só organização; o catálogo não as impõe); a cada subida, o bucket reservado `notisbook-managed` é garantido.
+- **Conexão manual:** `<home>/notislake-connection.json` (0600) aponta para um endpoint S3 externo e tem precedência sobre o storage local (`notislake/objectstore.py`). Nesse modo o painel é só leitura.
+- **Credenciais por sessão** (`notislake/sparkconf.py`): os runtimes nascem com padrões S3A **fechados** (endpoint morto `http://127.0.0.1:1`, credencial anônima) e recebem a conexão real por sessão, depois do `getOrCreate`. No modo automático as chaves `fs.s3a.*` são globais; no manual, só por bucket para `notislake` e `notisbook-managed`.
+- **Interface:** card **Storage** no Explorer com árvore `s3://<bucket>`, criação/remoção de buckets e pastas (só no modo local), cópia da credencial e item **Storage console**, que abre o console do RustFS em `http://127.0.0.1:<porta>/rustfs/console/` (`frontend/src/components/data/FilesSection.tsx`, `api/notislake.py`).
+- **Layout anterior de storage:** não há migração no código atual. O supervisor só olha `<home>/storage/`; um home com o layout anterior recebe storage vazio e os dados antigos ficam onde estavam, sem leitura nem remoção (inferência a partir da ausência de código e do commit `ba6c391`).
 
-## 9. Jobs em background
+## 9. Notebooks, arquivos e exportação
 
-`notisbook/jobs.py` mantém um registro **em memória**: até 100 jobs e 10.000 eventos `{phase, line, progress}` por job, nos estados `queued`, `running`, `succeeded` e `failed`.
+- **Notebooks** (`notebooks/store.py`): armazenamento confinado a uma raiz; rejeita caminhos absolutos, `..` e symlinks que escapam; grava `.ipynb` (nbformat ≥ 4.5) de forma atômica. Mutações conferem `X-Notisbook-Root-Generation` e respondem 409 `root_changed` se a raiz mudou.
+- **Navegador de arquivos** (`files/`): lista metadados por caminho absoluto; remoção de pasta só dentro do home do usuário ou de volumes, recusando pastas protegidas, a pasta de dados, a raiz ativa e pastas usadas por tabelas. Seletor nativo via `osascript`.
+- **Exportação sem estado** (`api/export.py`): o notebook vem no corpo (até 50 MiB) e é renderizado em memória como `.py` (formato de fonte Databricks), `.ipynb` ou HTML.
+- **Jobs** (`jobs.py`): registro em memória (até 100 jobs, 10 000 eventos por job) de instalações; o WebSocket `/api/jobs/{id}/events` reenvia o log acumulado e segue ao vivo.
 
-- O WebSocket `/api/jobs/{id}/events` reenvia o log acumulado e continua ao vivo até o evento `done`.
-- Jobs cobrem a instalação e as libs de Spark e DuckDB e a instalação do runtime Docker.
-- Uma trava por kernel serializa install, libs e remove. Criar uma sessão sobre um ambiente em mutação retorna 409.
-- Os jobs não sobrevivem a um restart do processo.
+## 10. Frontend
 
-## 10. Segurança
+React 19, zustand, CodeMirror 6, `marked`, DOMPurify e `ansi_up`, compilados pelo Vite (`frontend/package.json`). Estrutura: `api/` (clientes HTTP por domínio), `ws/` (sockets com backoff), `state/` (stores zustand) e `components/` (`shell`, `notebook`, `kernel`, `outputs`, `data`, `files`, `spark`, `settings`, `appearance`). O Explorer empilha os cards de notebooks, **Storage** e catálogo; Configurações → Runtimes instala Spark local, DuckDB ou Docker Glue. No desenvolvimento, o Vite (porta 5173) faz proxy de `/api` para `127.0.0.1:8765` e recusa upgrades WebSocket com `Origin` alheio.
 
-| Controle | Implementação |
-|---|---|
-| Bind em loopback | backend em `127.0.0.1` sem opção de configuração; MinIO, driver e Web UI do Spark local também em loopback (seções 7.2 e 8.4) |
-| Token da UI | `secrets.token_urlsafe(32)` por execução; aceito como Bearer, cookie ou `?token=`; comparação com `secrets.compare_digest` (`notisbook/security.py`) |
-| Host/Origin | `require_trusted_host` aceita só `127.0.0.1:<porta>`/`localhost:<porta>` (proteção contra DNS rebinding); o WebSocket exige token, Origin e Host |
-| Credenciais de runtime | tokens por sessão, separados do token da UI, válidos só em `/iceberg` e `/api/runtime-catalog`, que aceitam também o host `host.lima.internal` |
-| Shutdown | `/api/lifecycle/shutdown` exige cliente loopback e um token de lifecycle próprio, comparado com `hmac.compare_digest` |
-| CSP da SPA | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'` (`notisbook/static.py`) |
-| Saídas no navegador | DOMPurify + Shadow DOM; sem execução de JavaScript de saída (seção 6) |
-| Export HTML | sanitizado com `nh3` (`export/html_report.py`), servido com `Content-Security-Policy: sandbox`, `nosniff` e `no-store` |
-| Libs do usuário | especificações PEP 508/440 validadas (sem URL, `@`, `;`); `uv` com `--no-config` e allowlist de variáveis `UV_*` (`spark/requirements.py`, `spark/packages.py`) |
-| Segredos | credencial do MinIO só no ambiente do subprocesso; arquivos sensíveis em 0600; segredos mascarados no `repr` e no painel de info |
+## 11. Distribuição e operação
 
-**Observações de escopo** (o que o código configura, não garantias operacionais):
+- **Pacote:** wheel `notisbook` (hatchling) com o frontend embutido em `_frontend`; Python ≥ 3.12; licença Apache-2.0.
+- **Instalação** (`install.sh`): macOS Apple silicon; `uv tool install --managed-python --no-build` com constraints fixadas; todos os assets conferidos por `SHA256SUMS`; pacote do storage copiado para `~/.local/share/notisbook/notislake` e verificado com `notisbook --check-storage`; numa instalação nova, runtimes padrão e exemplos.
+- **Atualização** (`maintenance/update.py`): baixa `install.sh` e `SHA256SUMS` por HTTPS, confere o hash e reexecuta o instalador; downgrade é recusado porque `catalog.db` pode ter schema mais novo.
+- **Desinstalação** (`maintenance/uninstall.py`): remove container e kernelspecs do home, `envs/`, `jars/`, `storage/{bin,logs,run}`, `run/` e o pacote do storage; **preserva** `storage/data`, `storage/credentials.json`, `catalog.db`, notebooks, preferências e conexão manual.
+- **Release** (`scripts/release.sh`): a partir de `main` sincronizada; atualiza versões, commita `chore(release): vX.Y.Z`, cria a tag, gera wheel, constraints e pacote do storage, faz o push e publica a release no GitHub com `SHA256SUMS` e `install.sh`. Modos `--dry-run` e `--local-install` para teste.
+- **CI:** só o deploy do `site/` no GitHub Pages; não há workflow de testes ou build.
 
-- Os routers `contents`, `export`, `sessions`, `spark`, `duckdb`, `jobs` e `/api/health` exigem o token, mas não aplicam `require_trusted_host`.
-- `GET /api/notislake/local/credentials` devolve a credencial do MinIO local ao frontend autenticado, com `Cache-Control: no-store`.
+## 12. Resiliência e limites conhecidos
 
-## 11. Resiliência
-
-- **MinIO:** monitorado por thread; reinício com backoff de 1, 2, 4, 8 e 16 s. Após 5 falhas consecutivas entra em `failed`, com retry manual (`POST /api/notislake/retry`). O log é rotacionado ao passar de 10 MB.
-- **Hook de catálogo:** sondas s3a e HTTP com timeout curto e circuit breaker de 30 s.
-- **S3A:** timeouts de conexão de 5 s e de socket de 60 s, com até 2 tentativas.
-- **Catálogo de versões Spark:** consulta o PyPI com cache de 1 h e fallback estático.
-- **Instalações:** atômicas por ambiente; falha preserva a versão anterior.
-- **Downloads:** jars e extensões verificados por sha256; divergência aborta.
-- **Encerramento:** ordenado e com orçamentos de tempo fixos (seção 3.3).
-
-## 12. Sistemas externos
-
-| Destino | Quando |
-|---|---|
-| PyPI (`NOTISBOOK_PYPI_URL` ou `pypi.org`) e as fontes padrão do `uv` | catálogo de versões e instalação de ambientes e libs |
-| Maven Central (`NOTISBOOK_MAVEN_URL` ou `repo1.maven.org`) | jars de bundle e S3A |
-| `extensions.duckdb.org` | extensões DuckDB |
-| Docker daemon e `public.ecr.aws` | build e execução do runtime Glue |
-| MinIO local ou endpoint S3 manual | data lake |
-| GitHub Releases | só em `notisbook update` e no `install.sh` |
-| Ferramentas do macOS (`java_home`, `osascript`, `sysctl`, Homebrew) | JDK, seletor de pasta, fontes e plataforma |
-
-## 13. Build, distribuição e implantação
-
-**Build** (`scripts/build_release.py`):
-
-1. Compila o frontend (`npm ci` + `npm run build`).
-2. Copia `frontend/dist` para `notisbook/_frontend`, que entra no wheel como `artifacts`.
-3. Gera wheel, `constraints-<v>.txt` e `SHA256SUMS`, com um gate que exige wheels binárias para `aarch64-apple-darwin`.
-
-**MinIO** (`scripts/build_minio.py`): compila `minio` e `mc` em um container Go para `darwin/arm64`, gera um tarball determinístico e atualiza `minio_manifest.json`.
-
-**Release** (`scripts/release.sh X.Y.Z`): exige a `main` limpa e sincronizada; grava a versão (`pyproject.toml`, `uv.lock`, `package.json`), commita, cria a tag, compila e publica a release no GitHub com wheel, constraints, tarball do MinIO, `SHA256SUMS` e `install.sh`. As notas vêm da seção correspondente do `CHANGELOG.md`. Os modos `--dry-run` e `--local-install` ensaiam sem publicar.
-
-**Instalação** (`install.sh`): baixa os assets, confere `SHA256SUMS`, para a instância em execução, roda `uv tool install` a partir do wheel baixado e copia o tarball do MinIO para `~/.local/share/notisbook/notislake`.
-
-**CI:** o único workflow (`.github/workflows/pages.yml`) publica `site/` no GitHub Pages. Não há CI de testes nem de build do app no repositório. A release é manual e local.
-
-## 14. Diagramas
-
-| Vista | Arquivo |
-|---|---|
-| Contexto | [`docs/arch/context.mmd`](arch/context.mmd) |
-| Containers | [`docs/arch/container.mmd`](arch/container.mmd) |
-| Componentes do backend | [`docs/arch/component.mmd`](arch/component.mmd) |
-| Implantação local | [`docs/arch/deployment.mmd`](arch/deployment.mmd) |
-| Fluxo de dados | [`docs/arch/data-flow.mmd`](arch/data-flow.mmd) |
-
-## 15. Limites desta análise
-
-- Gerado por leitura estática de código, configuração e manifestos. A aplicação não foi executada.
-- Latência, throughput e comportamento em produção: `Não identificado no código analisado`.
-- A rede efetiva do container Glue (seção 7.3) depende do ambiente Docker e não foi verificada.
-- Não há testes automatizados nem CI do app no repositório para corroborar o comportamento descrito.
+- Supervisor do storage com reinício e backoff limitado; falha persistente fica visível na interface com **Retry**.
+- Reinício de kernel reabre a conexão S3 **antes** de matar o kernel antigo; se falhar, o reinício é recusado e o kernel continua rodando.
+- Jobs e tokens de runtime vivem só em memória e somem ao reiniciar o processo.
+- Plataforma única: o manifesto do storage e o das extensões DuckDB só têm entrada para `darwin-arm64`/`osx_arm64`.
+- Latência, throughput e limites de volume de dados: não identificados no código analisado.
 
 ---
 
 **Autor:** DataEduca Platform
 
-**Versão:** 20261124192705
+**Versão:** 20261130191730
 
-**Data:** 2026-11-24 19:27:05
+**Data:** 2026-11-30 19:17:30
 
 **SKILL:** Document

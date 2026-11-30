@@ -105,7 +105,7 @@ function SparkRow({ item, sessions, installing, installingVersion, onRemove }: {
         ) : null}
         {item.s3a_status === "outdated" ? (
           <p className={styles.error} data-testid="spark-version-s3a-outdated">
-            This runtime lacks the current S3A jars, so the kernel cannot be opened and notislake (s3a://) will not work. Remove it and reinstall Spark {item.version} to fix it.
+            This runtime lacks the current S3 connector jars, so the kernel cannot be opened and Storage (s3://) will not work. Remove it and reinstall Spark {item.version} to fix it.
           </p>
         ) : null}
         {error ? (

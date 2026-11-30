@@ -2,7 +2,7 @@
 
 O app é o único dono do container: ele é marcado com labels de dono e qualquer container de mesmo
 nome sem essas labels é tratado como alheio e nunca é alterado. O container só enxerga as pastas
-montadas no mesmo caminho do Mac (raiz dos notebooks, warehouse e, se informada, Connections); nada
+montadas no mesmo caminho do Mac (raiz dos notebooks e, se informada, Connections); nada
 de `~/.aws` nem de `catalog.db`. Chamadas ao CLI usam argv fixo (ver `cli`) e o log do job nunca
 contém o `$HOME` do operador.
 """
@@ -21,7 +21,6 @@ from typing import Any
 
 from ...config import default_root
 from ...jobs import Job, JobRegistry
-from ...spark.bundles import WAREHOUSE_DIR
 from ...spark.kernelspec import kernels_dir, legacy_kernels_dir
 from . import catalog, cli, kernelspec, launch
 
@@ -31,6 +30,10 @@ PHASES = ("docker", "image", "container", "validate", "kernelspec")
 OWNER_LABEL = "notisbook.owner"
 OWNER_VALUE = "notisbook"
 RUNTIME_LABEL = "notisbook.runtime"
+# Pasta de dados que criou o container: a raiz dos notebooks pode ficar fora dela, então a montagem não a identifica.
+HOME_LABEL = "notisbook.home"
+# Montagem de containers criados antes de o runtime deixar de usá-la; tolerada, nunca exigida nem criada.
+LEGACY_WAREHOUSE_DIR = "warehouse"
 VALIDATE_SCRIPT = "validate_runtime.py"
 # Imagem Glue: ~5 GiB de conteúdo e ~12 GiB em disco; o disco do Colima é um arquivo no disco do Mac.
 MIN_BUILD_FREE_BYTES = 15 * 1024**3
@@ -82,12 +85,11 @@ class MountRejected(ValueError):
 @dataclass(frozen=True)
 class MountPlan:
     notebooks: Path
-    warehouse: Path
     connections: Path | None = None
 
     @property
     def paths(self) -> list[Path]:
-        ordered = [self.notebooks, self.warehouse, *([self.connections] if self.connections else [])]
+        ordered = [self.notebooks, *([self.connections] if self.connections else [])]
         return list(dict.fromkeys(ordered))
 
 
@@ -119,7 +121,7 @@ def check_mount(raw: str, field: str, data_home: Path) -> Path:
     O Colima só compartilha o `$HOME` e o container usa rede host: recusa o próprio `$HOME`, seus
     ancestrais, pastas fora dele, diretórios sensíveis do home, a pasta de dados do Notisbook (que
     guarda o `catalog.db`) e qualquer pasta que a contenha. Dentro da pasta de dados só valem
-    `notebooks/` e `warehouse/`. Vírgula e aspas ficam fora porque o `--mount` é CSV.
+    `notebooks/`. Vírgula e aspas ficam fora porque o `--mount` é CSV.
     """
     if not isinstance(raw, str) or not raw.startswith("/"):
         raise MountRejected(field, "O caminho deve ser absoluto")
@@ -145,9 +147,8 @@ def check_mount(raw: str, field: str, data_home: Path) -> Path:
         raise MountRejected(field, "Pasta sensível do usuário não pode ser montada no container")
     if _within(data, resolved):
         raise MountRejected(field, "Não pode ser a pasta de dados do Notisbook nem conter ela")
-    allowed_inside = (default_root(data), data / WAREHOUSE_DIR)
-    if _within(resolved, data) and not any(_within(resolved, base) for base in allowed_inside):
-        raise MountRejected(field, "Dentro da pasta de dados do Notisbook só são aceitas notebooks e warehouse")
+    if _within(resolved, data) and not _within(resolved, default_root(data)):
+        raise MountRejected(field, "Dentro da pasta de dados do Notisbook só são aceitos os notebooks")
     return resolved
 
 
@@ -396,22 +397,19 @@ class DockerRuntimes:
 
     def plan_mounts(self, connections_dir: str | None) -> MountPlan:
         """Valida as pastas a montar (levanta `MountRejected`). I/O bloqueante: use `to_thread`."""
-        warehouse = self._home / WAREHOUSE_DIR
-        warehouse.mkdir(parents=True, exist_ok=True)
         return MountPlan(
             notebooks=check_mount(str(self._notebooks_root()), "notebooks_root", self._home),
-            warehouse=check_mount(str(warehouse), "warehouse", self._home),
             connections=check_mount(connections_dir, "connections_dir", self._home) if connections_dir else None,
         )
 
-    @staticmethod
-    def _mount_drift(registered: tuple[str, ...], plan: MountPlan, check_connections: bool) -> dict[str, list[str]]:
-        """Montagens que faltam e as que sobram no container em relação às atuais."""
-        expected = {str(p) for p in (plan.paths if check_connections else [plan.notebooks, plan.warehouse])}
+    def _mount_drift(self, registered: tuple[str, ...], plan: MountPlan, check_connections: bool) -> dict[str, list[str]]:
+        """Montagens que faltam e as que sobram no container em relação às atuais (o `warehouse/` legado não conta)."""
+        expected = {str(p) for p in (plan.paths if check_connections else [plan.notebooks])}
+        legacy = {str(self._home / LEGACY_WAREHOUSE_DIR), str((self._home / LEGACY_WAREHOUSE_DIR).resolve())}
         have = set(registered)
         return {
             "missing": sorted(expected - have),
-            "extra": sorted(have - expected) if check_connections else [],
+            "extra": sorted(have - expected - legacy) if check_connections else [],
         }
 
     # --- estado ---
@@ -471,7 +469,7 @@ class DockerRuntimes:
             body["error"] = f"{exc.field}: {exc.message}"
             return body
         except OSError:
-            body["error"] = "não foi possível preparar a pasta warehouse"
+            body["error"] = "não foi possível preparar as pastas do runtime"
             return body
         body["current"] = [str(p) for p in plan.paths]
         if info is not None:
@@ -592,7 +590,7 @@ class DockerRuntimes:
             await self._emit(job, "container", "Criando o container com as pastas montadas:")
             for path in plan.paths:
                 await self._emit(job, "container", f"  {path}")
-            await self._docker_ok(self._run_args(runtime, plan), "criar o container", timeout=120.0)
+            await self._docker_ok(self._run_args(runtime, plan, self._home), "criar o container", timeout=120.0)
             await self._emit(job, "container", f"Container {name} criado e iniciado")
             return
         drift = self._mount_drift(info.mounts, plan, check_connections=plan.connections is not None)
@@ -603,12 +601,13 @@ class DockerRuntimes:
         await self._emit(job, "container", f"Container {name} já existe com as pastas atuais; reaproveitado")
 
     @staticmethod
-    def _run_args(runtime: catalog.DockerRuntime, plan: MountPlan) -> list[str]:
+    def _run_args(runtime: catalog.DockerRuntime, plan: MountPlan, home: Path) -> list[str]:
         args = [
             "run", "-d",
             "--name", runtime.container,
             "--label", f"{OWNER_LABEL}={OWNER_VALUE}",
             "--label", f"{RUNTIME_LABEL}={runtime.key}",
+            "--label", f"{HOME_LABEL}={home.resolve()}",
             "--init",
             "--network", "host",
             "--cap-drop", "ALL",

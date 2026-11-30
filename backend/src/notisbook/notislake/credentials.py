@@ -1,4 +1,4 @@
-"""Credencial root do MinIO local, gerada uma vez e guardada em `<home>/minio/credentials.json` (0600).
+"""Credencial root do storage local, gerada uma vez e guardada em `<home>/storage/credentials.json` (0600).
 
 A senha nunca aparece em `repr` nem nas mensagens de erro. A criação é atômica: o arquivo só
 fica visível já completo e com permissão 0600, e dois processos concorrentes convergem para o mesmo conteúdo.
@@ -14,6 +14,8 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .paths import StoragePaths
 
 VERSION = 1
 _USER_PREFIX = "notisbook-"
@@ -38,14 +40,14 @@ class Credentials:
 
 
 def credentials_path(home: Path) -> Path:
-    return home / "minio" / "credentials.json"
+    return StoragePaths.for_home(home).credentials
 
 
 def _validate(user: object, password: object) -> Credentials:
     if not isinstance(user, str) or not _USER_MIN <= len(user) <= _USER_MAX:
-        raise CredentialsError(f"MinIO user must have {_USER_MIN}-{_USER_MAX} characters")
+        raise CredentialsError(f"storage user must have {_USER_MIN}-{_USER_MAX} characters")
     if not isinstance(password, str) or len(password) < _PASSWORD_MIN:
-        raise CredentialsError(f"MinIO password must have at least {_PASSWORD_MIN} characters")
+        raise CredentialsError(f"storage password must have at least {_PASSWORD_MIN} characters")
     return Credentials(user=user, password=password)
 
 
@@ -71,9 +73,12 @@ def _read(path: Path) -> Credentials:
     return _validate(data.get("user"), data.get("password"))
 
 
-def _create(path: Path) -> None:
-    """Grava a credencial nova num temporário 0600 e a publica com `os.link` (falha se já existir)."""
-    creds = Credentials(user=f"{_USER_PREFIX}{secrets.token_hex(2)}", password=secrets.token_urlsafe(18))
+def _generate() -> Credentials:
+    return Credentials(user=f"{_USER_PREFIX}{secrets.token_hex(2)}", password=secrets.token_urlsafe(18))
+
+
+def _create(path: Path, creds: Credentials) -> None:
+    """Grava `creds` num temporário 0600 e o publica com `os.link` (falha se já existir)."""
     payload = json.dumps({"version": VERSION, "user": creds.user, "password": creds.password}, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".credentials-", suffix=".tmp")
     try:
@@ -91,12 +96,12 @@ def _create(path: Path) -> None:
 
 
 def load_or_create(home: Path) -> Credentials:
-    """Devolve a credencial de `<home>/minio/credentials.json`, criando-a na primeira chamada.
+    """Devolve a credencial de `<home>/storage/credentials.json`, criando-a na primeira chamada.
 
     Levanta `CredentialsError` se o arquivo existir mas estiver ilegível ou inválido.
     """
     path = credentials_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not os.path.lexists(path):
-        _create(path)
+        _create(path, _generate())
     return _read(path)
