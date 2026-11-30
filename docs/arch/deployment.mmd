@@ -4,30 +4,33 @@
     "fontSize":"14px","lineColor":"#1F2937",
     "clusterBkg":"#FFFFFF","clusterBorder":"#E2E8F0"}}}%%
 graph TB
-    GHREL["GitHub Releases<br/>wheel, constraints, MinIO"]
-
-    subgraph MAC["macOS Apple Silicon"]
-        INST["install.sh<br/>Confere SHA256SUMS"]
-        UVTOOL["uv tool<br/>Python 3.12"]
-        PROC["Processo notisbook<br/>127.0.0.1:8765"]
-        BROWSER["Navegador<br/>SPA embutida"]
-        ENVS["Ambientes uv<br/>~/.notisbook/envs"]
-        MINIOP["MinIO<br/>127.0.0.1 porta livre"]
-        HOME[("~/.notisbook<br/>catalog.db, minio, kernels")]
-        subgraph VMD["VM Docker"]
-            GC["notisbook-glue<br/>network host"]
+    subgraph MAC["macOS Apple silicon"]
+        BROWSER["Navegador<br/>127.0.0.1:8765"]
+        UVTOOL["uv tool notisbook<br/>Python 3.12 gerenciado"]
+        RUSTFS["rustfs-1.0.7<br/>portas livres em loopback"]
+        ENVS["~/.notisbook/envs<br/>spark-*, duckdb-*"]
+        JARS[("~/.notisbook/jars<br/>cache por sha256")]
+        DATA[("~/.notisbook/storage/data<br/>objetos S3")]
+        CATDB[("~/.notisbook/catalog.db<br/>SQLite")]
+        DIST["~/.local/share/notisbook<br/>pacote do storage"]
+        subgraph COLIMA["Docker (Colima / Lima)"]
+            GLUEC["notisbook-glue<br/>notisbook/glue:6.0"]
         end
     end
 
-    GHREL -->|"curl"| INST
-    INST -->|"uv tool install"| UVTOOL
-    UVTOOL -->|"Executa"| PROC
-    BROWSER -->|"loopback"| PROC
-    PROC -->|"Processos filhos"| ENVS
-    PROC -->|"Supervisiona"| MINIOP
-    PROC -->|"Persistência"| HOME
-    PROC -->|"docker run / exec"| GC
-    GC -->|"host.lima.internal"| PROC
+    GHREL["GitHub Releases<br/>wheel, tarball, SHA256SUMS"]
+
+    GHREL -->|"install.sh confere SHA-256"| UVTOOL
+    GHREL -->|"Tarball do storage"| DIST
+    DIST -->|"Instala binário verificado"| RUSTFS
+    BROWSER -->|"HTTP + WS"| UVTOOL
+    UVTOOL -->|"Processo filho supervisionado"| RUSTFS
+    UVTOOL -->|"Kernels Jupyter"| ENVS
+    ENVS -->|"spark.jars"| JARS
+    RUSTFS -->|"Grava objetos"| DATA
+    UVTOOL -->|"Leitura e escrita"| CATDB
+    UVTOOL -->|"docker run / exec"| GLUEC
+    GLUEC -->|"host.lima.internal"| UVTOOL
 
     classDef external    fill:#FFFFFF,stroke:#F97316,stroke-width:2px,color:#7C2D12
     classDef integration fill:#FFFFFF,stroke:#6366F1,stroke-width:2px,color:#312E81
@@ -36,7 +39,6 @@ graph TB
     classDef support     fill:#FFFFFF,stroke:#38BDF8,stroke-width:2px,color:#075985
 
     class GHREL external
-    class INST,UVTOOL support
-    class PROC,BROWSER,ENVS,GC processing
-    class MINIOP integration
-    class HOME persistence
+    class BROWSER,UVTOOL,RUSTFS,ENVS,GLUEC processing
+    class DIST support
+    class JARS,DATA,CATDB persistence

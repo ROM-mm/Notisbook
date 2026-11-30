@@ -1,101 +1,126 @@
 openapi: 3.0.3
 info:
-  title: Notisbook HTTP API
-  version: 0.13.1
+  title: Notisbook API
+  version: 0.16.0
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
   description: |
-    HTTP API of the Notisbook local backend (FastAPI), derived from static reading of
-    `backend/src/notisbook/app.py` and the routers in `backend/src/notisbook/api/`.
+    API HTTP local do backend FastAPI do Notisbook (`backend/src/notisbook/app.py`). O servidor escuta somente em
+    loopback (`127.0.0.1`, porta padrão `8765`). Esta especificação foi redigida por leitura estática do código: o app
+    é criado com `openapi_url=None`, `docs_url=None` e `redoc_url=None`, portanto não publica um documento OpenAPI próprio.
 
-    General behavior:
-    - The server binds to loopback only (`127.0.0.1`); the bind host is not configurable.
-    - The FastAPI built-in docs (`/docs`, `/redoc`, `/openapi.json`) are disabled.
-    - An HTTP middleware adds the header `X-Notisbook: 1` to every HTTP response (it is not
-      applied to WebSocket connections). It is an unauthenticated marker used to detect a
-      Notisbook instance on the port.
-    - Errors raised with FastAPI `HTTPException` are returned as `{"detail": ...}`, where
-      `detail` is a string, an object (`{code, message, ...}`) or a list, depending on the route.
-      Request validation failures of declared parameters/bodies return FastAPI's default 422
-      body (`{"detail": [{loc, msg, type, ...}]}`).
-    - Routes under `/iceberg` return errors as the Iceberg REST `ErrorModel`
-      (`{"error": {message, type, code}}`), including authentication failures.
+    ## Autenticação (como implementada em `security.py`)
+    Existem credenciais disjuntas:
 
-    Routes that are registered but not modeled as OpenAPI operations:
-    - `GET|HEAD /{path}` (SPA fallback, `include_in_schema=False`, no authentication): serves
-      files from the built frontend or `index.html` (with a `Content-Security-Policy` header);
-      answers 404 for `api` and `api/...` paths and 503 (HTML page) when the frontend build is missing.
-    - `/assets/*`: static mount of the frontend build assets (only when the `assets` folder exists).
-    - `GET|HEAD|POST|PUT|DELETE|PATCH /iceberg/{rest}` (any sub-path): catch-all of the Iceberg
-      router, registered after its specific routes; answers 404 `NoSuchRouteException`.
+    - **Token da UI** (`require_token`): aceito via `Authorization: Bearer <token>`, cookie `notisbook_token` ou query
+      `?token=<token>`. Quando chega pela query, a resposta grava o cookie `notisbook_token` (HttpOnly, SameSite=Strict,
+      Path=/). Falha responde 401 `{"detail": "Unauthorized"}`. Vale para todas as rotas `/api/*` da UI.
+    - **Token de runtime** (`require_runtime_token`): um por sessão de kernel Docker/DuckDB, só em memória; aceito apenas
+      via `Authorization: Bearer`. Vale para `/api/runtime-catalog/*` e `/iceberg/*`. O token da UI nunca é aceito nessas
+      rotas e o token de runtime nunca é aceito nas rotas da UI.
+    - **AWS SigV4 por sessão** (endpoint `/glue`): access key = id da sessão, secret = token de runtime da sessão; só
+      sessões do runtime Docker Glue são aceitas.
+    - **Token de encerramento** (`/api/lifecycle/shutdown`): token próprio gravado em `run/backend.json`, distinto do
+      token da UI; exige cliente loopback.
+
+    ## Verificação de Host
+    Algumas rotas exigem que o cabeçalho `Host` esteja na lista permitida (proteção contra DNS rebinding), respondendo
+    403 `{"detail": "Forbidden host"}` caso contrário. O token é checado antes (401) e o Host depois (403).
+
+    - `require_trusted_host`: `127.0.0.1:<porta>` ou `localhost:<porta>`.
+    - `require_runtime_host`: os mesmos, mais `host.lima.internal:<porta>` (por onde o container alcança o backend).
+
+    ## Cabeçalho de identificação
+    Toda resposta HTTP recebe `X-Notisbook: 1` (middleware `identify`), usado para distinguir o Notisbook de outro
+    processo na mesma porta.
+
+    ## WebSockets (fora do OpenAPI 3.0)
+    As rotas abaixo são WebSocket e não podem ser modeladas em OpenAPI 3.0. Antes do `accept()` o handshake é validado
+    por `guard_websocket`: token da UI (Bearer, cookie `notisbook_token` ou query `token`), `Origin` em
+    `http://127.0.0.1:<porta>` ou `http://localhost:<porta>` e `Host` permitido; em falha o handshake é recusado.
+
+    - `/api/ws/ping`: responde `pong` e fecha.
+    - `/api/sessions/{session_id}/channel`: canal do kernel (protocolo v1). Cliente envia mensagens `execute`,
+      `interrupt` e `restart`; servidor envia `status`, `execute_input`, `output`, `clear_output`, `execute_reply` e
+      `error`. Sessão desconhecida fecha com código 4404; outra conexão que assume a sessão fecha a anterior com 4409.
+    - `/api/jobs/{job_id}/events`: fluxo de eventos de um job (`{phase, line, progress?}`); job desconhecido fecha
+      com código 4404.
+
+    ## Rotas fora desta especificação
+    - Frontend estático: `GET/HEAD /{path}` (fallback da SPA, `include_in_schema=False`) e o mount `/assets`; páginas
+      são públicas e a SPA se autentica pelo `?token=` que vira cookie. Caminhos `api` e `api/*` não atendidos
+      respondem 404.
+    - `/iceberg/{rest}` (GET, HEAD, POST, PUT, DELETE, PATCH): rota coringa do router Iceberg REST que responde sempre
+      404 `NoSuchRouteException` no formato `ErrorModel` para qualquer caminho não reconhecido.
+
+    ## Parâmetros de caminho com barras
+    As rotas de `/api/contents/{path}` usam o conversor `path` do Starlette: o parâmetro aceita barras (caminho relativo
+    à raiz dos notebooks), o que o OpenAPI 3.0 não expressa.
+
+    ## Storage
+    O storage de objetos local do produto é o storage local (RustFS), chamado de "notislake" no código.
 servers:
   - url: http://127.0.0.1:{port}
-    description: Local backend (loopback only). `localhost:{port}` is also an allowed Host.
+    description: Backend local do Notisbook (bind fixo em loopback).
     variables:
       port:
         default: '8765'
-        description: Value of `--port` (default `DEFAULT_PORT` in `config.py`).
-security:
-  - uiBearer: []
-  - uiCookie: []
-  - uiQueryToken: []
+        description: Porta do backend (`--port`; padrão 8765).
 tags:
-  - name: System
-    description: Health, prerequisites, machine resources and the ping WebSocket.
-  - name: Appearance
-    description: Installed system fonts.
-  - name: Contents
-    description: Notebooks and folders under the current notebooks root.
-  - name: Export
-    description: Stateless notebook export (py, ipynb, html).
-  - name: Files
-    description: Absolute-path folder browsing, native folder picker and folder deletion.
-  - name: Notebooks root
-    description: Current notebooks root folder and its persisted change.
-  - name: Samples
-    description: Featured bundled samples present in the notebooks root.
-  - name: Sessions
-    description: Kernelspecs, kernel sessions and the per-session WebSocket channel.
-  - name: Catalog
-    description: Read/maintenance view of the persistent catalog (`<home>/catalog.db`) for the UI.
-  - name: Runtime catalog
-    description: |
-      Catalog registry endpoints used by the kernel running in a Docker/DuckDB runtime. Authenticated
-      only by the per-session runtime token (never the UI token); Host may also be `host.lima.internal:{port}`.
-  - name: Iceberg REST
-    description: |
-      Iceberg REST catalog subset served to the Docker runtime kernel (no `prefix`). Same runtime token
-      and Host rule as the runtime catalog. All errors use `IcebergErrorModel`. Namespace path
-      parameters use the Iceberg multi-level encoding (levels separated by the 0x1F character).
-  - name: Spark
-    description: Managed Spark environments (versions, catalog, libraries).
-  - name: DuckDB
-    description: Managed DuckDB runtime versions, extensions and libraries.
-  - name: Docker
-    description: Docker runtimes (image/container lifecycle).
-  - name: Jobs
-    description: Long-running job status and live event stream.
-  - name: Notislake
-    description: |
-      Local MinIO (notislake) status, manual S3 configuration, bucket listing and connection test.
-      Every response of this router, including errors, carries `Cache-Control: no-store`.
-  - name: Lifecycle
-    description: Orderly shutdown of the backend, used by a newer instance.
+  - name: system
+    description: Saúde, pré-requisitos e recursos da máquina.
+  - name: appearance
+    description: Fontes instaladas no sistema.
+  - name: contents
+    description: Notebooks e pastas sob a raiz dos notebooks.
+  - name: export
+    description: Exportação de notebooks para download.
+  - name: fs
+    description: Navegação no sistema de arquivos por caminho absoluto (somente metadados).
+  - name: notebooks-root
+    description: Raiz dos notebooks e token de geração.
+  - name: samples
+    description: Exemplos empacotados presentes na raiz.
+  - name: sessions
+    description: Kernelspecs e sessões de kernel.
+  - name: catalog
+    description: Catálogo persistente (`catalog.db`) visto pela UI.
+  - name: runtime-catalog
+    description: Catálogo para o kernel do runtime Docker/DuckDB (token de runtime).
+  - name: glue
+    description: Endpoint compatível com AWS Glue (AWS JSON 1.1) para o runtime Docker Glue.
+  - name: iceberg
+    description: Catálogo Iceberg REST para o kernel do runtime Docker.
+  - name: spark
+    description: Ambientes Spark gerenciados.
+  - name: docker
+    description: Runtimes Docker.
+  - name: duckdb
+    description: Runtime DuckDB por versão.
+  - name: jobs
+    description: Estado de jobs de longa duração.
+  - name: notislake
+    description: Storage local (RustFS), configuração S3 manual, buckets e objetos.
+  - name: lifecycle
+    description: Encerramento ordenado do backend.
 paths:
   /api/health:
     get:
-      tags: [System]
+      tags: [system]
       operationId: getHealth
-      summary: Health check
+      summary: Verifica a saúde do backend
+      security: &uiAuth
+        - uiBearer: []
+        - uiCookie: []
+        - uiQueryToken: []
       responses:
         '200':
-          description: Backend is up.
+          description: Backend respondendo.
           content:
             application/json:
               schema:
                 type: object
-                required: [status]
                 properties:
                   status:
                     type: string
@@ -104,12 +129,13 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /api/system/prereqs:
     get:
-      tags: [System]
+      tags: [system]
       operationId: getSystemPrereqs
-      summary: Check local prerequisites (uv, Java)
+      summary: Pré-requisitos do host para ambientes Spark (uv e JDK)
+      security: *uiAuth
       responses:
         '200':
-          description: Prerequisite probe result.
+          description: Resultado das sondagens de `uv` e Java.
           content:
             application/json:
               schema:
@@ -118,70 +144,65 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /api/system/resources:
     get:
-      tags: [System]
+      tags: [system]
       operationId: getSystemResources
-      summary: Memory, CPU and disk usage
-      description: Each metric is `null` when it cannot be collected. Disk usage is measured on the notebooks root (falls back to the user home).
+      summary: Uso de memória, CPU e disco
+      description: Cada métrica que falhar ao ser coletada vem como `null` sem derrubar as demais. Exige Host permitido.
+      security: *uiAuth
       responses:
         '200':
-          description: Resource usage.
+          description: Métricas do sistema.
           content:
             application/json:
               schema:
                 type: object
-                required: [memory, cpu, disk]
                 properties:
                   memory:
-                    $ref: '#/components/schemas/UsedTotal'
+                    type: object
+                    nullable: true
+                    properties:
+                      used:
+                        type: integer
+                      total:
+                        type: integer
                   cpu:
                     type: object
                     nullable: true
-                    required: [percent, cores]
                     properties:
                       percent:
                         type: number
                       cores:
                         type: integer
                   disk:
-                    $ref: '#/components/schemas/UsedTotal'
+                    type: object
+                    nullable: true
+                    properties:
+                      used:
+                        type: integer
+                      total:
+                        type: integer
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
-  /api/ws/ping:
-    get:
-      tags: [System]
-      operationId: wsPing
-      summary: WebSocket ping (upgrade)
-      description: |
-        WebSocket endpoint (HTTP Upgrade). Authentication is checked before accepting: the UI token
-        (Bearer header, `notisbook_token` cookie or `token` query parameter) plus an `Origin` in
-        `http://127.0.0.1:{port}` / `http://localhost:{port}` and a `Host` in `127.0.0.1:{port}` /
-        `localhost:{port}`. On failure the handshake is refused (HTTP 403). After accepting, the
-        server sends the text frame `pong` and closes the connection.
-      parameters:
-        - $ref: '#/components/parameters/OriginHeader'
-      responses:
-        '101':
-          description: Switching Protocols (WebSocket accepted).
-        '403':
-          description: Handshake refused (token, Origin or Host check failed).
   /api/appearance/system-fonts:
     get:
-      tags: [Appearance]
+      tags: [appearance]
       operationId: getSystemFonts
-      summary: List installed font families
-      description: Uses an in-memory cache; `refresh=true` recomputes it. On non-macOS platforms `status` is `unsupported`.
+      summary: Lista as famílias de fontes instaladas no sistema
+      description: Somente leitura. Exige Host permitido.
+      security: *uiAuth
       parameters:
         - name: refresh
           in: query
           required: false
+          description: Ignora o cache e relê as fontes.
           schema:
             type: boolean
             default: false
       responses:
         '200':
-          description: Font families.
+          description: Fontes do sistema.
           content:
             application/json:
               schema:
@@ -200,23 +221,24 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
   /api/contents:
     get:
-      tags: [Contents]
+      tags: [contents]
       operationId: listContents
-      summary: List a folder under the notebooks root
+      summary: Lista o conteúdo de uma pasta da raiz dos notebooks
+      security: *uiAuth
       parameters:
         - name: path
           in: query
           required: false
-          description: Path relative to the notebooks root; empty for the root itself.
+          description: Caminho relativo à raiz dos notebooks (vazio = raiz).
           schema:
             type: string
             default: ''
       responses:
         '200':
-          description: Folder entries.
+          description: Entradas da pasta.
           content:
             application/json:
               schema:
@@ -224,42 +246,44 @@ paths:
                 items:
                   $ref: '#/components/schemas/ContentEntry'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/contents/{path}:
     parameters:
       - $ref: '#/components/parameters/ContentPath'
     get:
-      tags: [Contents]
+      tags: [contents]
       operationId: readNotebook
-      summary: Read a notebook
+      summary: Lê um notebook
+      security: *uiAuth
       responses:
         '200':
-          description: The notebook as nbformat v4 JSON.
+          description: Notebook no formato nbformat v4 (não está totalmente tipado no código).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Notebook'
+                type: object
+                description: Documento nbformat v4; o formato não está totalmente tipado no código.
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
     put:
-      tags: [Contents]
+      tags: [contents]
       operationId: saveNotebook
-      summary: Save a notebook
-      description: Only `.ipynb` paths can be written. The notebook is validated as nbformat v4 and missing cell ids are added.
+      summary: Salva um notebook
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/RootGeneration'
       requestBody:
@@ -267,34 +291,36 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/Notebook'
+              type: object
+              description: Documento nbformat v4; o formato não está totalmente tipado no código.
       responses:
         '200':
-          description: Saved entry.
+          description: Entrada salva.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ContentEntry'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          description: '`root_changed`: the `X-Notisbook-Root-Generation` header does not match the current generation.'
+          description: Geração da raiz divergente (`root_changed`) ou conflito no armazenamento.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '422':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
     post:
-      tags: [Contents]
+      tags: [contents]
       operationId: createContentItem
-      summary: Create a notebook or a folder
+      summary: Cria um notebook ou uma pasta
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/RootGeneration'
       requestBody:
@@ -310,31 +336,30 @@ paths:
                   default: notebook
       responses:
         '201':
-          description: Created entry.
+          description: Entrada criada.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ContentEntry'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
-        '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          description: Already exists, or `root_changed`.
+          description: Geração da raiz divergente (`root_changed`) ou item já existente.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
     patch:
-      tags: [Contents]
+      tags: [contents]
       operationId: renameContentItem
-      summary: Rename or move a notebook or folder
+      summary: Renomeia ou move um item
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/RootGeneration'
       requestBody:
@@ -347,65 +372,69 @@ paths:
               properties:
                 new_path:
                   type: string
-                  description: Destination path relative to the notebooks root.
       responses:
         '200':
-          description: Renamed entry.
+          description: Entrada renomeada.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ContentEntry'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          description: '`Notebook is open in a running kernel`, destination already exists, or `root_changed`.'
+          description: Notebook aberto em kernel ativo (`Notebook is open in a running kernel`), `root_changed` ou conflito.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
     delete:
-      tags: [Contents]
+      tags: [contents]
       operationId: deleteContentItem
-      summary: Delete a notebook or folder
+      summary: Apaga um notebook ou pasta
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/RootGeneration'
       responses:
         '204':
-          description: Deleted.
+          description: Item apagado.
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          description: '`Notebook is open in a running kernel`, deletion failure, or `root_changed`.'
+          description: Notebook aberto em kernel ativo, `root_changed` ou conflito.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '500':
-          $ref: '#/components/responses/Error'
+          description: Exclusão parcial.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPError'
   /api/export/{fmt}:
     post:
-      tags: [Export]
+      tags: [export]
       operationId: exportNotebook
-      summary: Export a notebook to a downloadable file
+      summary: Converte o notebook enviado em arquivo para download
       description: |
-        Stateless: nothing is read from or written to disk. The body is read raw (up to 50 MB) and
-        parsed as JSON. `filename` only names the download (`Content-Disposition`). Responses carry
-        `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`; the `html` format also carries
-        `Content-Security-Policy: sandbox; default-src 'none'`.
+        Sem estado: nada é lido ou gravado em disco; `filename` só nomeia o download. Corpo limitado a 50 MB.
+        A resposta traz `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` e `Cache-Control: no-store`;
+        no formato `html`, também uma `Content-Security-Policy` com `sandbox`.
+      security: *uiAuth
       parameters:
         - name: fmt
           in: path
@@ -422,44 +451,51 @@ paths:
               required: [notebook]
               properties:
                 notebook:
-                  $ref: '#/components/schemas/Notebook'
+                  type: object
+                  description: Documento nbformat v4; o formato não está totalmente tipado no código.
                 filename:
                   type: string
                   default: ''
+                fonts:
+                  type: object
+                  nullable: true
+                  description: Fontes do relatório HTML; nomes inseguros para CSS são recusados.
+                  properties:
+                    code:
+                      type: string
+                    markdown:
+                      type: string
       responses:
         '200':
-          description: Exported file.
-          headers:
-            Content-Disposition:
-              description: Attachment with ASCII and UTF-8 file names.
-              schema:
-                type: string
+          description: Arquivo exportado.
           content:
             text/x-python:
               schema:
                 type: string
+                format: binary
             application/x-ipynb+json:
               schema:
                 type: string
+                format: binary
             text/html:
               schema:
                 type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '413':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          description: Invalid export request body, invalid notebook, or invalid `fmt`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/ValidationFailed'
   /api/fs/choose-dir:
     post:
-      tags: [Files]
+      tags: [fs]
       operationId: chooseDirectory
-      summary: Open the native folder picker
-      description: Blocks until the user chooses a folder or cancels. Only available on macOS.
+      summary: Abre o seletor nativo de pastas
+      description: '`purpose` escolhe um texto fixo do diálogo; `default_path` é validado. Exige Host permitido.'
+      security: *uiAuth
       requestBody:
         required: false
         content:
@@ -476,63 +512,45 @@ paths:
                   default: data
       responses:
         '200':
-          description: Chosen folder, or cancellation.
+          description: Pasta escolhida (`path`) ou diálogo cancelado (`cancelled`).
           content:
             application/json:
               schema:
-                oneOf:
-                  - type: object
-                    required: [path]
-                    properties:
-                      path:
-                        type: string
-                  - type: object
-                    required: [cancelled]
-                    properties:
-                      cancelled:
-                        type: boolean
-                        enum: [true]
+                type: object
+                properties:
+                  path:
+                    type: string
+                  cancelled:
+                    type: boolean
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '409':
-          description: A folder picker is already open.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '501':
-          description: The native picker is only available on macOS.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/HttpError'
         '504':
-          description: Timed out waiting for a folder to be chosen.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/HttpError'
   /api/fs/places:
     get:
-      tags: [Files]
+      tags: [fs]
       operationId: getPlaces
-      summary: Folder shortcuts (Home, Notebooks, Root)
+      summary: Atalhos de navegação (Home, Notebooks e Root)
+      security: *uiAuth
       responses:
         '200':
-          description: Shortcuts.
+          description: Lista de atalhos.
           content:
             application/json:
               schema:
                 type: array
                 items:
                   type: object
-                  required: [label, path]
                   properties:
                     label:
                       type: string
@@ -544,15 +562,14 @@ paths:
           $ref: '#/components/responses/ForbiddenHost'
   /api/fs/list:
     get:
-      tags: [Files]
+      tags: [fs]
       operationId: listDirectory
-      summary: List one folder level by absolute path (metadata only)
-      description: Directories first; symlinks are not traversed.
+      summary: Lista um nível de uma pasta por caminho absoluto
+      security: *uiAuth
       parameters:
         - name: path
           in: query
           required: true
-          description: Absolute path.
           schema:
             type: string
         - name: offset
@@ -572,73 +589,99 @@ paths:
             default: 200
       responses:
         '200':
-          description: One page of the folder listing.
+          description: Página da listagem.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/DirectoryListing'
+                type: object
+                properties:
+                  path:
+                    type: string
+                  parent:
+                    type: string
+                    nullable: true
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                        path:
+                          type: string
+                        is_dir:
+                          type: boolean
+                        is_symlink:
+                          type: boolean
+                        size:
+                          type: integer
+                          nullable: true
+                        mtime:
+                          type: number
+                          nullable: true
+                  total:
+                    type: integer
+                  truncated:
+                    type: boolean
+                  next_offset:
+                    type: integer
+                    nullable: true
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: Forbidden Host, or permission denied on the folder.
+          description: Host não permitido ou permissão negada no caminho.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
   /api/fs/dir:
     delete:
-      tags: [Files]
+      tags: [fs]
       operationId: deleteDirectory
-      summary: Delete a folder (recursive) or only a symlink
+      summary: Apaga uma pasta (recursivo) ou só o symlink
       description: |
-        Refusals use `detail = {code, message, ...}`. Codes: `invalid_path`, `not_a_directory` (400),
-        `protected_path` (403), `path_not_found` (404), `open_kernel`, `contains_catalog_tables`
-        (with `tables` and `table_count`), `delete_failed` (409), `partial_delete` (500),
-        `catalog_unavailable` (503).
+        Recusas saem com `detail` = `{code, message, ...}`. Códigos: `invalid_path`, `not_a_directory` (400),
+        `protected_path` (403), `path_not_found` (404), `open_kernel`, `contains_catalog_tables` (com `tables` e
+        `table_count`), `delete_failed` (409), `partial_delete` (500), `catalog_unavailable` (503).
+      security: *uiAuth
       parameters:
         - name: path
           in: query
           required: true
-          description: Absolute, normalized path.
           schema:
             type: string
       responses:
         '204':
-          description: Deleted.
+          description: Pasta ou link removido.
         '400':
           $ref: '#/components/responses/CodedError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: Forbidden Host, or `protected_path`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/CodedError'
         '404':
           $ref: '#/components/responses/CodedError'
         '409':
           $ref: '#/components/responses/CodedError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
         '500':
           $ref: '#/components/responses/CodedError'
         '503':
           $ref: '#/components/responses/CodedError'
   /api/notebooks-root:
     get:
-      tags: [Notebooks root]
+      tags: [notebooks-root]
       operationId: getNotebooksRoot
-      summary: Current notebooks root
+      summary: Raiz atual dos notebooks
+      security: *uiAuth
       responses:
         '200':
-          description: Current root.
+          description: Descrição da raiz.
           content:
             application/json:
               schema:
@@ -648,10 +691,11 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenHost'
     put:
-      tags: [Notebooks root]
+      tags: [notebooks-root]
       operationId: putNotebooksRoot
-      summary: Change (and persist) the notebooks root
-      description: With `dry_run=true` only validates the folder and returns `{path, name}`; otherwise persists the preference, swaps the root and increments `generation`.
+      summary: Troca (ou valida) a raiz dos notebooks
+      description: '`dry_run=true` só valida (sem checar sessões, persistir ou trocar) e devolve `{path, name}`. Em sucesso real a `generation` é incrementada.'
+      security: *uiAuth
       parameters:
         - name: dry_run
           in: query
@@ -671,56 +715,48 @@ paths:
                   type: string
       responses:
         '200':
-          description: New root (or the validated folder on dry run).
+          description: Raiz nova (ou `{path, name}` em `dry_run`).
           content:
             application/json:
               schema:
-                oneOf:
-                  - $ref: '#/components/schemas/NotebooksRoot'
-                  - type: object
-                    required: [path, name]
-                    properties:
-                      path:
-                        type: string
-                      name:
-                        type: string
+                $ref: '#/components/schemas/NotebooksRoot'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: Forbidden Host, or folder not readable/writable/usable.
+          description: Host não permitido ou pasta sem leitura/escrita.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          description: '`locked` (root fixed by CLI) or `sessions_active`.'
+          description: Raiz travada (`locked`) ou sessões ativas (`sessions_active`).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/samples:
     get:
-      tags: [Samples]
+      tags: [samples]
       operationId: listSamples
-      summary: Featured samples present in the notebooks root
+      summary: Exemplos em destaque presentes na raiz
+      security: *uiAuth
       responses:
         '200':
-          description: Samples, in display order.
+          description: Exemplos, na ordem de exibição.
           content:
             application/json:
               schema:
                 type: array
                 items:
                   type: object
-                  required: [name, path, kernel_name, runtime_kind, display_name]
                   properties:
                     name:
                       type: string
@@ -729,7 +765,8 @@ paths:
                     kernel_name:
                       type: string
                     runtime_kind:
-                      $ref: '#/components/schemas/RuntimeKind'
+                      type: string
+                      enum: [duckdb, docker, local]
                     display_name:
                       type: string
         '401':
@@ -738,9 +775,10 @@ paths:
           $ref: '#/components/responses/ForbiddenHost'
   /api/kernelspecs:
     get:
-      tags: [Sessions]
+      tags: [sessions]
       operationId: listKernelspecs
-      summary: Available kernelspecs
+      summary: Lista os kernelspecs disponíveis
+      security: *uiAuth
       responses:
         '200':
           description: Kernelspecs.
@@ -749,29 +787,60 @@ paths:
               schema:
                 type: array
                 items:
-                  $ref: '#/components/schemas/KernelSpecInfo'
+                  type: object
+                  required: [name, display_name, language, cell_languages, runtime_kind]
+                  properties:
+                    name:
+                      type: string
+                    display_name:
+                      type: string
+                    language:
+                      type: string
+                    cell_languages:
+                      type: array
+                      items:
+                        type: string
+                        enum: [python, sql, duckdb]
+                    runtime_kind:
+                      type: string
+                      enum: [duckdb, docker, local]
         '401':
           $ref: '#/components/responses/Unauthorized'
   /api/sessions:
     get:
-      tags: [Sessions]
+      tags: [sessions]
       operationId: listSessions
-      summary: Active kernel sessions
+      summary: Lista as sessões de kernel abertas
+      security: *uiAuth
       responses:
         '200':
-          description: Sessions.
+          description: Sessões.
           content:
             application/json:
               schema:
                 type: array
                 items:
-                  $ref: '#/components/schemas/SessionInfo'
+                  type: object
+                  properties:
+                    session_id:
+                      type: string
+                    path:
+                      type: string
+                    kernel_name:
+                      type: string
+                    state:
+                      type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
-      tags: [Sessions]
+      tags: [sessions]
       operationId: createSession
-      summary: Start a kernel session for a notebook
+      summary: Abre uma sessão de kernel para um notebook
+      description: |
+        Erros com `detail` = `{code, message}`: `config_invalid`, `runtime_not_installed`, `spark_env_outdated` (409) e
+        `notislake_unavailable` (503, storage local (RustFS) indisponível). Outros 409: geração da raiz divergente,
+        libs do Spark/DuckDB em alteração, runtime Docker em instalação ou com montagens defasadas.
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/RootGeneration'
       requestBody:
@@ -784,12 +853,11 @@ paths:
               properties:
                 path:
                   type: string
-                  description: Notebook path relative to the notebooks root.
                 kernel_name:
                   type: string
       responses:
         '201':
-          description: Session created. `notice_code`/`notice_message` are present only when an S3A notice exists.
+          description: Sessão criada; `notice_code`/`notice_message` só quando há aviso de conexão S3.
           content:
             application/json:
               schema:
@@ -803,99 +871,56 @@ paths:
                   notice_message:
                     type: string
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '404':
-          description: Kernel not found, or path not found.
+          description: Caminho ou kernel não encontrado.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '409':
-          description: |
-            `root_changed`; Spark libraries or DuckDB version being changed; Docker runtime installing,
-            container missing or stale mounts; or `detail = {code, message}` with `code` in
-            `config_invalid`, `runtime_not_installed`, `spark_env_outdated`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
         '503':
-          description: '`detail = {code: notislake_unavailable, message}`, or Docker unavailable.'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/HttpError'
   /api/sessions/{session_id}:
     delete:
-      tags: [Sessions]
+      tags: [sessions]
       operationId: deleteSession
-      summary: Close a kernel session
+      summary: Encerra uma sessão de kernel
+      security: *uiAuth
       parameters:
-        - $ref: '#/components/parameters/SessionId'
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
       responses:
         '204':
-          description: Session closed.
+          description: Sessão encerrada.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
-  /api/sessions/{session_id}/channel:
-    get:
-      tags: [Sessions]
-      operationId: sessionChannel
-      summary: Kernel session WebSocket channel, protocol v1 (upgrade)
-      description: |
-        WebSocket endpoint (HTTP Upgrade). Same handshake guard as `/api/ws/ping` (UI token via
-        Bearer/cookie/query, plus allowed `Origin` and `Host`); failure refuses the handshake (HTTP 403).
-        Unknown session: accepted then closed with code 4404. A newer connection to the same session
-        closes the previous one with code 4409.
-
-        Every frame is a JSON object with `v: 1` and `type`.
-
-        Client -> server:
-        - `execute` `{cell_id, code, language: python|sql|duckdb (default python)}`
-        - `interrupt` `{}`
-        - `restart` `{}`
-
-        Server -> client:
-        - `status` `{state: starting|idle|busy|restarting|dead}` (sent first on connect)
-        - `execute_input` `{cell_id, execution_count}`
-        - `output` `{cell_id, output}` (an nbformat output object)
-        - `clear_output` `{cell_id, wait}`
-        - `execute_reply` `{cell_id, status: ok|error|aborted, execution_count}`
-        - `error` `{code, message}`; `code: bad_message` for an invalid client frame; also used for a
-          pending S3A notice right after connect.
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/OriginHeader'
-      responses:
-        '101':
-          description: Switching Protocols (WebSocket accepted).
-        '403':
-          description: Handshake refused (token, Origin or Host check failed).
+          $ref: '#/components/responses/HttpError'
   /api/catalog:
     get:
-      tags: [Catalog]
+      tags: [catalog]
       operationId: getCatalogTree
-      summary: Catalog tree (catalogs, databases, tables)
-      description: |
-        Read-only. When `catalog.db` does not exist, returns `spark_catalog` and `hudi` nodes with empty
-        databases. The `iceberg` node degrades to `{name, databases: [], error}` with
-        `error` in `unsupported_iceberg_catalog_schema`, `iceberg_catalog_unreadable`.
+      summary: Árvore de catálogos, databases e tabelas
+      description: Catálogos `spark_catalog`, `iceberg` e `glue`. Falha de leitura de um nó degrada só esse nó. Exige Host permitido.
+      security: *uiAuth
       responses:
         '200':
-          description: Catalog tree.
+          description: Árvore do catálogo; o formato de cada nó não está totalmente tipado no código.
           content:
             application/json:
               schema:
                 type: object
-                required: [status, catalogs]
                 properties:
                   status:
                     type: string
@@ -903,88 +928,81 @@ paths:
                   catalogs:
                     type: array
                     items:
-                      $ref: '#/components/schemas/CatalogNode'
+                      type: object
+                      description: Nó de catálogo (`name`, `databases`, ou entrada de erro); não está totalmente tipado no código.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/catalog/table:
     get:
-      tags: [Catalog]
-      operationId: getCatalogTable
-      summary: Table metadata
-      description: A failure reading only the Iceberg `metadata.json` returns 200 with `metadata_error` set.
+      tags: [catalog]
+      operationId: getCatalogTableInfo
+      summary: Metadados de uma tabela
+      description: Falha só no `metadata.json` do Iceberg devolve 200 com `metadata_error` e os campos do registro.
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/CatalogName'
-        - name: database
-          in: query
-          required: true
-          schema:
-            type: string
-            minLength: 1
-            maxLength: 256
-        - name: table
-          in: query
-          required: true
-          schema:
-            type: string
-            minLength: 1
-            maxLength: 256
+        - $ref: '#/components/parameters/DatabaseName'
+        - $ref: '#/components/parameters/TableName'
       responses:
         '200':
-          description: Table metadata.
+          description: Metadados da tabela; o formato não está totalmente tipado no código.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CatalogTableInfo'
+                type: object
+                description: Não está totalmente tipado no código.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          description: '`unsupported_iceberg_catalog_schema`.'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/catalog/info:
     get:
-      tags: [Catalog]
+      tags: [catalog]
       operationId: getCatalogInfo
-      summary: Catalog overview
-      description: Known catalogs are `spark_catalog`, `iceberg`, `hudi`. Without `catalog.db` the status is `empty`. Secret config values are masked.
+      summary: Visão geral de um catálogo
+      description: '`spark_catalog`, `iceberg` ou `glue`. Sem `catalog.db` devolve `status: "empty"`. Segredos saem mascarados.'
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/CatalogName'
       responses:
         '200':
-          description: Catalog overview.
+          description: Visão do catálogo; o formato não está totalmente tipado no código.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CatalogInfo'
+                type: object
+                description: Não está totalmente tipado no código.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/catalog/schemas:
     post:
-      tags: [Catalog]
+      tags: [catalog]
       operationId: createCatalogSchema
-      summary: Create a schema (no Spark session needed)
+      summary: Cria um schema sem SparkSession
+      description: |
+        `detail` traz o código: 400 `invalid_catalog`, `invalid_name`, `reserved_name`; 409 `schema_exists`,
+        `namespace_case_collision`, `unsupported_iceberg_catalog_schema`; 503 `catalog_busy`, `catalog_unavailable`.
+      security: *uiAuth
       requestBody:
         required: true
         content:
@@ -995,47 +1013,85 @@ paths:
               properties:
                 catalog:
                   type: string
-                  description: '`spark_catalog`, `hudi` or `iceberg`.'
                 name:
                   type: string
       responses:
         '201':
-          description: Created schema.
+          description: Schema criado.
           content:
             application/json:
               schema:
                 type: object
-                required: [catalog, name]
                 properties:
                   catalog:
                     type: string
                   name:
                     type: string
         '400':
-          $ref: '#/components/responses/SchemaError'
+          $ref: '#/components/responses/HttpError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '404':
-          $ref: '#/components/responses/SchemaError'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/SchemaError'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
         '503':
-          $ref: '#/components/responses/CatalogBusy'
+          $ref: '#/components/responses/HttpError'
     delete:
-      tags: [Catalog]
+      tags: [catalog]
       operationId: deleteCatalogSchema
-      summary: Delete a schema in cascade
+      summary: Exclui um schema em cascata
       description: |
-        Requires the `etag` from `GET /api/catalog/schemas/preview`. Running kernels are reserved during
-        the deletion; a running cell yields 409 `kernel_busy`. The backend never deletes table files.
+        Remove linhas do catálogo e pastas MANAGED. Os kernels ficam reservados até o fim da exclusão; 409 `kernel_busy`
+        se há célula rodando. Outros códigos: `cannot_drop_default`, `catalog_changed` (etag obsoleto),
+        `has_child_namespaces`, `schema_not_found` (404).
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/CatalogName'
-        - $ref: '#/components/parameters/SchemaName'
-        - name: etag
+        - name: schema
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+        - $ref: '#/components/parameters/Etag'
+      responses:
+        '200':
+          description: Resultado da exclusão; o formato não está totalmente tipado no código.
+          content:
+            application/json:
+              schema:
+                type: object
+                description: Não está totalmente tipado no código.
+        '400':
+          $ref: '#/components/responses/HttpError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '409':
+          $ref: '#/components/responses/HttpError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /api/catalog/schemas/preview:
+    get:
+      tags: [catalog]
+      operationId: previewCatalogSchemaDeletion
+      summary: Prévia do que a exclusão do schema removeria
+      description: Inclui o `etag` exigido pelo DELETE.
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/CatalogName'
+        - name: schema
           in: query
           required: true
           schema:
@@ -1044,73 +1100,113 @@ paths:
             maxLength: 256
       responses:
         '200':
-          description: Deletion result.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SchemaDeleteResult'
-        '400':
-          $ref: '#/components/responses/SchemaError'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/ForbiddenHost'
-        '404':
-          $ref: '#/components/responses/SchemaError'
-        '409':
-          description: '`cannot_drop_default`, `cannot_drop_layer`, `catalog_changed`, `has_child_namespaces`, `unsupported_iceberg_catalog_schema` or `kernel_busy`.'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '503':
-          $ref: '#/components/responses/CatalogBusy'
-  /api/catalog/schemas/preview:
-    get:
-      tags: [Catalog]
-      operationId: previewCatalogSchemaDelete
-      summary: What deleting a schema would remove
-      parameters:
-        - $ref: '#/components/parameters/CatalogName'
-        - $ref: '#/components/parameters/SchemaName'
-      responses:
-        '200':
-          description: Counts and etag.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SchemaPreview'
-        '400':
-          $ref: '#/components/responses/SchemaError'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/ForbiddenHost'
-        '404':
-          $ref: '#/components/responses/SchemaError'
-        '409':
-          $ref: '#/components/responses/SchemaError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '503':
-          $ref: '#/components/responses/CatalogBusy'
-  /api/runtime-catalog/generation:
-    get:
-      tags: [Runtime catalog]
-      operationId: getRuntimeCatalogGeneration
-      summary: Current registry generation
-      security:
-        - runtimeBearer: []
-      responses:
-        '200':
-          description: Generation (0 when `catalog.db` does not exist).
+          description: Prévia; o formato não está totalmente tipado no código.
           content:
             application/json:
               schema:
                 type: object
-                required: [generation]
+                description: Não está totalmente tipado no código.
+        '400':
+          $ref: '#/components/responses/HttpError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '409':
+          $ref: '#/components/responses/HttpError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /api/catalog/tables/preview:
+    get:
+      tags: [catalog]
+      operationId: previewCatalogTableRemoval
+      summary: Prévia da remoção de uma tabela do catálogo
+      description: |
+        Para `spark_catalog`, `glue` ou `iceberg`, com o `etag` que o DELETE exige. 400 `invalid_catalog`/`invalid_name`,
+        404 `table_not_found`, 409 schema JDBC Iceberg não suportado, 503 db ocupado/indisponível.
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/CatalogName'
+        - $ref: '#/components/parameters/DatabaseName'
+        - $ref: '#/components/parameters/TableName'
+      responses:
+        '200':
+          description: Prévia; o formato não está totalmente tipado no código.
+          content:
+            application/json:
+              schema:
+                type: object
+                description: Não está totalmente tipado no código.
+        '400':
+          $ref: '#/components/responses/HttpError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '409':
+          $ref: '#/components/responses/HttpError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /api/catalog/tables:
+    delete:
+      tags: [catalog]
+      operationId: removeCatalogTable
+      summary: Remove a tabela do catálogo
+      description: |
+        Remove a linha da tabela; tabela gerenciada própria com pasta livre enfileira a pasta (o backend nunca apaga
+        arquivos). 409 `catalog_changed` (etag obsoleto), `kernel_busy` (só `glue` e `iceberg`, que exigem kernels
+        ociosos) ou schema JDBC Iceberg não suportado. O `spark_catalog` não reserva kernels.
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/CatalogName'
+        - $ref: '#/components/parameters/DatabaseName'
+        - $ref: '#/components/parameters/TableName'
+        - $ref: '#/components/parameters/Etag'
+      responses:
+        '200':
+          description: Resultado da remoção; o formato não está totalmente tipado no código.
+          content:
+            application/json:
+              schema:
+                type: object
+                description: Não está totalmente tipado no código.
+        '400':
+          $ref: '#/components/responses/HttpError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '409':
+          $ref: '#/components/responses/HttpError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /api/runtime-catalog/generation:
+    get:
+      tags: [runtime-catalog]
+      operationId: getRuntimeCatalogGeneration
+      summary: Geração atual do registro do catálogo
+      description: Autenticação por token de runtime e Host de runtime.
+      security: &runtimeAuth
+        - runtimeBearer: []
+      responses:
+        '200':
+          description: Geração (0 se o `catalog.db` não existe).
+          content:
+            application/json:
+              schema:
+                type: object
                 properties:
                   generation:
                     type: integer
@@ -1119,22 +1215,20 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '503':
-          $ref: '#/components/responses/CatalogBusy'
+          $ref: '#/components/responses/HttpError'
   /api/runtime-catalog/registry:
     get:
-      tags: [Runtime catalog]
+      tags: [runtime-catalog]
       operationId: getRuntimeCatalogRegistry
-      summary: Registry snapshot for the runtime hook
-      security:
-        - runtimeBearer: []
+      summary: Snapshot do registro para o hook do kernel
+      security: *runtimeAuth
       responses:
         '200':
-          description: Snapshot. `tables` items carry `db`, `name` plus the registry row fields (not resolved statically).
+          description: Registro; os itens das listas não estão totalmente tipados no código.
           content:
             application/json:
               schema:
                 type: object
-                required: [generation, tables, namespaces, iceberg]
                 properties:
                   generation:
                     type: integer
@@ -1142,22 +1236,18 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [db, name]
-                      properties:
-                        db:
-                          type: string
-                        name:
-                          type: string
-                      additionalProperties: true
                   namespaces:
                     type: array
                     items:
+                      type: string
+                  namespace_locations:
+                    type: object
+                    additionalProperties:
                       type: string
                   iceberg:
                     type: array
                     items:
                       type: object
-                      required: [db, name, loc]
                       properties:
                         db:
                           type: string
@@ -1166,25 +1256,37 @@ paths:
                         loc:
                           type: string
                           nullable: true
+                  glue:
+                    type: array
+                    items:
+                      type: object
+                  iceberg_namespaces:
+                    type: array
+                    items:
+                      type: string
+                  glue_namespaces:
+                    type: array
+                    items:
+                      type: string
+                  pending:
+                    type: array
+                    items: {}
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '503':
-          $ref: '#/components/responses/CatalogBusy'
+          $ref: '#/components/responses/HttpError'
   /api/runtime-catalog/plan:
     post:
-      tags: [Runtime catalog]
+      tags: [runtime-catalog]
       operationId: postRuntimeCatalogPlan
-      summary: Apply a catalog plan from the runtime hook
+      summary: Aplica o plano do hook do kernel ao registro `nb_*`
       description: |
-        Body read raw with an 8 MB cap. A malformed body refuses the whole plan (422, nothing written).
-        Items `created`/`updated`/`renamed` are validated one by one: an item over a size/pattern limit
-        or failing a location rule is returned in `rejected` (`key`, `reason`) and the others are
-        committed in one transaction. The backend never deletes files: MANAGED `s3a` folders to delete
-        are returned in `deletions` for the kernel.
-      security:
-        - runtimeBearer: []
+        Corpo limitado a 8 MB e até 1000 itens. Item inválido por regra ou limite não derruba o plano: volta em
+        `rejected` (`key`, `reason`). O runtime Glue nunca grava: todo item de tabela volta em `rejected` com
+        `glue_runtime`. MANAGED só existe em `s3a://notisbook-managed/<schema>/<t>`.
+      security: *runtimeAuth
       requestBody:
         required: true
         content:
@@ -1193,7 +1295,7 @@ paths:
               $ref: '#/components/schemas/RuntimePlan'
       responses:
         '200':
-          description: Plan result.
+          description: Resultado do plano.
           content:
             application/json:
               schema:
@@ -1203,39 +1305,263 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '413':
-          description: '`body_too_large`.'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/HttpError'
         '422':
-          description: '`invalid_json`, `plan_too_large`, or a list of `{loc, msg}` validation errors.'
+          description: Corpo malformado (`invalid_json`, `plan_too_large` ou lista de erros `{loc, msg}`); nada é gravado.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
         '503':
-          $ref: '#/components/responses/CatalogBusy'
-  /iceberg/v1/config:
+          $ref: '#/components/responses/HttpError'
+  /api/runtime-catalog/pending-deletions:
     get:
-      tags: [Iceberg REST]
-      operationId: icebergGetConfig
-      summary: Catalog configuration
-      security:
-        - runtimeBearer: []
+      tags: [runtime-catalog]
+      operationId: getPendingDeletions
+      summary: Pastas gerenciadas que o kernel pode apagar agora
+      security: *runtimeAuth
       responses:
         '200':
-          description: Config without `prefix`; `overrides.io-impl` is `org.apache.iceberg.hadoop.HadoopFileIO`; `endpoints` lists the supported operations.
+          description: Itens prontos.
           content:
             application/json:
               schema:
                 type: object
-                required: [defaults, overrides, endpoints]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: integer
+                        key:
+                          type: array
+                          items:
+                            type: string
+                        loc:
+                          type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '503':
+          $ref: '#/components/responses/HttpError'
+    post:
+      tags: [runtime-catalog]
+      operationId: enqueuePendingDeletion
+      summary: Enfileira a pasta gerenciada de uma tabela `glue_catalog` dropada
+      description: Só o runtime Glue pode chamar (403 `glue_runtime_only` para os demais).
+      security: *runtimeAuth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [catalog, db, name, loc]
+              properties:
+                catalog:
+                  type: string
+                  enum: [glue_catalog]
+                db:
+                  $ref: '#/components/schemas/RuntimeName'
+                name:
+                  $ref: '#/components/schemas/RuntimeName'
+                loc:
+                  type: string
+                  minLength: 1
+                  maxLength: 4096
+      responses:
+        '202':
+          description: Pedido processado; `queued` indica se a pasta entrou na fila.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queued:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Host não permitido ou token que não é do runtime Glue (`glue_runtime_only`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPError'
+        '413':
+          $ref: '#/components/responses/HttpError'
+        '422':
+          $ref: '#/components/responses/HttpError'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /api/runtime-catalog/pending-deletions/result:
+    post:
+      tags: [runtime-catalog]
+      operationId: postPendingDeletionResult
+      summary: Resultado das exclusões feitas pelo kernel
+      description: As concluídas saem da fila; as falhas contam uma tentativa.
+      security: *runtimeAuth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                done:
+                  type: array
+                  maxItems: 1000
+                  items:
+                    type: integer
+                failed:
+                  type: array
+                  maxItems: 1000
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [id, error]
+                    properties:
+                      id:
+                        type: integer
+                      error:
+                        type: string
+                        maxLength: 200
+      responses:
+        '200':
+          description: Resultado registrado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '413':
+          $ref: '#/components/responses/HttpError'
+        '422':
+          $ref: '#/components/responses/HttpError'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /glue:
+    post:
+      tags: [glue]
+      operationId: glueOperation
+      summary: Executa uma operação AWS Glue
+      description: |
+        Endpoint compatível com AWS Glue (AWS JSON 1.1) sobre o catálogo `glue` do `catalog.db`, usado pelo GlueContext
+        do runtime Docker Glue via `AWS_ENDPOINT_URL_GLUE`. A operação vem em `X-Amz-Target: AWSGlue.<Operação>`.
+
+        O mesmo handler também está registrado em `POST /glue/` (com barra final, usado pelo SDK Java v2; o boto3 usa
+        `/glue`). Essa variante não aparece como path separado nesta especificação porque é idêntica a esta operação.
+        Operações de leitura: `GetDatabase`, `GetDatabases`, `GetTable`, `GetTables`, `GetPartitions`, `GetPartition`,
+        `GetUserDefinedFunctions`, `GetUserDefinedFunction`. Operações de escrita: `CreateDatabase`, `UpdateDatabase`,
+        `DeleteDatabase`, `CreateTable`, `UpdateTable`, `DeleteTable`, `CreatePartition`, `BatchCreatePartition`,
+        `BatchDeletePartition`, `DeletePartition`, `UpdatePartition`, `CreateUserDefinedFunction`.
+
+        Autenticação SigV4 por sessão (access key = id da sessão, secret = token de runtime) mais a regra de Host de
+        runtime. Erros saem no formato AWS com `x-amzn-ErrorType` e corpo `{"__type", "message"}`; credencial inválida
+        responde sempre `UnrecognizedClientException` sem indicar a causa. Corpo limitado a 8 MB.
+      security:
+        - glueSigV4: []
+      parameters:
+        - name: X-Amz-Target
+          in: header
+          required: true
+          description: '`AWSGlue.<Operação>`.'
+          schema:
+            type: string
+        - name: X-Amz-Date
+          in: header
+          required: true
+          description: Data da assinatura SigV4.
+          schema:
+            type: string
+        - name: X-Amz-Content-Sha256
+          in: header
+          required: false
+          description: Hash do corpo usado na assinatura.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/x-amz-json-1.1:
+            schema:
+              type: object
+              description: Parâmetros da operação Glue; o formato depende da operação e não está totalmente tipado no código.
+      responses:
+        '200':
+          description: Resultado da operação (com `x-amzn-RequestId`); o formato não está totalmente tipado no código.
+          headers:
+            x-amzn-RequestId:
+              $ref: '#/components/headers/AmznRequestId'
+          content:
+            application/x-amz-json-1.1:
+              schema:
+                type: object
+                description: Não está totalmente tipado no código.
+        '400':
+          description: |
+            Erro do protocolo ou de domínio: `UnrecognizedClientException`, `UnknownOperationException`,
+            `SerializationException`, `InvalidInputException`, `EntityNotFoundException`, `AlreadyExistsException`,
+            `ConcurrentModificationException`.
+          headers:
+            x-amzn-ErrorType:
+              $ref: '#/components/headers/AmznErrorType'
+            x-amzn-RequestId:
+              $ref: '#/components/headers/AmznRequestId'
+          content:
+            application/x-amz-json-1.1:
+              schema:
+                $ref: '#/components/schemas/AwsError'
+        '403':
+          description: '`AccessDeniedException`: Host não permitido ou autenticação ausente/malformada.'
+          headers:
+            x-amzn-ErrorType:
+              $ref: '#/components/headers/AmznErrorType'
+            x-amzn-RequestId:
+              $ref: '#/components/headers/AmznRequestId'
+          content:
+            application/x-amz-json-1.1:
+              schema:
+                $ref: '#/components/schemas/AwsError'
+        '500':
+          description: '`InternalServiceException`: falha interna.'
+          headers:
+            x-amzn-ErrorType:
+              $ref: '#/components/headers/AmznErrorType'
+            x-amzn-RequestId:
+              $ref: '#/components/headers/AmznRequestId'
+          content:
+            application/x-amz-json-1.1:
+              schema:
+                $ref: '#/components/schemas/AwsError'
+  /iceberg/v1/config:
+    get:
+      tags: [iceberg]
+      operationId: icebergGetConfig
+      summary: Configuração do catálogo Iceberg REST
+      description: Sem `prefix`; `endpoints` explícito. `overrides.io-impl` impõe `org.apache.iceberg.hadoop.HadoopFileIO`.
+      security: &icebergAuth
+        - runtimeBearer: []
+      responses:
+        '200':
+          description: Configuração.
+          content:
+            application/json:
+              schema:
+                type: object
                 properties:
                   defaults:
                     type: object
-                    additionalProperties:
-                      type: string
                   overrides:
                     type: object
                     additionalProperties:
@@ -1250,26 +1576,24 @@ paths:
           $ref: '#/components/responses/IcebergError'
   /iceberg/v1/namespaces:
     get:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergListNamespaces
-      summary: List namespaces
-      security:
-        - runtimeBearer: []
+      summary: Lista namespaces
+      security: *icebergAuth
       parameters:
         - name: parent
           in: query
           required: false
-          description: Parent namespace (levels separated by 0x1F).
+          description: Namespace pai (níveis separados por 0x1F).
           schema:
             type: string
       responses:
         '200':
-          description: Child namespaces.
+          description: Namespaces (cada um como lista de níveis).
           content:
             application/json:
               schema:
                 type: object
-                required: [namespaces]
                 properties:
                   namespaces:
                     type: array
@@ -1288,31 +1612,34 @@ paths:
         '503':
           $ref: '#/components/responses/IcebergError'
     post:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergCreateNamespace
-      summary: Create a namespace
-      description: Namespace levels must match `[A-Za-z0-9_][A-Za-z0-9_$-]{0,127}` (max 16 levels) and an exact notislake layer name; the property `exists` is reserved.
-      security:
-        - runtimeBearer: []
+      summary: Cria um namespace
+      description: A propriedade `exists` é reservada; `location` precisa casar com a pasta gerenciada do schema.
+      security: *icebergAuth
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [namespace]
               properties:
                 namespace:
                   $ref: '#/components/schemas/IcebergNamespace'
                 properties:
-                  $ref: '#/components/schemas/StringMap'
+                  $ref: '#/components/schemas/IcebergProperties'
       responses:
         '200':
-          description: Created namespace.
+          description: Namespace criado.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/IcebergNamespaceResponse'
+                type: object
+                properties:
+                  namespace:
+                    $ref: '#/components/schemas/IcebergNamespace'
+                  properties:
+                    $ref: '#/components/schemas/IcebergProperties'
         '400':
           $ref: '#/components/responses/IcebergError'
         '401':
@@ -1329,18 +1656,22 @@ paths:
     parameters:
       - $ref: '#/components/parameters/IcebergNamespacePath'
     get:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergLoadNamespace
-      summary: Load namespace properties
-      security:
-        - runtimeBearer: []
+      summary: Carrega um namespace e suas propriedades
+      security: *icebergAuth
       responses:
         '200':
-          description: Namespace and properties.
+          description: Namespace.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/IcebergNamespaceResponse'
+                type: object
+                properties:
+                  namespace:
+                    $ref: '#/components/schemas/IcebergNamespace'
+                  properties:
+                    $ref: '#/components/schemas/IcebergProperties'
         '400':
           $ref: '#/components/responses/IcebergError'
         '401':
@@ -1354,36 +1685,31 @@ paths:
         '503':
           $ref: '#/components/responses/IcebergError'
     head:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergNamespaceExists
-      summary: Check namespace existence
-      security:
-        - runtimeBearer: []
+      summary: Verifica se o namespace existe
+      security: *icebergAuth
       responses:
         '204':
-          description: Namespace exists.
+          description: Namespace existe.
         '400':
-          $ref: '#/components/responses/IcebergError'
+          description: Namespace inválido.
         '401':
-          $ref: '#/components/responses/IcebergError'
+          description: Não autorizado.
         '403':
-          $ref: '#/components/responses/IcebergError'
+          description: Host não permitido ou runtime Glue.
         '404':
-          $ref: '#/components/responses/IcebergError'
-        '500':
-          $ref: '#/components/responses/IcebergError'
+          description: Namespace não encontrado.
         '503':
-          $ref: '#/components/responses/IcebergError'
+          description: Catálogo indisponível.
     delete:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergDropNamespace
-      summary: Drop an empty namespace
-      description: Notislake layers cannot be dropped (403, message ending with `(cannot_drop_layer)`).
-      security:
-        - runtimeBearer: []
+      summary: Remove um namespace vazio
+      security: *icebergAuth
       responses:
         '204':
-          description: Dropped.
+          description: Namespace removido.
         '400':
           $ref: '#/components/responses/IcebergError'
         '401':
@@ -1393,18 +1719,21 @@ paths:
         '404':
           $ref: '#/components/responses/IcebergError'
         '409':
-          $ref: '#/components/responses/IcebergError'
+          description: '`NamespaceNotEmptyException`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorModel'
         '422':
           $ref: '#/components/responses/IcebergError'
         '503':
           $ref: '#/components/responses/IcebergError'
   /iceberg/v1/namespaces/{namespace}/properties:
     post:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergUpdateNamespaceProperties
-      summary: Update namespace properties
-      security:
-        - runtimeBearer: []
+      summary: Atualiza ou remove propriedades do namespace
+      security: *icebergAuth
       parameters:
         - $ref: '#/components/parameters/IcebergNamespacePath'
       requestBody:
@@ -1415,7 +1744,7 @@ paths:
               type: object
               properties:
                 updates:
-                  $ref: '#/components/schemas/StringMap'
+                  $ref: '#/components/schemas/IcebergProperties'
                 removals:
                   type: array
                   items:
@@ -1423,12 +1752,11 @@ paths:
                     maxLength: 255
       responses:
         '200':
-          description: Update summary.
+          description: Resumo da atualização.
           content:
             application/json:
               schema:
                 type: object
-                required: [updated, removed, missing]
                 properties:
                   updated:
                     type: array
@@ -1458,19 +1786,17 @@ paths:
     parameters:
       - $ref: '#/components/parameters/IcebergNamespacePath'
     get:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergListTables
-      summary: List tables of a namespace
-      security:
-        - runtimeBearer: []
+      summary: Lista as tabelas de um namespace
+      security: *icebergAuth
       responses:
         '200':
-          description: Table identifiers.
+          description: Identificadores das tabelas.
           content:
             application/json:
               schema:
                 type: object
-                required: [identifiers]
                 properties:
                   identifiers:
                     type: array
@@ -1489,22 +1815,21 @@ paths:
         '503':
           $ref: '#/components/responses/IcebergError'
     post:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergCreateTable
-      summary: Create a table (direct or staged)
+      summary: Cria uma tabela (direto ou stage-create)
       description: |
-        Only format-version 1 or 2. Without `location` the table goes to `s3a://notislake/<layer>/<table>`.
-        With `stage-create: true` the metadata is returned without persisting (`metadata-location` absent).
-        Refusals of destination rules are 400 with a stable code in parentheses at the end of the message.
-      security:
-        - runtimeBearer: []
+        Location padrão MANAGED `s3a://notisbook-managed/<ns>/<t>`; `s3://` é aceito como sinônimo de `s3a://`. Só
+        `format-version` 1 ou 2. Recusas de destino (bucket reservado, sobreposição, exclusão pendente, nome no outro
+        catálogo) respondem 400 com o código entre parênteses na mensagem.
+      security: *icebergAuth
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [name, schema]
+              description: Corpo `CreateTableRequest` do protocolo Iceberg REST; só os campos abaixo são lidos.
               properties:
                 name:
                   type: string
@@ -1512,21 +1837,20 @@ paths:
                   type: string
                 schema:
                   type: object
-                  description: Iceberg schema (validated with pyiceberg).
-                  additionalProperties: true
+                  description: Schema Iceberg; não está totalmente tipado no código.
                 partition-spec:
                   type: object
-                  additionalProperties: true
+                  description: Não está totalmente tipado no código.
                 write-order:
                   type: object
-                  additionalProperties: true
-                properties:
-                  $ref: '#/components/schemas/StringMap'
+                  description: Não está totalmente tipado no código.
                 stage-create:
                   type: boolean
+                properties:
+                  $ref: '#/components/schemas/IcebergProperties'
       responses:
         '200':
-          description: Load-table result.
+          description: Tabela criada (ou metadata preparado no stage-create, sem `metadata-location`).
           content:
             application/json:
               schema:
@@ -1552,15 +1876,14 @@ paths:
       - $ref: '#/components/parameters/IcebergNamespacePath'
       - $ref: '#/components/parameters/IcebergTablePath'
     get:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergLoadTable
-      summary: Load a table
-      description: The returned metadata always carries the property `gc.enabled=false` (response only).
-      security:
-        - runtimeBearer: []
+      summary: Carrega uma tabela
+      description: A resposta sempre traz `gc.enabled=false` nas propriedades do metadata (não altera o arquivo gravado).
+      security: *icebergAuth
       responses:
         '200':
-          description: Load-table result.
+          description: Tabela.
           content:
             application/json:
               schema:
@@ -1578,36 +1901,32 @@ paths:
         '503':
           $ref: '#/components/responses/IcebergError'
     head:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergTableExists
-      summary: Check table existence
-      security:
-        - runtimeBearer: []
+      summary: Verifica se a tabela existe
+      security: *icebergAuth
       responses:
         '204':
-          description: Table exists.
+          description: Tabela existe.
         '400':
-          $ref: '#/components/responses/IcebergError'
+          description: Namespace ou nome inválido.
         '401':
-          $ref: '#/components/responses/IcebergError'
+          description: Não autorizado.
         '403':
-          $ref: '#/components/responses/IcebergError'
+          description: Host não permitido ou runtime Glue.
         '404':
-          $ref: '#/components/responses/IcebergError'
-        '500':
-          $ref: '#/components/responses/IcebergError'
+          description: Tabela não encontrada.
         '503':
-          $ref: '#/components/responses/IcebergError'
+          description: Catálogo indisponível.
     post:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergCommitTable
-      summary: Commit table updates
+      summary: Commit de alterações na tabela (CAS de `metadata_location`)
       description: |
-        Only a subset of update actions and requirements is accepted (others are 400). Changing the
-        location of an existing table is refused. 409 `CommitFailedException` for a violated requirement
-        or a lost CAS; 500 `CommitStateUnknownException` when registering the commit fails.
-      security:
-        - runtimeBearer: []
+        Só as ações e requisitos usados pelo Spark são aceitos; os demais respondem 400. Requisito violado ou CAS perdido
+        responde 409 `CommitFailedException`; estado desconhecido responde 500 `CommitStateUnknownException`. Alterar a
+        location de uma tabela existente não é suportado.
+      security: *icebergAuth
       requestBody:
         required: true
         content:
@@ -1617,9 +1936,9 @@ paths:
               properties:
                 requirements:
                   type: array
+                  maxItems: 1000
                   items:
                     type: object
-                    required: [type]
                     properties:
                       type:
                         type: string
@@ -1632,12 +1951,11 @@ paths:
                           - assert-last-assigned-partition-id
                           - assert-default-spec-id
                           - assert-default-sort-order-id
-                    additionalProperties: true
                 updates:
                   type: array
+                  maxItems: 1000
                   items:
                     type: object
-                    required: [action]
                     properties:
                       action:
                         type: string
@@ -1659,21 +1977,19 @@ paths:
                           - remove-snapshot-ref
                           - remove-partition-specs
                           - remove-schemas
-                    additionalProperties: true
       responses:
         '200':
-          description: Commit result (`config` is removed from the response).
+          description: Metadata novo (sem `config`).
           content:
             application/json:
               schema:
                 type: object
-                required: [metadata]
                 properties:
                   metadata-location:
                     type: string
                   metadata:
                     type: object
-                    additionalProperties: true
+                    description: TableMetadata do Iceberg; não está totalmente tipado no código.
         '400':
           $ref: '#/components/responses/IcebergError'
         '401':
@@ -1689,12 +2005,13 @@ paths:
         '500':
           $ref: '#/components/responses/IcebergError'
     delete:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergDropTable
-      summary: Drop a table (registry row only)
-      description: The backend never deletes table files. A purge of an `s3a` table is refused (400); a purge of a local table only removes the row.
-      security:
-        - runtimeBearer: []
+      summary: Remove a tabela do catálogo
+      description: |
+        O backend nunca apaga arquivos: purge de tabela em `s3a` é recusado (400) e o DROP de tabela gerenciada enfileira
+        a pasta em `nb_pending_deletions` para o kernel apagar.
+      security: *icebergAuth
       parameters:
         - name: purgeRequested
           in: query
@@ -1704,7 +2021,7 @@ paths:
             default: false
       responses:
         '204':
-          description: Dropped.
+          description: Tabela removida do catálogo.
         '400':
           $ref: '#/components/responses/IcebergError'
         '401':
@@ -1713,44 +2030,33 @@ paths:
           $ref: '#/components/responses/IcebergError'
         '404':
           $ref: '#/components/responses/IcebergError'
-        '409':
-          $ref: '#/components/responses/IcebergError'
         '422':
           $ref: '#/components/responses/IcebergError'
         '503':
           $ref: '#/components/responses/IcebergError'
   /iceberg/v1/namespaces/{namespace}/tables/{table}/metrics:
     post:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergReportMetrics
-      summary: Report metrics (accepted and discarded)
-      security:
-        - runtimeBearer: []
+      summary: Recebe relatório de métricas do cliente (aceito e descartado)
+      security: *icebergAuth
       parameters:
         - $ref: '#/components/parameters/IcebergNamespacePath'
         - $ref: '#/components/parameters/IcebergTablePath'
-      requestBody:
-        required: false
-        description: Not read by the server.
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
       responses:
         '204':
-          description: Accepted.
+          description: Relatório aceito e descartado.
         '401':
           $ref: '#/components/responses/IcebergError'
         '403':
           $ref: '#/components/responses/IcebergError'
   /iceberg/v1/tables/rename:
     post:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergRenameTable
-      summary: Rename a table
-      security:
-        - runtimeBearer: []
+      summary: Renomeia uma tabela
+      description: Tabela gerenciada não pode ser renomeada (`managed_rename`); externa mantém a pasta.
+      security: *icebergAuth
       requestBody:
         required: true
         content:
@@ -1765,7 +2071,7 @@ paths:
                   $ref: '#/components/schemas/IcebergTableIdentifier'
       responses:
         '204':
-          description: Renamed.
+          description: Tabela renomeada.
         '400':
           $ref: '#/components/responses/IcebergError'
         '401':
@@ -1782,12 +2088,11 @@ paths:
           $ref: '#/components/responses/IcebergError'
   /iceberg/v1/namespaces/{namespace}/register:
     post:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergRegisterTable
-      summary: Register table (not supported)
-      description: Always refused with 403 `ForbiddenException` (after authentication).
-      security:
-        - runtimeBearer: []
+      summary: Registrar tabela (não suportado)
+      description: Sempre responde 403 `ForbiddenException`.
+      security: *icebergAuth
       parameters:
         - $ref: '#/components/parameters/IcebergNamespacePath'
       responses:
@@ -1797,12 +2102,11 @@ paths:
           $ref: '#/components/responses/IcebergError'
   /iceberg/v1/transactions/commit:
     post:
-      tags: [Iceberg REST]
+      tags: [iceberg]
       operationId: icebergCommitTransaction
-      summary: Multi-table transaction commit (not supported)
-      description: Always refused with 403 `ForbiddenException` (after authentication).
-      security:
-        - runtimeBearer: []
+      summary: Commit de transação multi-tabela (não suportado)
+      description: Sempre responde 403 `ForbiddenException`.
+      security: *icebergAuth
       responses:
         '401':
           $ref: '#/components/responses/IcebergError'
@@ -1810,34 +2114,31 @@ paths:
           $ref: '#/components/responses/IcebergError'
   /api/spark/catalog:
     get:
-      tags: [Spark]
+      tags: [spark]
       operationId: getSparkCatalog
-      summary: Spark versions offered for install
+      summary: Catálogo de versões do Spark disponíveis
+      security: *uiAuth
       responses:
         '200':
-          description: Catalog (from PyPI or the offline fallback).
+          description: Versões do catálogo.
           content:
             application/json:
               schema:
                 type: object
-                required: [source, fallback, versions]
                 properties:
                   source:
                     type: string
-                    description: '`pypi` or `fallback`.'
                   fallback:
                     type: boolean
                   versions:
                     type: array
                     items:
                       type: object
-                      required: [version, released_at, line, installed, formats]
                       properties:
                         version:
                           type: string
                         released_at:
                           type: string
-                          format: date-time
                           nullable: true
                         line:
                           type: string
@@ -1852,22 +2153,42 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /api/spark/versions:
     get:
-      tags: [Spark]
+      tags: [spark]
       operationId: listSparkVersions
-      summary: Installed Spark versions and running jobs
+      summary: Versões do Spark instaladas, catálogo e jobs ativos
+      security: *uiAuth
       responses:
         '200':
-          description: Installed versions, catalog versions and active jobs.
+          description: Estado das versões.
           content:
             application/json:
               schema:
                 type: object
-                required: [installed, catalog, installing]
                 properties:
                   installed:
                     type: array
                     items:
-                      $ref: '#/components/schemas/SparkInstalled'
+                      type: object
+                      properties:
+                        version:
+                          type: string
+                        kernel_name:
+                          type: string
+                        display_name:
+                          type: string
+                        legacy:
+                          type: boolean
+                        env_dir:
+                          type: string
+                        formats:
+                          type: array
+                          nullable: true
+                          items:
+                            type: string
+                        bundle_status:
+                          type: string
+                        s3a_status:
+                          type: string
                   catalog:
                     type: array
                     items:
@@ -1879,68 +2200,77 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
-      tags: [Spark]
+      tags: [spark]
       operationId: installSparkVersion
-      summary: Install a Spark version (job)
+      summary: Instala uma versão do Spark (job assíncrono)
+      security: *uiAuth
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/VersionBody'
+              type: object
+              required: [version]
+              properties:
+                version:
+                  type: string
+                  description: Versão no formato `3.5.9`.
       responses:
         '202':
           $ref: '#/components/responses/JobStarted'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
   /api/spark/versions/{version}:
     delete:
-      tags: [Spark]
+      tags: [spark]
       operationId: removeSparkVersion
-      summary: Remove an installed Spark version
+      summary: Remove uma versão do Spark instalada
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/Version'
       responses:
         '204':
-          description: Removed.
+          description: Versão removida.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/spark/versions/{version}/packages:
     parameters:
       - $ref: '#/components/parameters/Version'
     get:
-      tags: [Spark]
+      tags: [spark]
       operationId: listSparkPackages
-      summary: Libraries of an installed Spark version
+      summary: Libs instaladas na versão do Spark (sem as protegidas)
+      security: *uiAuth
       responses:
         '200':
-          $ref: '#/components/responses/PackagesList'
+          $ref: '#/components/responses/PackageList'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
     post:
-      tags: [Spark]
+      tags: [spark]
       operationId: addSparkPackages
-      summary: Add libraries (job)
+      summary: Adiciona libs à versão do Spark (job assíncrono)
+      security: *uiAuth
       requestBody:
         $ref: '#/components/requestBodies/AddPackages'
       responses:
@@ -1949,20 +2279,21 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/spark/versions/{version}/packages/upgrade:
     post:
-      tags: [Spark]
+      tags: [spark]
       operationId: upgradeSparkPackages
-      summary: Upgrade libraries (job)
+      summary: Atualiza libs da versão do Spark (job assíncrono)
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/Version'
       requestBody:
@@ -1973,20 +2304,21 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/spark/versions/{version}/packages/uninstall:
     post:
-      tags: [Spark]
+      tags: [spark]
       operationId: uninstallSparkPackages
-      summary: Uninstall libraries (job)
+      summary: Remove libs da versão do Spark (job assíncrono)
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/Version'
       requestBody:
@@ -1997,26 +2329,187 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
         '503':
-          $ref: '#/components/responses/Error'
-  /api/duckdb:
+          $ref: '#/components/responses/HttpError'
+  /api/docker/runtimes:
     get:
-      tags: [DuckDB]
-      operationId: getDuckdbStatus
-      summary: DuckDB runtime status
+      tags: [docker]
+      operationId: listDockerRuntimes
+      summary: Estado dos runtimes Docker
+      description: Exige Host permitido.
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/ConnectionsDir'
       responses:
         '200':
-          description: Platform support, manifest catalog, installed versions and active jobs (excluding removals).
+          description: Runtimes; o estado de cada um não está totalmente tipado no código.
           content:
             application/json:
               schema:
                 type: object
-                required: [supported, catalog, installed, installing]
+                properties:
+                  available:
+                    type: boolean
+                  runtimes:
+                    type: array
+                    items:
+                      type: object
+                      description: Estado do runtime; não está totalmente tipado no código.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+  /api/docker/runtimes/{key}:
+    delete:
+      tags: [docker]
+      operationId: removeDockerRuntime
+      summary: Remove um runtime Docker
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/DockerKey'
+      responses:
+        '204':
+          description: Runtime removido.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '409':
+          $ref: '#/components/responses/HttpError'
+        '500':
+          $ref: '#/components/responses/HttpError'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /api/docker/runtimes/{key}/install:
+    post:
+      tags: [docker]
+      operationId: installDockerRuntime
+      summary: Instala ou recria um runtime Docker (job assíncrono)
+      description: '`connections_dir` é a pasta Connections do cliente; `recreate` apaga o container atual.'
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/DockerKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                connections_dir:
+                  type: string
+                  nullable: true
+                recreate:
+                  type: boolean
+                  default: false
+      responses:
+        '202':
+          $ref: '#/components/responses/JobStarted'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '409':
+          $ref: '#/components/responses/HttpError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '500':
+          $ref: '#/components/responses/HttpError'
+  /api/docker/runtimes/{key}/stop:
+    post:
+      tags: [docker]
+      operationId: stopDockerRuntime
+      summary: Para o container do runtime
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/DockerKey'
+      responses:
+        '204':
+          description: Runtime parado.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '409':
+          $ref: '#/components/responses/HttpError'
+        '500':
+          $ref: '#/components/responses/HttpError'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /api/docker/runtimes/{key}/restart:
+    post:
+      tags: [docker]
+      operationId: restartDockerRuntime
+      summary: Reinicia o container do runtime
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/DockerKey'
+      responses:
+        '204':
+          description: Runtime reiniciado.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '409':
+          $ref: '#/components/responses/HttpError'
+        '500':
+          $ref: '#/components/responses/HttpError'
+        '503':
+          $ref: '#/components/responses/HttpError'
+  /api/docker/runtimes/{key}/details:
+    get:
+      tags: [docker]
+      operationId: getDockerRuntimeDetails
+      summary: Detalhes de um runtime Docker
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/DockerKey'
+        - $ref: '#/components/parameters/ConnectionsDir'
+      responses:
+        '200':
+          description: Detalhes; o formato não está totalmente tipado no código.
+          content:
+            application/json:
+              schema:
+                type: object
+                description: Não está totalmente tipado no código.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '404':
+          $ref: '#/components/responses/HttpError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+  /api/duckdb:
+    get:
+      tags: [duckdb]
+      operationId: getDuckdbStatus
+      summary: Estado do runtime DuckDB (suporte, catálogo, instalados e jobs)
+      security: *uiAuth
+      responses:
+        '200':
+          description: Estado.
+          content:
+            application/json:
+              schema:
+                type: object
                 properties:
                   supported:
                     type: boolean
@@ -2024,7 +2517,6 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [version, installed, extensions]
                       properties:
                         version:
                           type: string
@@ -2037,7 +2529,22 @@ paths:
                   installed:
                     type: array
                     items:
-                      $ref: '#/components/schemas/DuckdbInstalled'
+                      type: object
+                      properties:
+                        version:
+                          type: string
+                        kernel_name:
+                          type: string
+                        display_name:
+                          type: string
+                        env_dir:
+                          type: string
+                        extension_directory:
+                          type: string
+                        extensions:
+                          type: array
+                          items:
+                            type: string
                   installing:
                     type: array
                     items:
@@ -2046,65 +2553,69 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /api/duckdb/versions:
     post:
-      tags: [DuckDB]
+      tags: [duckdb]
       operationId: installDuckdbVersion
-      summary: Install a DuckDB version (job)
+      summary: Instala uma versão do DuckDB (job assíncrono)
+      security: *uiAuth
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/VersionBody'
+              type: object
+              required: [version]
+              properties:
+                version:
+                  type: string
+                  description: Versão no formato `2.0.1`.
       responses:
         '202':
           $ref: '#/components/responses/JobStarted'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          description: Invalid version, unsupported platform, or version not in the extension manifest.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/ValidationFailed'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/duckdb/versions/{version}:
     delete:
-      tags: [DuckDB]
+      tags: [duckdb]
       operationId: removeDuckdbVersion
-      summary: Remove an installed DuckDB version
+      summary: Remove uma versão do DuckDB instalada
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/Version'
       responses:
         '204':
-          description: Removed.
+          description: Versão removida.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/duckdb/versions/{version}/extensions:
     get:
-      tags: [DuckDB]
+      tags: [duckdb]
       operationId: listDuckdbExtensions
-      summary: Extensions of a DuckDB version
+      summary: Extensões da versão do DuckDB
+      description: Para versão instalada, vale o runtime instalado; senão, o manifesto.
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/Version'
       responses:
         '200':
-          description: Extensions and whether each is installed.
+          description: Extensões e se estão instaladas.
           content:
             application/json:
               schema:
                 type: object
-                required: [version, extensions]
                 properties:
                   version:
                     type: string
@@ -2112,7 +2623,6 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [name, installed]
                       properties:
                         name:
                           type: string
@@ -2121,35 +2631,37 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/duckdb/versions/{version}/packages:
     parameters:
       - $ref: '#/components/parameters/Version'
     get:
-      tags: [DuckDB]
+      tags: [duckdb]
       operationId: listDuckdbPackages
-      summary: Libraries of an installed DuckDB version
+      summary: Libs instaladas na versão do DuckDB (sem as protegidas)
+      security: *uiAuth
       responses:
         '200':
-          $ref: '#/components/responses/PackagesList'
+          $ref: '#/components/responses/PackageList'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
     post:
-      tags: [DuckDB]
+      tags: [duckdb]
       operationId: addDuckdbPackages
-      summary: Add libraries (job)
+      summary: Adiciona libs à versão do DuckDB (job assíncrono)
+      security: *uiAuth
       requestBody:
         $ref: '#/components/requestBodies/AddPackages'
       responses:
@@ -2158,20 +2670,21 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/duckdb/versions/{version}/packages/upgrade:
     post:
-      tags: [DuckDB]
+      tags: [duckdb]
       operationId: upgradeDuckdbPackages
-      summary: Upgrade libraries (job)
+      summary: Atualiza libs da versão do DuckDB (job assíncrono)
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/Version'
       requestBody:
@@ -2182,20 +2695,21 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
   /api/duckdb/versions/{version}/packages/uninstall:
     post:
-      tags: [DuckDB]
+      tags: [duckdb]
       operationId: uninstallDuckdbPackages
-      summary: Uninstall libraries (job)
+      summary: Remove libs da versão do DuckDB (job assíncrono)
+      security: *uiAuth
       parameters:
         - $ref: '#/components/parameters/Version'
       requestBody:
@@ -2206,264 +2720,117 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '409':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
         '503':
-          $ref: '#/components/responses/Error'
-  /api/docker/runtimes:
-    get:
-      tags: [Docker]
-      operationId: listDockerRuntimes
-      summary: State of every catalog Docker runtime
-      parameters:
-        - $ref: '#/components/parameters/ConnectionsDir'
-      responses:
-        '200':
-          description: Runtimes and whether Docker is available.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [available, runtimes]
-                properties:
-                  available:
-                    type: boolean
-                  runtimes:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/DockerRuntimeState'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/ForbiddenHost'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-  /api/docker/runtimes/{key}:
-    delete:
-      tags: [Docker]
-      operationId: removeDockerRuntime
-      summary: Remove a Docker runtime
-      parameters:
-        - $ref: '#/components/parameters/RuntimeKey'
-      responses:
-        '204':
-          description: Removed.
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/ForbiddenHost'
-        '404':
-          description: Unknown runtime key, or the runtime container does not exist.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
-        '409':
-          description: Active kernel sessions, another operation in progress, or a container not owned by Notisbook.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
-        '500':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-  /api/docker/runtimes/{key}/install:
-    post:
-      tags: [Docker]
-      operationId: installDockerRuntime
-      summary: Install or recreate a Docker runtime (job)
-      parameters:
-        - $ref: '#/components/parameters/RuntimeKey'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                connections_dir:
-                  type: string
-                  nullable: true
-                  description: The client's Connections folder.
-                recreate:
-                  type: boolean
-                  default: false
-                  description: Delete the current container first.
-      responses:
-        '202':
-          $ref: '#/components/responses/JobStarted'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/ForbiddenHost'
-        '404':
-          $ref: '#/components/responses/Error'
-        '409':
-          $ref: '#/components/responses/Error'
-        '422':
-          description: 'Mount rejected (`detail = [{loc: [body, <field>], msg}]`) or body validation error.'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
-        '500':
-          $ref: '#/components/responses/Error'
-  /api/docker/runtimes/{key}/stop:
-    post:
-      tags: [Docker]
-      operationId: stopDockerRuntime
-      summary: Stop a Docker runtime container
-      parameters:
-        - $ref: '#/components/parameters/RuntimeKey'
-      responses:
-        '204':
-          description: Stopped.
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/ForbiddenHost'
-        '404':
-          $ref: '#/components/responses/Error'
-        '409':
-          $ref: '#/components/responses/Error'
-        '500':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-  /api/docker/runtimes/{key}/restart:
-    post:
-      tags: [Docker]
-      operationId: restartDockerRuntime
-      summary: Restart a Docker runtime container
-      parameters:
-        - $ref: '#/components/parameters/RuntimeKey'
-      responses:
-        '204':
-          description: Restarted.
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/ForbiddenHost'
-        '404':
-          $ref: '#/components/responses/Error'
-        '409':
-          $ref: '#/components/responses/Error'
-        '500':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-  /api/docker/runtimes/{key}/details:
-    get:
-      tags: [Docker]
-      operationId: getDockerRuntimeDetails
-      summary: Runtime state plus python and packages recorded at install
-      parameters:
-        - $ref: '#/components/parameters/RuntimeKey'
-        - $ref: '#/components/parameters/ConnectionsDir'
-      responses:
-        '200':
-          description: Runtime details.
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/DockerRuntimeState'
-                  - type: object
-                    required: [python, packages]
-                    properties:
-                      python:
-                        description: Python version recorded at install (shape not resolved statically).
-                      packages:
-                        type: array
-                        description: Packages recorded at install (item shape not resolved statically).
-                        items: {}
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/ForbiddenHost'
-        '404':
-          $ref: '#/components/responses/Error'
-        '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/HttpError'
   /api/jobs/{job_id}:
     get:
-      tags: [Jobs]
+      tags: [jobs]
       operationId: getJob
-      summary: Job status and accumulated log
+      summary: Estado e log de um job
+      description: Eventos ao vivo pelo WebSocket `/api/jobs/{job_id}/events`.
+      security: *uiAuth
       parameters:
-        - $ref: '#/components/parameters/JobId'
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
       responses:
         '200':
           description: Job.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Job'
+                type: object
+                properties:
+                  id:
+                    type: string
+                  kind:
+                    type: string
+                  version:
+                    type: string
+                  state:
+                    type: string
+                    enum: [queued, running, succeeded, failed]
+                  error:
+                    type: string
+                    nullable: true
+                  log:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/JobEvent'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          $ref: '#/components/responses/Error'
-  /api/jobs/{job_id}/events:
-    get:
-      tags: [Jobs]
-      operationId: jobEvents
-      summary: Job event stream (WebSocket upgrade)
-      description: |
-        WebSocket endpoint (HTTP Upgrade). Same handshake guard as `/api/ws/ping`; failure refuses the
-        handshake (HTTP 403). Unknown job: accepted then closed with code 4404.
-
-        Server -> client only: one JSON frame per `JobEvent` `{phase, line, progress?}`. The accumulated
-        log is replayed first, then live events; the stream ends with the terminal event
-        (`phase: done`, `line` = `succeeded`/`failed[: error]`, `progress: 1.0`) and the server closes the
-        connection. Client frames are ignored (only used to detect disconnection).
-      parameters:
-        - $ref: '#/components/parameters/JobId'
-        - $ref: '#/components/parameters/OriginHeader'
-      responses:
-        '101':
-          description: Switching Protocols (WebSocket accepted).
-        '403':
-          description: Handshake refused (token, Origin or Host check failed).
+          $ref: '#/components/responses/HttpError'
   /api/notislake/status:
     get:
-      tags: [Notislake]
+      tags: [notislake]
       operationId: getNotislakeStatus
-      summary: Notislake mode and local MinIO state
+      summary: Modo de configuração e estado do storage local (RustFS)
+      description: Todas as respostas do router `notislake` (inclusive erros) levam `Cache-Control no-store`. Exige Host permitido.
+      security: *uiAuth
       responses:
         '200':
-          description: Status. `local` is null when the app runs without a supervisor.
+          description: Estado.
           content:
             application/json:
               schema:
                 type: object
-                required: [mode, local]
                 properties:
                   mode:
                     type: string
                     enum: [automatic, manual, invalid]
                   local:
-                    $ref: '#/components/schemas/NotislakeLocal'
+                    type: object
+                    nullable: true
+                    properties:
+                      state:
+                        $ref: '#/components/schemas/NotislakeState'
+                      since:
+                        type: string
+                        format: date-time
+                      restarts:
+                        type: integer
+                      api_port:
+                        type: integer
+                        nullable: true
+                      console_port:
+                        type: integer
+                        nullable: true
+                      console_url:
+                        type: string
+                        nullable: true
+                      error:
+                        type: object
+                        nullable: true
+                        properties:
+                          code:
+                            type: string
+                          message:
+                            type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
   /api/notislake/retry:
     post:
-      tags: [Notislake]
+      tags: [notislake]
       operationId: retryNotislake
-      summary: Retry a failed local MinIO
+      summary: Retoma o storage local (RustFS) em falha
+      security: *uiAuth
       responses:
         '202':
-          description: Retry started.
+          description: Retomada iniciada.
           content:
             application/json:
               schema:
                 type: object
-                required: [state]
                 properties:
                   state:
                     $ref: '#/components/schemas/NotislakeState'
@@ -2475,24 +2842,23 @@ paths:
           $ref: '#/components/responses/CodedError'
   /api/notislake/local/credentials:
     get:
-      tags: [Notislake]
+      tags: [notislake]
       operationId: getNotislakeLocalCredentials
-      summary: Local MinIO credentials (on demand, for copying)
-      description: The only route that deliberately returns a secret (the local MinIO credential).
+      summary: Credencial do storage local (RustFS) para cópia
+      description: Única rota que devolve segredo, sob demanda, para o usuário copiar.
+      security: *uiAuth
       responses:
         '200':
-          description: Credentials.
+          description: Credencial do storage local.
           content:
             application/json:
               schema:
                 type: object
-                required: [user, password]
                 properties:
                   user:
                     type: string
                   password:
                     type: string
-                    format: password
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -2501,52 +2867,58 @@ paths:
           $ref: '#/components/responses/CodedError'
   /api/notislake/config:
     get:
-      tags: [Notislake]
+      tags: [notislake]
       operationId: getNotislakeConfig
-      summary: Current S3 configuration (secret never returned)
+      summary: Configuração vigente (manual ou automática)
+      description: O segredo da configuração manual nunca é devolvido (só `has_secret`).
+      security: *uiAuth
       responses:
         '200':
-          description: 'Manual view, automatic view, or `{mode: invalid, field}`.'
+          description: |
+            Um dos formatos: manual (`mode`, `name`, `endpoint`, `access_key`, `region`, `timeout_s`, `has_secret`),
+            automático (`mode`, `local` com `endpoint`, `access_key`, `region` ou `null`) ou inválido (`mode`, `field`).
           content:
             application/json:
               schema:
-                oneOf:
-                  - $ref: '#/components/schemas/NotislakeManualView'
-                  - type: object
-                    required: [mode, local]
+                type: object
+                properties:
+                  mode:
+                    type: string
+                    enum: [manual, automatic, invalid]
+                  name:
+                    type: string
+                  endpoint:
+                    type: string
+                  access_key:
+                    type: string
+                  region:
+                    type: string
+                  timeout_s:
+                    type: integer
+                  has_secret:
+                    type: boolean
+                  field:
+                    type: string
+                    nullable: true
+                  local:
+                    type: object
+                    nullable: true
                     properties:
-                      mode:
+                      endpoint:
                         type: string
-                        enum: [automatic]
-                      local:
-                        type: object
-                        nullable: true
-                        required: [endpoint, access_key, region]
-                        properties:
-                          endpoint:
-                            type: string
-                          access_key:
-                            type: string
-                          region:
-                            type: string
-                  - type: object
-                    required: [mode, field]
-                    properties:
-                      mode:
+                      access_key:
                         type: string
-                        enum: [invalid]
-                      field:
+                      region:
                         type: string
-                        nullable: true
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
     put:
-      tags: [Notislake]
+      tags: [notislake]
       operationId: putNotislakeConfig
-      summary: Save the manual S3 configuration
-      description: Field types and values are validated by the settings store; `name` is required here.
+      summary: Salva a configuração S3 manual
+      security: *uiAuth
       requestBody:
         required: true
         content:
@@ -2555,7 +2927,7 @@ paths:
               $ref: '#/components/schemas/NotislakeConfigBody'
       responses:
         '200':
-          description: Saved manual view.
+          description: Configuração manual salva (sem segredo).
           content:
             application/json:
               schema:
@@ -2565,32 +2937,116 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '422':
-          description: 'Field error list (`[{loc, msg, type}]`, no input echo) or `{code: secret_required, message}`.'
+          description: Campo inválido (lista `{loc, msg, type}`) ou `secret_required` (`{code, message}`).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
     delete:
-      tags: [Notislake]
+      tags: [notislake]
       operationId: deleteNotislakeConfig
-      summary: Remove the manual configuration (back to automatic)
+      summary: Remove a configuração manual (volta ao modo automático)
+      security: *uiAuth
       responses:
         '204':
-          description: Removed.
+          description: Configuração removida.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenHost'
+  /api/notislake/buckets:
+    get:
+      tags: [notislake]
+      operationId: listNotislakeBuckets
+      summary: Lista os buckets
+      description: No modo manual a lista é sintética (só o bucket configurado). O bucket `notisbook-managed` é omitido.
+      security: *uiAuth
+      responses:
+        '200':
+          description: Buckets.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  source:
+                    type: string
+                  buckets:
+                    type: array
+                    items:
+                      type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenHost'
+        '409':
+          $ref: '#/components/responses/CodedError'
+        '502':
+          $ref: '#/components/responses/CodedError'
+        '503':
+          $ref: '#/components/responses/CodedError'
+        '504':
+          $ref: '#/components/responses/CodedError'
+    post:
+      tags: [notislake]
+      operationId: createNotislakeBucket
+      summary: Cria um bucket com as pastas padrão (só no storage local)
+      security: *uiAuth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+      responses:
+        '201':
+          description: Bucket criado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+        '400':
+          $ref: '#/components/responses/CodedError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Host não permitido ou bucket reservado (`bucket_reserved`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPError'
+        '409':
+          description: '`bucket_exists`, `manual_mode_unsupported` ou `config_invalid`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CodedErrorBody'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '502':
+          $ref: '#/components/responses/CodedError'
+        '503':
+          $ref: '#/components/responses/CodedError'
+        '504':
+          $ref: '#/components/responses/CodedError'
   /api/notislake/objects:
     get:
-      tags: [Notislake]
+      tags: [notislake]
       operationId: listNotislakeObjects
-      summary: List one page of the notislake bucket
+      summary: Lista objetos e prefixos (paginado)
+      description: Sem `bucket`, usa o bucket padrão. Na raiz de um bucket os prefixos vêm na ordem landing, bronze, silver, gold e depois os demais.
+      security: *uiAuth
       parameters:
         - name: prefix
           in: query
           required: false
-          description: Must not start with `/`, contain control characters or backslash, or `.`/`..` segments.
           schema:
             type: string
             maxLength: 1024
@@ -2609,14 +3065,19 @@ paths:
           schema:
             type: string
             maxLength: 2048
+        - name: bucket
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 1024
       responses:
         '200':
-          description: Page of objects and common prefixes.
+          description: Página de objetos.
           content:
             application/json:
               schema:
                 type: object
-                required: [source, bucket, prefix, prefixes, objects, is_truncated, next_continuation_token]
                 properties:
                   source:
                     type: string
@@ -2632,7 +3093,6 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [key, size, last_modified]
                       properties:
                         key:
                           type: string
@@ -2652,11 +3112,193 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/ForbiddenHost'
+          description: Host não permitido ou bucket reservado (`bucket_reserved`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPError'
+        '404':
+          $ref: '#/components/responses/CodedError'
         '409':
           $ref: '#/components/responses/CodedError'
         '422':
-          $ref: '#/components/responses/ValidationError'
+          $ref: '#/components/responses/ValidationFailed'
+        '502':
+          $ref: '#/components/responses/CodedError'
+        '503':
+          $ref: '#/components/responses/CodedError'
+        '504':
+          $ref: '#/components/responses/CodedError'
+    delete:
+      tags: [notislake]
+      operationId: deleteNotislakeObject
+      summary: Exclui um arquivo (só no storage local)
+      description: '`deleted` é 0 quando o objeto não existia. 409 `table_location_in_use` se há tabela registrada no caminho.'
+      security: *uiAuth
+      parameters:
+        - name: bucket
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 1024
+        - name: key
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 1024
+      responses:
+        '200':
+          $ref: '#/components/responses/DeletedCount'
+        '400':
+          $ref: '#/components/responses/CodedError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Host não permitido ou bucket reservado (`bucket_reserved`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPError'
+        '404':
+          $ref: '#/components/responses/CodedError'
+        '409':
+          $ref: '#/components/responses/CodedError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '502':
+          $ref: '#/components/responses/CodedError'
+        '503':
+          $ref: '#/components/responses/CodedError'
+        '504':
+          $ref: '#/components/responses/CodedError'
+  /api/notislake/buckets/{bucket}/summary:
+    get:
+      tags: [notislake]
+      operationId: getNotislakeBucketSummary
+      summary: Contagem de objetos sob um bucket/prefixo (só no storage local)
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/BucketPath'
+        - name: prefix
+          in: query
+          required: false
+          description: Vazio ou terminado em `/`.
+          schema:
+            type: string
+            maxLength: 1024
+            default: ''
+      responses:
+        '200':
+          description: Contagem.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object_count:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/CodedError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Host não permitido ou bucket reservado (`bucket_reserved`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPError'
+        '404':
+          $ref: '#/components/responses/CodedError'
+        '409':
+          $ref: '#/components/responses/CodedError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '502':
+          $ref: '#/components/responses/CodedError'
+        '503':
+          $ref: '#/components/responses/CodedError'
+        '504':
+          $ref: '#/components/responses/CodedError'
+  /api/notislake/buckets/{bucket}:
+    delete:
+      tags: [notislake]
+      operationId: deleteNotislakeBucket
+      summary: Exclui um bucket e seu conteúdo (só no storage local)
+      description: |
+        Confere a contagem atual com `expected_count`: se maior, 409 `content_changed` (com `object_count`) sem apagar.
+        Outros 409: `table_location_in_use`, `delete_in_progress`, `bucket_not_empty`, `manual_mode_unsupported`.
+        503 `catalog_unavailable` se o catálogo não pôde ser lido (nada é apagado).
+      security: *uiAuth
+      parameters:
+        - $ref: '#/components/parameters/BucketPath'
+        - $ref: '#/components/parameters/ExpectedCount'
+      responses:
+        '200':
+          $ref: '#/components/responses/DeletedCount'
+        '400':
+          $ref: '#/components/responses/CodedError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Host não permitido ou bucket reservado (`bucket_reserved`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPError'
+        '404':
+          $ref: '#/components/responses/CodedError'
+        '409':
+          $ref: '#/components/responses/CodedError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '502':
+          $ref: '#/components/responses/CodedError'
+        '503':
+          $ref: '#/components/responses/CodedError'
+        '504':
+          $ref: '#/components/responses/CodedError'
+  /api/notislake/folders:
+    delete:
+      tags: [notislake]
+      operationId: deleteNotislakeFolder
+      summary: Exclui uma pasta (prefixo) e seu conteúdo (só no storage local)
+      description: Mesmas regras de contagem e bloqueio da exclusão de bucket; `prefix` é obrigatório e termina em `/`.
+      security: *uiAuth
+      parameters:
+        - name: bucket
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 1024
+        - name: prefix
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 1024
+        - $ref: '#/components/parameters/ExpectedCount'
+      responses:
+        '200':
+          $ref: '#/components/responses/DeletedCount'
+        '400':
+          $ref: '#/components/responses/CodedError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Host não permitido ou bucket reservado (`bucket_reserved`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPError'
+        '404':
+          $ref: '#/components/responses/CodedError'
+        '409':
+          $ref: '#/components/responses/CodedError'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
         '502':
           $ref: '#/components/responses/CodedError'
         '503':
@@ -2665,10 +3307,11 @@ paths:
           $ref: '#/components/responses/CodedError'
   /api/notislake/test:
     post:
-      tags: [Notislake]
+      tags: [notislake]
       operationId: testNotislakeConnection
-      summary: Probe a draft configuration (or the current connection without body)
-      description: 'Upstream failures are reported in the 200 body (`ok: false`), not as HTTP errors.'
+      summary: Testa a conexão S3 (rascunho ou conexão vigente)
+      description: Sem corpo, sonda a conexão vigente. Falha do destino volta 200 com `ok=false` e o código categórico.
+      security: *uiAuth
       requestBody:
         required: false
         content:
@@ -2677,17 +3320,18 @@ paths:
               $ref: '#/components/schemas/NotislakeConfigBody'
       responses:
         '200':
-          description: Categorical probe result.
+          description: Resultado do teste.
           content:
             application/json:
               schema:
                 type: object
-                required: [ok, source]
                 properties:
                   ok:
                     type: boolean
                   source:
                     type: string
+                  managed_bucket:
+                    type: boolean
                   code:
                     type: string
                   message:
@@ -2697,33 +3341,37 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenHost'
         '409':
-          description: '`test_in_progress` or `config_invalid`.'
+          description: '`test_in_progress` ou `config_invalid`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CodedErrorBody'
+        '422':
+          description: Campo inválido ou `secret_required`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
         '503':
           $ref: '#/components/responses/CodedError'
   /api/lifecycle/shutdown:
     post:
-      tags: [Lifecycle]
+      tags: [lifecycle]
       operationId: shutdownBackend
-      summary: Trigger an orderly shutdown
+      summary: Dispara o encerramento ordenado do backend
       description: |
-        Only from a loopback client and only with the shutdown token stored in `<home>/run/backend.json`
-        (distinct from the UI token). Returns 404 when the app runs without lifecycle control.
+        Só aceita cliente loopback (`127.0.0.1` ou `::1`) e o token de `run/backend.json` em `Authorization: Bearer`
+        (401 sem token, 403 token errado ou cliente não loopback). Exige Host permitido. 404 se o app subiu sem controle
+        de ciclo de vida.
       security:
-        - shutdownBearer: []
+        - lifecycleBearer: []
       responses:
         '202':
-          description: Shutdown requested.
+          description: Encerramento iniciado.
           content:
             application/json:
               schema:
                 type: object
-                required: [status]
                 properties:
                   status:
                     type: string
@@ -2731,93 +3379,64 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: Forbidden Host, non-loopback client, or wrong token.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPError'
+          $ref: '#/components/responses/HttpError'
         '404':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/HttpError'
 components:
   securitySchemes:
     uiBearer:
       type: http
       scheme: bearer
-      description: 'UI token (generated per process start) in `Authorization: Bearer <token>`. Checked first.'
+      description: Token da UI em `Authorization Bearer` (`require_token`).
     uiCookie:
       type: apiKey
       in: cookie
       name: notisbook_token
-      description: UI token in the `notisbook_token` cookie (HttpOnly, SameSite=Strict, path `/`), set by the server when a request authenticates through the `token` query parameter.
+      description: Token da UI no cookie `notisbook_token` (HttpOnly, SameSite=Strict).
     uiQueryToken:
       type: apiKey
       in: query
       name: token
-      description: UI token in the `token` query parameter; on success the response sets the `notisbook_token` cookie. The browser opens `/?token=...` at startup.
+      description: Token da UI na query; quando válido, a resposta grava o cookie `notisbook_token`.
     runtimeBearer:
       type: http
       scheme: bearer
-      description: 'Per-session runtime token of a Docker/DuckDB kernel in `Authorization: Bearer <token>`. Accepted only on `/api/runtime-catalog/*` and `/iceberg/*`; the UI token is not accepted there and vice versa.'
-    shutdownBearer:
+      description: Token de runtime da sessão (Docker/DuckDB), só via `Authorization Bearer` (`require_runtime_token`). O token da UI não é aceito.
+    glueSigV4:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: |
+        Assinatura AWS SigV4 (`AWS4-HMAC-SHA256`), com access key = id da sessão e secret = token de runtime da sessão.
+        Só sessões do runtime Docker Glue são aceitas. Requer também `X-Amz-Date`.
+    lifecycleBearer:
       type: http
       scheme: bearer
-      description: Shutdown token written to `<home>/run/backend.json` (file mode 0600); accepted only by `/api/lifecycle/shutdown`.
+      description: Token de encerramento gravado em `run/backend.json` (distinto do token da UI).
+  headers:
+    AmznRequestId:
+      description: Id da requisição (UUID).
+      schema:
+        type: string
+    AmznErrorType:
+      description: Tipo do erro AWS.
+      schema:
+        type: string
   parameters:
-    OriginHeader:
-      name: Origin
-      in: header
+    ContentPath:
+      name: path
+      in: path
       required: true
-      description: Must be `http://127.0.0.1:{port}` or `http://localhost:{port}` for the WebSocket handshake.
+      description: Caminho relativo à raiz dos notebooks; aceita barras (conversor `path` do Starlette).
       schema:
         type: string
     RootGeneration:
       name: X-Notisbook-Root-Generation
       in: header
       required: false
-      description: Root generation seen by the client; if present and different from the current one the server answers 409 `root_changed`. Absent header is accepted.
+      description: Geração da raiz conhecida pelo cliente; se diferente da atual, responde 409 `root_changed`. Ausente é aceito.
       schema:
         type: string
-    ContentPath:
-      name: path
-      in: path
-      required: true
-      description: Path relative to the notebooks root; may contain `/` (FastAPI `path` converter).
-      schema:
-        type: string
-    SessionId:
-      name: session_id
-      in: path
-      required: true
-      schema:
-        type: string
-    JobId:
-      name: job_id
-      in: path
-      required: true
-      schema:
-        type: string
-    Version:
-      name: version
-      in: path
-      required: true
-      description: Version like `3.5.9` (Spark) or `2.0.1` (DuckDB); an invalid format yields 422.
-      schema:
-        type: string
-    RuntimeKey:
-      name: key
-      in: path
-      required: true
-      description: Docker runtime key from the built-in catalog; unknown keys yield 404.
-      schema:
-        type: string
-    ConnectionsDir:
-      name: connections_dir
-      in: query
-      required: false
-      description: The client's Connections folder.
-      schema:
-        type: string
-        maxLength: 4096
     CatalogName:
       name: catalog
       in: query
@@ -2826,21 +3445,74 @@ components:
         type: string
         minLength: 1
         maxLength: 256
-    SchemaName:
-      name: schema
+    DatabaseName:
+      name: database
       in: query
       required: true
       schema:
         type: string
         minLength: 1
         maxLength: 256
+    TableName:
+      name: table
+      in: query
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+    Etag:
+      name: etag
+      in: query
+      required: true
+      description: Etag obtido na prévia correspondente.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+    Version:
+      name: version
+      in: path
+      required: true
+      schema:
+        type: string
+    DockerKey:
+      name: key
+      in: path
+      required: true
+      description: Chave do runtime no catálogo Docker (ex. `glue`).
+      schema:
+        type: string
+    ConnectionsDir:
+      name: connections_dir
+      in: query
+      required: false
+      schema:
+        type: string
+        maxLength: 4096
+    BucketPath:
+      name: bucket
+      in: path
+      required: true
+      schema:
+        type: string
+        maxLength: 1024
+    ExpectedCount:
+      name: expected_count
+      in: query
+      required: true
+      description: Contagem de objetos confirmada pelo usuário.
+      schema:
+        type: integer
+        minimum: 0
     IcebergNamespacePath:
       name: namespace
       in: path
       required: true
-      description: Namespace levels separated by the 0x1F character; at most 255 characters.
+      description: Namespace do protocolo Iceberg REST (níveis separados por 0x1F).
       schema:
         type: string
+        maxLength: 255
     IcebergTablePath:
       name: table
       in: path
@@ -2870,7 +3542,6 @@ components:
                     spec:
                       type: string
                       default: ''
-                      description: Version specifier.
     PackageNames:
       required: true
       content:
@@ -2887,58 +3558,43 @@ components:
                   type: string
   responses:
     Unauthorized:
-      description: Missing or invalid token (`detail` = `Unauthorized`).
+      description: Credencial ausente ou inválida.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/HTTPError'
     ForbiddenHost:
-      description: Host header not allowed (`detail` = `Forbidden host`), checked after the token.
+      description: Cabeçalho `Host` fora da lista permitida (`Forbidden host`).
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/HTTPError'
-    Error:
-      description: Error with a `detail` message.
+    HttpError:
+      description: Erro HTTP com `detail` (texto, objeto ou lista).
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/HTTPError'
     CodedError:
-      description: Error with `detail = {code, message, ...}`.
+      description: Erro com `detail` = `{code, message}` (podendo trazer campos extras).
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/CodedHTTPError'
-    SchemaError:
-      description: |
-        Schema operation refused; `detail` is a code: `invalid_catalog`, `invalid_name`, `reserved_name` (400),
-        `schema_not_found` (404), `schema_exists`, `catalog_changed`, `cannot_drop_default`, `cannot_drop_layer`,
-        `has_child_namespaces`, `unsupported_iceberg_catalog_schema` (409).
+            $ref: '#/components/schemas/CodedErrorBody'
+    ValidationFailed:
+      description: Falha de validação da requisição.
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/HTTPError'
-    CatalogBusy:
-      description: Catalog database busy or unavailable (`catalog_busy` / `catalog_unavailable`).
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/HTTPError'
-    ValidationError:
-      description: Request validation error (FastAPI default body).
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ValidationErrorBody'
+            $ref: '#/components/schemas/HTTPValidationError'
     IcebergError:
-      description: Iceberg REST error.
+      description: Erro no formato `ErrorModel` do Iceberg REST.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/IcebergErrorModel'
     JobStarted:
-      description: Job started; follow it via `/api/jobs/{job_id}` or its events WebSocket.
+      description: Job iniciado; acompanhe por `/api/jobs/{job_id}`.
       content:
         application/json:
           schema:
@@ -2947,13 +3603,12 @@ components:
             properties:
               job_id:
                 type: string
-    PackagesList:
-      description: Libraries of the version, without the protected core ones, plus the job holding its lock.
+    PackageList:
+      description: Libs do ambiente e o job que detém a trava, se houver.
       content:
         application/json:
           schema:
             type: object
-            required: [version, kernel_name, env_dir, job_id, job_action, packages]
             properties:
               version:
                 type: string
@@ -2971,41 +3626,46 @@ components:
                 type: array
                 items:
                   type: object
-                  required: [name, version]
-                  properties:
-                    name:
-                      type: string
-                    version:
-                      type: string
+                  description: Lib instalada (vinda do `uv pip list`); não está totalmente tipada no código.
+    DeletedCount:
+      description: Quantidade de objetos excluídos.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              deleted:
+                type: integer
   schemas:
     HTTPError:
       type: object
-      required: [detail]
       properties:
         detail:
-          description: A message string, an object (`{code, message, ...}`) or a list of `{loc, msg, ...}` errors, depending on the route.
-    CodedHTTPError:
+          description: Mensagem de erro; pode ser texto, objeto `{code, message}` ou lista de erros.
+          oneOf:
+            - type: string
+            - type: object
+            - type: array
+              items:
+                type: object
+    CodedErrorBody:
       type: object
-      required: [detail]
       properties:
         detail:
           type: object
-          required: [code, message]
           properties:
             code:
               type: string
             message:
               type: string
           additionalProperties: true
-    ValidationErrorBody:
+    HTTPValidationError:
       type: object
-      required: [detail]
       properties:
         detail:
           type: array
           items:
             type: object
-            required: [loc, msg]
             properties:
               loc:
                 type: array
@@ -3017,7 +3677,13 @@ components:
                 type: string
               type:
                 type: string
-            additionalProperties: true
+    AwsError:
+      type: object
+      properties:
+        __type:
+          type: string
+        message:
+          type: string
     IcebergErrorModel:
       type: object
       required: [error]
@@ -3030,25 +3696,42 @@ components:
               type: string
             type:
               type: string
-              description: Exception type, e.g. `BadRequestException`, `NotAuthorizedException`, `ForbiddenException`, `NoSuchNamespaceException`, `NoSuchTableException`, `AlreadyExistsException`, `CommitFailedException`, `NamespaceNotEmptyException`, `UnprocessableEntityException`, `ServiceFailureException`, `CommitStateUnknownException`, `ServiceUnavailableException`, `NoSuchRouteException`.
             code:
               type: integer
-    UsedTotal:
+    IcebergNamespace:
+      type: array
+      description: Níveis do namespace.
+      items:
+        type: string
+    IcebergProperties:
       type: object
-      nullable: true
-      required: [used, total]
+      maxProperties: 200
+      additionalProperties:
+        type: string
+        maxLength: 1000
+    IcebergTableIdentifier:
+      type: object
+      required: [namespace, name]
       properties:
-        used:
-          type: integer
-        total:
-          type: integer
+        namespace:
+          $ref: '#/components/schemas/IcebergNamespace'
+        name:
+          type: string
+    IcebergLoadTableResult:
+      type: object
+      properties:
+        metadata-location:
+          type: string
+        metadata:
+          type: object
+          description: TableMetadata do Iceberg; não está totalmente tipado no código.
+        config:
+          type: object
     Prereqs:
       type: object
-      required: [uv, java, java_home]
       properties:
         uv:
           type: object
-          required: [found, version]
           properties:
             found:
               type: boolean
@@ -3057,7 +3740,6 @@ components:
               nullable: true
         java:
           type: object
-          required: [version, ok, jdks, spark3_ok, spark4_ok]
           properties:
             version:
               type: string
@@ -3068,7 +3750,6 @@ components:
               type: array
               items:
                 type: object
-                required: [version, home]
                 properties:
                   version:
                     type: string
@@ -3081,13 +3762,8 @@ components:
         java_home:
           type: string
           nullable: true
-    Notebook:
-      type: object
-      description: Jupyter notebook in nbformat v4 (validated server-side; full schema not reproduced here).
-      additionalProperties: true
     ContentEntry:
       type: object
-      required: [name, path, type, mtime, size]
       properties:
         name:
           type: string
@@ -3095,51 +3771,14 @@ components:
           type: string
         type:
           type: string
-          enum: [dir, notebook, file]
+          description: '`dir`, `notebook` ou `file`.'
         mtime:
           type: number
         size:
           type: integer
           nullable: true
-    DirectoryListing:
-      type: object
-      required: [path, parent, entries, total, truncated, next_offset]
-      properties:
-        path:
-          type: string
-        parent:
-          type: string
-          nullable: true
-        entries:
-          type: array
-          items:
-            type: object
-            required: [name, path, is_dir, is_symlink, size, mtime]
-            properties:
-              name:
-                type: string
-              path:
-                type: string
-              is_dir:
-                type: boolean
-              is_symlink:
-                type: boolean
-              size:
-                type: integer
-                nullable: true
-              mtime:
-                type: number
-                nullable: true
-        total:
-          type: integer
-        truncated:
-          type: boolean
-        next_offset:
-          type: integer
-          nullable: true
     NotebooksRoot:
       type: object
-      required: [path, name, source, locked, generation]
       properties:
         path:
           type: string
@@ -3147,238 +3786,73 @@ components:
           type: string
         source:
           type: string
-          enum: [cli, saved, default]
         locked:
           type: boolean
         generation:
           type: integer
-    RuntimeKind:
-      type: string
-      enum: [duckdb, docker, local]
-    KernelSpecInfo:
+    ActiveJob:
       type: object
-      required: [name, display_name, language, cell_languages, runtime_kind]
       properties:
-        name:
-          type: string
-        display_name:
-          type: string
-        language:
-          type: string
-        cell_languages:
-          type: array
-          items:
-            type: string
-            enum: [python, sql, duckdb]
-        runtime_kind:
-          $ref: '#/components/schemas/RuntimeKind'
-    SessionInfo:
-      type: object
-      required: [session_id, path, kernel_name, state]
-      properties:
-        session_id:
-          type: string
-        path:
-          type: string
         kernel_name:
           type: string
-        state:
-          type: string
-          enum: [starting, idle, busy, restarting, dead]
-    CatalogTableNode:
-      type: object
-      required: [name, namespace, format, table_type, is_temporary, location, available, description]
-      description: Table node of `spark_catalog`/`hudi`; Iceberg table nodes are produced elsewhere (shape not fully resolved statically).
-      properties:
-        name:
-          type: string
-        namespace:
-          type: array
-          items:
-            type: string
-        format:
-          type: string
-        table_type:
-          type: string
-        is_temporary:
-          type: boolean
-        location:
-          type: string
-        available:
-          type: boolean
-        description:
-          type: string
-          nullable: true
-      additionalProperties: true
-    CatalogNode:
-      type: object
-      required: [name, databases]
-      properties:
-        name:
-          type: string
-          description: '`spark_catalog`, `iceberg` or `hudi`.'
-        databases:
-          type: array
-          items:
-            type: object
-            required: [name, tables]
-            properties:
-              name:
-                type: string
-              tables:
-                type: array
-                items:
-                  $ref: '#/components/schemas/CatalogTableNode'
-              truncated:
-                type: boolean
-        error:
-          type: string
-          description: Present only on a degraded `iceberg` node.
-    CatalogTableInfo:
-      type: object
-      description: Table metadata. Nested shapes (`columns`, `history`, `properties`, `stats`) are not fully resolved statically.
-      required: [catalog, database, table, format, table_type, drop_behavior, location, available]
-      properties:
-        catalog:
-          type: string
-        database:
-          type: string
-        table:
-          type: string
-        format:
-          type: string
-        table_type:
-          type: string
-        drop_behavior:
-          type: string
-          enum: [deletes_files, registry_only, registry_only_unless_purge]
-        location:
-          type: string
-        available:
-          type: boolean
-        description:
-          type: string
-          nullable: true
-        created_at: {}
-        updated_at: {}
-        partition_columns:
-          type: array
-          items:
-            type: string
-        columns:
-          type: array
-          items:
-            type: object
-            additionalProperties: true
-        version:
-          type: object
-          nullable: true
-          additionalProperties: true
-        history: {}
-        properties: {}
-        stats: {}
-        metadata_error: {}
-      additionalProperties: true
-    CatalogInfo:
-      type: object
-      description: Catalog overview. Only top-level keys are listed; nested shapes are not fully resolved statically.
-      required: [name, kind, status]
-      properties:
-        name:
+        job_id:
           type: string
         kind:
           type: string
-          enum: [session, named, display_group]
-        backing_catalog:
-          type: string
-          nullable: true
-        status:
-          type: string
-        profile: {}
-        implementation: {}
-        type: {}
-        warehouse: {}
-        uri: {}
-        file_io: {}
-        counts:
-          type: object
-          properties:
-            namespaces:
-              type: integer
-            tables:
-              type: integer
-            views:
-              type: integer
-        formats:
-          type: object
-          additionalProperties: true
-        namespaces:
-          type: array
-          items: {}
-        namespaces_truncated:
-          type: boolean
-        config:
-          type: array
-          items:
-            type: object
-            required: [key, value, redacted]
-            properties:
-              key:
-                type: string
-              value: {}
-              redacted:
-                type: boolean
-      additionalProperties: true
-    SchemaPreview:
+    JobEvent:
       type: object
-      required: [tables, hudi, views, managed, managed_kept, external, can_delete, reason, etag]
+      required: [phase, line]
       properties:
-        tables:
-          type: integer
-        hudi:
-          type: integer
-        views:
-          type: integer
-        managed:
-          type: integer
-          description: Always 0 (the backend does not delete files).
-        managed_kept:
-          type: integer
-        external:
-          type: integer
-        can_delete:
-          type: boolean
-        reason:
+        phase:
           type: string
-          nullable: true
-          enum: [cannot_drop_default, cannot_drop_layer, has_child_namespaces, null]
-        etag:
+        line:
           type: string
-    SchemaDeleteResult:
+        progress:
+          type: number
+    NotislakeState:
+      type: string
+      enum: [stopped, starting, running, restarting, failed, stopping]
+    NotislakeConfigBody:
       type: object
-      required: [dropped_tables, dropped_views, files_deleted, files_kept, folder_kept]
+      description: Rascunho da conexão manual; a validação de tipo e valor é feita no `settings_store`.
       properties:
-        dropped_tables:
+        name:
+          type: string
+        endpoint:
+          type: string
+        access_key:
+          type: string
+        secret_key:
+          type: string
+        region:
+          type: string
+          default: us-east-1
+        timeout_s:
           type: integer
-        dropped_views:
+          default: 10
+    NotislakeManualView:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: [manual]
+        name:
+          type: string
+        endpoint:
+          type: string
+        access_key:
+          type: string
+        region:
+          type: string
+        timeout_s:
           type: integer
-        files_deleted:
-          type: array
-          items: {}
-          description: Always empty.
-        files_kept:
-          type: array
-          items:
-            type: object
-            required: [table, reason]
-            properties:
-              table:
-                type: string
-              reason:
-                type: string
-                enum: [s3a_kept, outside_warehouse]
-        folder_kept:
+        has_secret:
           type: boolean
+    RuntimeName:
+      type: string
+      pattern: '^[A-Za-z0-9_][A-Za-z0-9_$-]*$'
+      minLength: 1
+      maxLength: 128
     RuntimeColumn:
       type: object
       additionalProperties: false
@@ -3425,18 +3899,13 @@ components:
             maxLength: 256
         dv:
           type: integer
-          minimum: 0
           nullable: true
+          minimum: 0
         hi:
           type: string
-          maxLength: 64
           nullable: true
-    RuntimeName:
-      type: string
-      pattern: '^[A-Za-z0-9_][A-Za-z0-9_$-]*$'
-      minLength: 1
-      maxLength: 128
-    RuntimeTableRef:
+          maxLength: 64
+    RuntimeDropped:
       type: object
       additionalProperties: false
       required: [db, name, expected_loc]
@@ -3453,10 +3922,10 @@ components:
       type: object
       additionalProperties: false
       description: |
-        Extra keys are forbidden at every level. Items in `created` (TableInfo + `db`, `name`,
-        `type: MANAGED|EXTERNAL`, `description`), `updated` (TableInfo + `db`, `name`, `expected_loc`) and
-        `renamed` (TableInfo + `old_db`, `old_name`, `new_db`, `new_name`, `expected_loc`) are validated one
-        by one. At most 1000 table items in total.
+        Itens de `created`, `updated` e `renamed` chegam crus e são validados um a um. `created` segue
+        `RuntimeTableInfo` + `db`, `name`, `type` (`MANAGED`/`EXTERNAL`), `description`; `updated` segue
+        `RuntimeTableInfo` + `db`, `name`, `expected_loc`; `renamed` segue `RuntimeTableInfo` + `old_db`, `old_name`,
+        `new_db`, `new_name`, `expected_loc`.
       properties:
         created:
           type: array
@@ -3484,7 +3953,17 @@ components:
           items:
             allOf:
               - $ref: '#/components/schemas/RuntimeTableInfo'
-              - $ref: '#/components/schemas/RuntimeTableRef'
+              - type: object
+                required: [db, name, expected_loc]
+                properties:
+                  db:
+                    $ref: '#/components/schemas/RuntimeName'
+                  name:
+                    $ref: '#/components/schemas/RuntimeName'
+                  expected_loc:
+                    type: string
+                    minLength: 1
+                    maxLength: 4096
         renamed:
           type: array
           maxItems: 1000
@@ -3510,13 +3989,12 @@ components:
           type: array
           maxItems: 1000
           items:
-            $ref: '#/components/schemas/RuntimeTableRef'
+            $ref: '#/components/schemas/RuntimeDropped'
         unregistered:
           type: array
           maxItems: 1000
-          description: Removed from the registry only; same shape as `dropped`.
           items:
-            $ref: '#/components/schemas/RuntimeTableRef'
+            $ref: '#/components/schemas/RuntimeDropped'
         new_dbs:
           type: array
           maxItems: 200
@@ -3529,17 +4007,24 @@ components:
             $ref: '#/components/schemas/RuntimeName'
     RuntimePlanResult:
       type: object
-      description: Item keys are `[db, name]` pairs. `changed`, `adopted`, `conflicts`, `dropped_ok` come from the registry commit and their item shapes are not resolved statically.
-      required: [changed, adopted, conflicts, rejected, updated_ok, renamed_ok, dropped_ok, files_kept, deletions, generation_before, generation]
+      description: Os itens das listas não estão totalmente tipados no código, exceto `rejected` (`key`, `reason`).
       properties:
-        changed: {}
-        adopted: {}
-        conflicts: {}
+        changed:
+          type: boolean
+        generation_before:
+          type: integer
+        generation:
+          type: integer
+        adopted:
+          type: array
+          items: {}
+        conflicts:
+          type: array
+          items: {}
         rejected:
           type: array
           items:
             type: object
-            required: [key, reason]
             properties:
               key:
                 type: array
@@ -3547,25 +4032,17 @@ components:
                   type: string
               reason:
                 type: string
-                description: e.g. `item_limits`, `location_not_local`, `location_outside_mounts`, `location_not_notislake`, `managed_location_rejected`, or a code from the registry commit.
         updated_ok:
           type: array
           items:
             type: object
-            required: [key, type]
-            properties:
-              key: {}
-              type:
-                type: string
         renamed_ok:
           type: array
           items:
             type: object
-            required: [old, new]
-            properties:
-              old: {}
-              new: {}
-        dropped_ok: {}
+        dropped_ok:
+          type: array
+          items: {}
         files_kept:
           type: array
           items: {}
@@ -3573,298 +4050,10 @@ components:
           type: array
           items:
             type: object
-            required: [key, loc]
             properties:
-              key: {}
+              key:
+                type: array
+                items:
+                  type: string
               loc:
                 type: string
-        generation_before:
-          type: integer
-        generation:
-          type: integer
-    StringMap:
-      type: object
-      maxProperties: 200
-      additionalProperties:
-        type: string
-        maxLength: 1000
-    IcebergNamespace:
-      type: array
-      items:
-        type: string
-    IcebergNamespaceResponse:
-      type: object
-      required: [namespace, properties]
-      properties:
-        namespace:
-          $ref: '#/components/schemas/IcebergNamespace'
-        properties:
-          $ref: '#/components/schemas/StringMap'
-    IcebergTableIdentifier:
-      type: object
-      required: [namespace, name]
-      properties:
-        namespace:
-          $ref: '#/components/schemas/IcebergNamespace'
-        name:
-          type: string
-    IcebergLoadTableResult:
-      type: object
-      required: [metadata, config]
-      properties:
-        metadata-location:
-          type: string
-          description: Absent on a staged create.
-        metadata:
-          type: object
-          description: Iceberg table metadata (format-version 1 or 2).
-          additionalProperties: true
-        config:
-          type: object
-          additionalProperties:
-            type: string
-    VersionBody:
-      type: object
-      required: [version]
-      properties:
-        version:
-          type: string
-          description: Dotted version (e.g. `3.5.9` for Spark, `2.0.1` for DuckDB); validated by the server.
-    ActiveJob:
-      type: object
-      required: [kernel_name, job_id, kind]
-      properties:
-        kernel_name:
-          type: string
-        job_id:
-          type: string
-        kind:
-          type: string
-    SparkInstalled:
-      type: object
-      required: [version, kernel_name, display_name, legacy, env_dir, formats, bundle_status, s3a_status]
-      properties:
-        version:
-          type: string
-        kernel_name:
-          type: string
-        display_name:
-          type: string
-        legacy:
-          type: boolean
-        env_dir:
-          type: string
-        formats:
-          type: array
-          nullable: true
-          items:
-            type: string
-        bundle_status:
-          type: string
-        s3a_status:
-          type: string
-    DuckdbInstalled:
-      type: object
-      required: [version, kernel_name, display_name, env_dir, extension_directory, extensions]
-      properties:
-        version:
-          type: string
-        kernel_name:
-          type: string
-        display_name:
-          type: string
-        env_dir:
-          type: string
-        extension_directory:
-          type: string
-        extensions:
-          type: array
-          items:
-            type: string
-    DockerRuntimeState:
-      type: object
-      description: When Docker is unavailable, `image_present`, `image_size`, `container` and `mounts` stay null.
-      required: [key, label, kernel_name, formats, image, container_name, dockerfile, available, installed, busy, job, image_present, image_size, container, mounts, versions]
-      properties:
-        key:
-          type: string
-        label:
-          type: string
-        kernel_name:
-          type: string
-        formats:
-          type: array
-          items:
-            type: string
-        image:
-          type: string
-        container_name:
-          type: string
-        dockerfile:
-          type: object
-          required: [path, text, base_image, base_digest]
-          properties:
-            path:
-              type: string
-            text:
-              type: string
-            base_image:
-              type: string
-              nullable: true
-            base_digest:
-              type: string
-              nullable: true
-        available:
-          type: boolean
-        installed:
-          type: boolean
-        busy:
-          type: boolean
-        job:
-          type: object
-          nullable: true
-          required: [id, kind]
-          properties:
-            id:
-              type: string
-            kind:
-              type: string
-        image_present:
-          type: boolean
-          nullable: true
-        image_size:
-          type: integer
-          nullable: true
-        container:
-          type: object
-          nullable: true
-          required: [status, running, owned]
-          properties:
-            status:
-              type: string
-            running:
-              type: boolean
-            owned:
-              type: boolean
-        mounts:
-          type: object
-          nullable: true
-          required: [registered, current, stale, missing, extra, error]
-          properties:
-            registered:
-              type: array
-              items: {}
-            current:
-              type: array
-              nullable: true
-              items:
-                type: string
-            stale:
-              type: boolean
-            missing:
-              type: array
-              items: {}
-            extra:
-              type: array
-              items: {}
-            error:
-              type: string
-              nullable: true
-        versions:
-          type: object
-          additionalProperties:
-            type: string
-    JobEvent:
-      type: object
-      required: [phase, line]
-      properties:
-        phase:
-          type: string
-        line:
-          type: string
-        progress:
-          type: number
-    Job:
-      type: object
-      required: [id, kind, version, state, error, log]
-      properties:
-        id:
-          type: string
-        kind:
-          type: string
-        version:
-          type: string
-        state:
-          type: string
-          enum: [queued, running, succeeded, failed]
-        error:
-          type: string
-          nullable: true
-        log:
-          type: array
-          items:
-            $ref: '#/components/schemas/JobEvent'
-    NotislakeState:
-      type: string
-      enum: [stopped, starting, running, restarting, failed, stopping]
-    NotislakeLocal:
-      type: object
-      nullable: true
-      required: [state, since, restarts, api_port, console_port, console_url, error]
-      properties:
-        state:
-          $ref: '#/components/schemas/NotislakeState'
-        since:
-          type: string
-          format: date-time
-        restarts:
-          type: integer
-        api_port:
-          type: integer
-          nullable: true
-        console_port:
-          type: integer
-          nullable: true
-        console_url:
-          type: string
-          nullable: true
-        error:
-          type: object
-          nullable: true
-          required: [code, message]
-          properties:
-            code:
-              type: string
-            message:
-              type: string
-    NotislakeConfigBody:
-      type: object
-      description: Draft of the manual connection. Every field is untyped at the HTTP layer; type and value checks are done by the settings store. The secret is reused from the saved config when omitted and the endpoint/access key did not change.
-      properties:
-        name: {}
-        endpoint: {}
-        access_key: {}
-        secret_key: {}
-        region:
-          default: us-east-1
-        timeout_s:
-          default: 10
-    NotislakeManualView:
-      type: object
-      required: [mode, name, endpoint, access_key, region, timeout_s, has_secret]
-      properties:
-        mode:
-          type: string
-          enum: [manual]
-        name:
-          type: string
-        endpoint:
-          type: string
-        access_key:
-          type: string
-        region:
-          type: string
-        timeout_s:
-          type: integer
-        has_secret:
-          type: boolean
