@@ -81,7 +81,7 @@ function NotislakeRoot() {
       </div>
     );
   } else if (status?.mode === "invalid") {
-    body = <p className={styles.notice}>Invalid connection settings. Right-click NOTISLAKE → Settings.</p>;
+    body = <p className={styles.notice}>Invalid connection settings. Right-click STORAGE → Settings.</p>;
   } else if (statusError && !status) {
     body = <p className={styles.notice}>{statusError}</p>;
   } else {
@@ -194,7 +194,7 @@ export function FilesSection({ collapsed, onToggle }: { collapsed: boolean; onTo
       >
         <CardTitle
           id="notislake-title"
-          label="Notislake"
+          label="Storage"
           collapsed={collapsed}
           onToggle={onToggle}
           title="Right-click for Storage console, credentials and settings"
@@ -247,7 +247,7 @@ export function FilesSection({ collapsed, onToggle }: { collapsed: boolean; onTo
           x={menu.x}
           y={menu.y}
           items={menuItems}
-          ariaLabel="Notislake actions"
+          ariaLabel="Storage actions"
           onClose={closeMenu}
           returnFocusTo={headerRef.current?.querySelector<HTMLElement>("button") ?? null}
         />

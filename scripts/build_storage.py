@@ -1,7 +1,8 @@
 """Reempacota o binário oficial do storage em tarball reprodutível e grava o manifesto.
 
 Uso: python3 scripts/build_storage.py --out <diretório>
-Baixa o ZIP upstream fixado no perfil do motor, confere o sha256 e gera
+Lê os dados do motor do bloco `engine` do manifesto (preservado na gravação), baixa o ZIP upstream
+fixado, confere o sha256 e gera
 `notisbook-storage-<versão>-darwin-arm64.tar.gz` (mtime/ordem/owner fixos, gzip sem timestamp).
 Grava `backend/src/notisbook/notislake/storage_manifest.json`; duas execuções dão o mesmo manifesto.
 Com `--verify-manifest` não grava: confere o tarball gerado contra o manifesto versionado.
@@ -13,7 +14,6 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -24,11 +24,13 @@ import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTISLAKE = ROOT / "backend" / "src" / "notisbook" / "notislake"
 MANIFEST = NOTISLAKE / "storage_manifest.json"
 ARCH = "darwin-arm64"
+SCHEMA = 3
 TIMEOUT_S = 60
 _CHUNK = 1024 * 1024
 # Folga sobre os ~260 MB do binário; barra ZIP que declara tamanho absurdo.
@@ -39,15 +41,13 @@ class BuildError(RuntimeError):
     """Falha numa etapa do build do pacote de storage."""
 
 
-def load_profile():
-    """Importa o perfil por caminho: o script não depende do pacote instalado."""
-    spec = importlib.util.spec_from_file_location("storage_engine_profile", NOTISLAKE / "storage_engine.py")
-    if spec is None or spec.loader is None:
-        raise BuildError("perfil do motor não encontrado")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module.PROFILE
+def load_profile() -> SimpleNamespace:
+    """Lê versão e dados do motor do manifesto; o script não depende do pacote instalado."""
+    try:
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        return SimpleNamespace(version=manifest["version"], **manifest["engine"])
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise BuildError(f"bloco 'engine' do manifesto ilegível: {exc!r}") from exc
 
 
 def sha256_of(data: bytes) -> str:
@@ -110,7 +110,7 @@ def make_tarball(dest: Path, members: list[tuple[str, bytes, int]], header_name:
         gz.write(raw.getvalue())
 
 
-def package(profile, out: Path, work: Path) -> tuple[dict, Path, Path]:
+def package(profile, engine: dict, out: Path, work: Path) -> tuple[dict, Path, Path]:
     """Gera o tarball em `out/.<nome>.tmp`; devolve (manifesto, temporário, nome final). Quem chama o promove."""
     zip_path = work / "upstream.zip"
     download(profile.upstream_zip_url, zip_path, profile.upstream_zip_sha256)
@@ -126,7 +126,8 @@ def package(profile, out: Path, work: Path) -> tuple[dict, Path, Path]:
         header_name=name,
     )
     return {
-        "schema": 2,
+        "schema": SCHEMA,
+        "engine": engine,
         "version": profile.version,
         "archs": {
             ARCH: {
@@ -179,8 +180,9 @@ def main(argv: list[str] | None = None) -> int:
     staged: Path | None = None
     try:
         profile = load_profile()
+        engine = json.loads(MANIFEST.read_text(encoding="utf-8"))["engine"]
         with tempfile.TemporaryDirectory(prefix="notisbook-storage-build-") as tmp:
-            manifest, staged, final = package(profile, out, Path(tmp))
+            manifest, staged, final = package(profile, engine, out, Path(tmp))
         if args.verify_manifest:
             verify_manifest(manifest)
         os.replace(staged, final)

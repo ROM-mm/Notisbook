@@ -1,11 +1,9 @@
-"""Layout do storage local em `NOTISBOOK_HOME`: `<home>/storage/{bin,data,logs,run,migration,backup,credentials.json}`."""
+"""Layout do storage local em `NOTISBOOK_HOME`: `<home>/storage/{bin,data,logs,run,credentials.json}`."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-
-from .legacy_storage import LEGACY_HOME_DIR
 
 STORAGE_DIR = "storage"
 LOCK_NAME = "notislake.lock"
@@ -54,30 +52,3 @@ class StoragePaths:
     @property
     def credentials(self) -> Path:
         return self.root / "credentials.json"
-
-    @property
-    def migration(self) -> Path:
-        return self.root / "migration"
-
-    @property
-    def migration_state(self) -> Path:
-        return self.migration / "state.json"
-
-    @property
-    def backup(self) -> Path:
-        """Destino da pasta do layout anterior após a migração; nunca é apagado automaticamente."""
-        return self.root / "backup"
-
-
-def legacy_root(home: Path) -> Path:
-    """Pasta do layout anterior; só migração e lock de compatibilidade a usam."""
-    return home / LEGACY_HOME_DIR
-
-
-def legacy_lock(home: Path) -> Path:
-    """Flock do app anterior: um app antigo aberto no mesmo home ainda precisa excluir o novo."""
-    return legacy_root(home) / "run" / LOCK_NAME
-
-
-def legacy_credentials(home: Path) -> Path:
-    return legacy_root(home) / "credentials.json"

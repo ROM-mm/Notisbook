@@ -1,5 +1,5 @@
 /**
- * Diálogo "Notislake connection": configura a conexão manual S3, testa o
+ * Diálogo "Storage connection": configura a conexão manual S3, testa o
  * destino e volta ao modo automático. A secret key vive só no estado local do
  * corpo do diálogo, que é desmontado ao fechar; nunca vai ao store, a storage,
  * a log ou a mensagens (qualquer texto exibido passa por `redact`).
@@ -242,7 +242,7 @@ function DialogBody({ onClose }: { onClose: () => void }) {
       <form onSubmit={(e) => void save(e)} autoComplete="off">
         <div className={dlg.head}>
           <h2 id={titleId} className={dlg.title}>
-            Notislake connection
+            Storage connection
           </h2>
           <button type="button" className="btn btn-ghost" aria-label="Close" disabled={busy !== null} onClick={() => ref.current?.close()}>
             ✕

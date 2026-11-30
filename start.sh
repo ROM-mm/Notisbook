@@ -105,8 +105,8 @@ for a in ${args[@]+"${args[@]}"}; do
 done
 
 # O backend aceita um diretório e escolhe o tarball da arquitetura pelo manifesto; o valor do operador prevalece
-# (nada é gerado). NOTISBOOK_MINIO_DIST é alias de compatibilidade de NOTISBOOK_STORAGE_DIST e segue o mesmo valor.
-STORAGE_DIST_DIR="${NOTISBOOK_STORAGE_DIST:-${NOTISBOOK_MINIO_DIST:-}}"
+# (nada é gerado).
+STORAGE_DIST_DIR="${NOTISBOOK_STORAGE_DIST:-}"
 if [[ -z "$STORAGE_DIST_DIR" ]]; then
   DEV_DIST_DIR="$ROOT_DIR/backend/dist/notislake"
   # Gera o tarball exato do manifesto só se faltar e se o storage ainda não estiver instalado no home; comando de
@@ -128,7 +128,6 @@ if [[ -z "$STORAGE_DIST_DIR" ]]; then
 fi
 if [[ -n "$STORAGE_DIST_DIR" ]]; then
   export NOTISBOOK_STORAGE_DIST="$STORAGE_DIST_DIR"
-  export NOTISBOOK_MINIO_DIST="$STORAGE_DIST_DIR"
 fi
 
 if [[ "$skip_seed" -eq 0 ]]; then

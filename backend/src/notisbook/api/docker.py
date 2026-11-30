@@ -86,7 +86,7 @@ async def install_runtime(key: str, service: Service, body: InstallBody | None =
     except MountRejected as exc:
         raise _rejected(exc) from exc
     except OSError as exc:
-        raise HTTPException(500, "Não foi possível preparar a pasta warehouse") from exc
+        raise HTTPException(500, "Não foi possível preparar as pastas do runtime") from exc
     try:
         job = service.start_install(runtime, plan, options.recreate)
     except SessionsActive as exc:

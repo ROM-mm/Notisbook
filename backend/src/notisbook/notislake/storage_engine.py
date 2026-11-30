@@ -1,14 +1,18 @@
 """Perfil único do motor de storage local.
 
-Único módulo, junto de `storage_manifest.json` e `legacy_storage.json`, onde o nome do fornecedor
-aparece. Trocar de motor é editar este perfil e regenerar o manifesto com `scripts/build_storage.py`.
-O restante do código fala só em "storage". Carregável sem dependências do backend: o script de build
-o importa por caminho de arquivo.
+Os fatos do motor (binário, URLs upstream, variáveis de ambiente, console) vivem no bloco `engine`
+de `storage_manifest.json`; este módulo só define o tipo e monta `PROFILE` a partir dele.
+Trocar de motor é editar o bloco `engine` e regenerar o pacote com `scripts/build_storage.py`,
+que preserva o bloco. O restante do código fala só em "storage".
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
+
+MANIFEST_PATH = Path(__file__).with_name("storage_manifest.json")
 
 
 @dataclass(frozen=True)
@@ -42,18 +46,18 @@ class EngineProfile:
         return {self.access_key_env: user, self.secret_key_env: password}
 
 
+def load_profile(path: Path = MANIFEST_PATH) -> EngineProfile:
+    """Monta o perfil a partir do manifesto; manifesto ilegível, JSON inválido ou chave ausente vira `ValueError`."""
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        engine = dict(manifest["engine"])
+        engine["env_prefixes"] = tuple(engine["env_prefixes"])
+        engine["version_args"] = tuple(engine["version_args"])
+        return EngineProfile(version=manifest["version"], **engine)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"perfil do motor inválido em {path}: {exc!r}") from exc
+
+
 # Versão fixa: o motor não suporta rollback e só certifica upgrade de versões adjacentes,
 # então cada atualização é tratada como migração.
-PROFILE = EngineProfile(
-    version="1.0.7",
-    binary_name="rustfs",
-    upstream_zip_url="https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-macos-aarch64-v1.0.7.zip",
-    upstream_zip_sha256="4b8c7cf06c9b1c640bf48efdb92f0ab6857cac2836f591f3642c81d2d2f0813f",
-    upstream_source_url="https://github.com/rustfs/rustfs/tree/1.0.7",
-    health_path="/health/ready",
-    env_prefixes=("RUSTFS_",),
-    access_key_env="RUSTFS_ACCESS_KEY",
-    secret_key_env="RUSTFS_SECRET_KEY",
-    console_path="/rustfs/console/",
-    version_args=("--version",),
-)
+PROFILE = load_profile()

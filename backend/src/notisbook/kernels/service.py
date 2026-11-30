@@ -1020,8 +1020,8 @@ class KernelService:
         except MountRejected as exc:
             raise DockerRuntimeError(409, f"A pasta atual não serve ao runtime Docker ({exc.field}): {exc.message}") from exc
         except OSError as exc:
-            raise DockerRuntimeError(503, "Não foi possível preparar a pasta warehouse do runtime Docker") from exc
-        required = {str(plan.notebooks), str(plan.warehouse)}
+            raise DockerRuntimeError(503, "Não foi possível preparar as pastas do runtime Docker") from exc
+        required = {str(plan.notebooks)}
         if required - set(info.mounts):
             raise DockerRuntimeError(
                 409,

@@ -1,9 +1,8 @@
 """`notisbook uninstall`: remove o software e preserva os dados do usuário.
 
-Remove: container e kernelspecs desta pasta de dados (`kernels/` dela e os legados da pasta global do Jupyter), `envs/`, `jars/` (cache compartilhado), `run/`, `storage/{bin,logs,run}`
-(e `bin/logs/run` do layout anterior, se a migração ainda não o moveu), o pacote do storage e, por último, o próprio
-`uv tool`. Mantém `storage/{data,credentials.json,migration,backup}` (e `data`/credenciais do layout anterior não
-migrado), `catalog.db`, warehouses, preferências e notebooks. Cada passo é idempotente (ausente = ok); a remoção do tool é um `execv`
+Remove: container e kernelspecs desta pasta de dados (`kernels/` dela e os legados da pasta global do Jupyter), `envs/`, `jars/` (cache compartilhado), `run/`, `storage/{bin,logs,run}`, o pacote do storage e, por último, o próprio
+`uv tool`. Mantém `storage/{data,credentials.json}`, `catalog.db`, warehouses, preferências e notebooks; o que não está na lista
+de remoção explícita não é tocado. Cada passo é idempotente (ausente = ok); a remoção do tool é um `execv`
 final porque o Python não sobrevive ao ambiente que o hospeda. As mensagens saem em inglês.
 """
 
@@ -14,22 +13,26 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..api import lifecycle
-from ..config import default_home
+from ..config import default_home, default_root
 from ..notislake import binary
-from ..notislake.paths import StoragePaths, legacy_credentials, legacy_lock, legacy_root
+from ..notislake.paths import StoragePaths
 from ..notislake.supervisor import (
     HomeLock,
     LockBusyError,
-    acquire_flock,
     acquire_home_lock,
 )
 from ..runtimes.docker import catalog as docker_catalog
 from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_kernelspec
-from ..runtimes.docker.service import ContainerInfo, inspect_container
+from ..runtimes.docker.service import (
+    HOME_LABEL,
+    LEGACY_WAREHOUSE_DIR,
+    ContainerInfo,
+    inspect_container,
+)
 from ..runtimes.duckdb import kernelspec as duckdb_kernelspec
 from ..spark import kernelspec as spark_kernelspec
-from ..spark.bundles import SAFETY_WAREHOUSE_DIR, WAREHOUSE_DIR
+from ..spark.bundles import SAFETY_WAREHOUSE_DIR
 from ..spark.jar_cache import JARS_DIR
 from . import toolenv
 
@@ -38,27 +41,20 @@ DOCKER_TIMEOUT_S = 60.0
 LEGACY_ENV_GLOB = f"{spark_kernelspec.LEGACY_PREFIX}*"
 # Presença de qualquer um prova que a pasta é uma home do Notisbook (pastas como `envs/` e `run/` são genéricas).
 _REL = StoragePaths.for_home(Path())
-_LEGACY_REL = legacy_root(Path())
 HOME_MARKERS = (
     "catalog.db",
     "preferences.json",
     _REL.credentials.as_posix(),
-    legacy_credentials(Path()).as_posix(),
     "notislake-connection.json",
 )
 # Dados que nunca são tocados (relativos à pasta de dados), só listados para o operador.
 KEEP_NAMES = (
     _REL.data.as_posix(),
     _REL.credentials.as_posix(),
-    _REL.migration.as_posix(),
-    _REL.backup.as_posix(),
-    (_LEGACY_REL / "data").as_posix(),
-    (_LEGACY_REL / "bin").as_posix(),
-    legacy_credentials(Path()).as_posix(),
     "catalog.db",
     "catalog.db-wal",
     "catalog.db-shm",
-    WAREHOUSE_DIR,
+    LEGACY_WAREHOUSE_DIR,
     SAFETY_WAREHOUSE_DIR,
     "preferences.json",
     "notebooks",
@@ -112,22 +108,22 @@ def _home_skip_reason(home: Path) -> str | None:
 
 
 def _lock_dirs(home: Path) -> list[Path]:
-    """Pastas dos flocks do backend (atual e do layout anterior); só somem depois de os locks serem soltos."""
-    return [StoragePaths.for_home(home).lock.parent, legacy_lock(home).parent]
+    """Pasta do flock do backend; só some depois de o lock ser solto."""
+    return [StoragePaths.for_home(home).lock.parent]
 
 
 def _remove_paths(home: Path) -> list[Path]:
     """Pastas de software desta home que existem agora (a ordem é a da remoção); vazio se `home` não for validada."""
     if _home_skip_reason(home) is not None:
         return []
-    storage, legacy = StoragePaths.for_home(home), legacy_root(home)
-    candidates = [home / spark_kernelspec.ENVS_DIR, spark_kernelspec.kernels_dir(home), home / JARS_DIR, *sorted(home.glob(LEGACY_ENV_GLOB)), storage.bin, storage.logs, legacy / "logs"]
+    storage = StoragePaths.for_home(home)
+    candidates = [home / spark_kernelspec.ENVS_DIR, spark_kernelspec.kernels_dir(home), home / JARS_DIR, *sorted(home.glob(LEGACY_ENV_GLOB)), storage.bin, storage.logs]
     candidates += [home / lifecycle.RUN_DIR, *_lock_dirs(home)]
     return [p for p in candidates if p.exists() or p.is_symlink()]
 
 
 def _dist_dir() -> Path | None:
-    """Pacote do storage padrão; nunca `NOTISBOOK_MINIO_DIST`, que é do operador."""
+    """Pacote do storage padrão; nunca o pacote apontado por `NOTISBOOK_STORAGE_DIST`, que é do operador."""
     dist = binary.default_dist_dir()
     if dist.name != "notislake" or dist.parent.name != "notisbook":
         return None
@@ -153,8 +149,16 @@ def _same_path(a: str, b: Path) -> bool:
 
 
 def _mounted_from(info: ContainerInfo, home: Path) -> bool:
-    """O container foi criado a partir desta pasta de dados: monta o `warehouse/` dela."""
-    return any(_same_path(mount, home / WAREHOUSE_DIR) for mount in info.mounts)
+    """O container foi criado a partir desta pasta de dados.
+
+    Vale a label `notisbook.home` (containers novos, mesmo com a raiz dos notebooks fora da pasta de dados) ou, nos
+    criados antes dela, a montagem exata de `<home>/notebooks` ou do `<home>/warehouse` legado.
+    """
+    labeled = info.labels.get(HOME_LABEL)
+    if labeled is not None:
+        return _same_path(labeled, home)
+    specific = (default_root(home), home / LEGACY_WAREHOUSE_DIR)
+    return any(_same_path(mount, path) for mount in info.mounts for path in specific)
 
 
 def _assess_container(home: Path) -> str:
@@ -326,16 +330,9 @@ def _clean_home(home: Path) -> list[str]:
 
 
 def _take_lock(home: Path) -> HomeLock | None:
-    """Toma o flock do home (o atual e o do layout anterior) sem bloquear; None se não há pasta de lock a travar."""
+    """Toma o flock do home sem bloquear; None se não há pasta de lock a travar."""
     try:
         return acquire_home_lock(home)
-    except FileNotFoundError:
-        pass
-    legacy = legacy_lock(home)
-    if not legacy.exists():
-        return None
-    try:
-        return HomeLock([acquire_flock(legacy)])
     except FileNotFoundError:
         return None
 

@@ -1,6 +1,6 @@
 """Localiza o pacote de storage distribuído, valida contra o manifesto e instala em `<home>/storage/bin/`.
 
-O pacote vem de `$NOTISBOOK_STORAGE_DIST` (alias `$NOTISBOOK_MINIO_DIST`; tarball ou diretório); sem elas, do
+O pacote vem de `$NOTISBOOK_STORAGE_DIST` (tarball ou diretório); sem ela, do
 diretório padrão `${XDG_DATA_HOME:-~/.local/share}/notisbook/notislake`, onde o `install.sh` o coloca. O sha256
 esperado fica em `storage_manifest.json`; nada é instalado se algo divergir. A instalação é atômica por arquivo
 (temporário no mesmo diretório + `os.replace`) e idempotente. Não sobe o storage.
@@ -28,8 +28,6 @@ from .storage_engine import PROFILE
 logger = logging.getLogger(__name__)
 
 DIST_ENV = "NOTISBOOK_STORAGE_DIST"
-# Alias de compatibilidade (o nome da variável vem do layout anterior); DIST_ENV vence quando as duas existem.
-DIST_ENV_ALIAS = "NOTISBOOK_MINIO_DIST"
 DEFAULT_DIST_DIR = "~/.local/share/notisbook/notislake"
 _XDG_DIST_SUFFIX = ("notisbook", "notislake")
 MANIFEST_PATH = Path(__file__).with_name("storage_manifest.json")
@@ -143,9 +141,7 @@ def default_dist_dir() -> Path:
 
 
 def _resolve_dist() -> Path:
-    var, raw = DIST_ENV, os.environ.get(DIST_ENV, "").strip()
-    if not raw:
-        var, raw = DIST_ENV_ALIAS, os.environ.get(DIST_ENV_ALIAS, "").strip()
+    raw = os.environ.get(DIST_ENV, "").strip()
     if not raw:
         dist = default_dist_dir()
         if not dist.exists():
@@ -153,7 +149,7 @@ def _resolve_dist() -> Path:
         return dist
     dist = Path(raw).expanduser()
     if not dist.exists():
-        raise BinaryNotInstalledError(f"binário não instalado: {var}={dist} não existe")
+        raise BinaryNotInstalledError(f"binário não instalado: {DIST_ENV}={dist} não existe")
     return dist
 
 

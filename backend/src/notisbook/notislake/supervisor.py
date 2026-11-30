@@ -1,8 +1,7 @@
 """Supervisor do storage local (notislake): sobe, vigia, reinicia e para o processo.
 
 Um `NOTISBOOK_HOME` tem um único supervisor: `flock` exclusivo em `<home>/storage/run/notislake.lock`
-(fd não herdável) vale até em SIGKILL; se o layout anterior existir, o flock dele também é tomado, para
-excluir um app antigo no mesmo home. O storage roda em sessão própria, com a credencial só no `env`
+(fd não herdável) vale até em SIGKILL. O storage roda em sessão própria, com a credencial só no `env`
 do `Popen` (nunca em argv nem em `os.environ`), ligado só em loopback. Um órfão de execução anterior é
 achado pelo pidfile (pid + create_time) e por varredura psutil, e encerrado antes da nova subida.
 
@@ -29,7 +28,7 @@ from pathlib import Path
 import psutil
 
 from ..config import default_home
-from . import binary, migration
+from . import binary
 from .bootstrap import (
     READY_TIMEOUT_S,
     BootstrapError,
@@ -38,7 +37,7 @@ from .bootstrap import (
     wait_ready,
 )
 from .credentials import Credentials, CredentialsError, load_or_create
-from .paths import StoragePaths, legacy_lock
+from .paths import StoragePaths
 from .ports import LOOPBACK, is_free, pick_free_ports
 from .storage_engine import PROFILE
 
@@ -78,9 +77,6 @@ _MESSAGES = {
     "start_failed": "O storage encerrou ao subir.",
     "not_ready": "O storage não ficou pronto no prazo.",
     "layout": "Não foi possível criar o bucket e os prefixos do notislake.",
-    "migration_legacy_binary_missing": "Migração dos dados anteriores bloqueada: o binário do storage anterior está ausente ou foi alterado. Seus dados foram preservados; veja o terminal para a recuperação.",
-    "migration_no_space": "Migração dos dados anteriores bloqueada: espaço em disco insuficiente. Libere espaço e use Retry; seus dados foram preservados.",
-    "migration_failed": "A migração dos dados anteriores falhou. Seus dados foram preservados; use Retry para continuar de onde parou.",
     "orphan": "Não foi possível encerrar um storage órfão de execução anterior.",
     "crash_loop": "O storage encerrou repetidamente e deixou de ser reiniciado.",
     "internal": "Erro interno ao supervisionar o storage.",
@@ -93,11 +89,6 @@ class StartError(Exception):
     def __init__(self, code: str, detail: str | None = None) -> None:
         self.code = code
         super().__init__(detail or _MESSAGES[code])
-
-    @property
-    def keeps_app_alive(self) -> bool:
-        """Falha de migração: o app sobe com o erro à vista e o Retry retoma; os dados ficam intactos."""
-        return self.code.startswith("migration_")
 
 
 class _StopRequested(Exception):
@@ -158,19 +149,10 @@ def acquire_flock(path: Path) -> int:
 
 
 class HomeLock:
-    """Flocks do home retidos juntos: o atual e, se existir, o do layout anterior."""
+    """Flocks do home retidos juntos."""
 
     def __init__(self, fds: list[int]) -> None:
         self._fds = fds
-
-    def release_legacy(self) -> None:
-        """Solta só o flock do layout anterior (o primeiro fd é o atual), antes de a pasta legada ser movida."""
-        extra, self._fds = self._fds[1:], self._fds[:1]
-        for fd in extra:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
 
     def release(self) -> None:
         fds, self._fds = self._fds, []
@@ -184,19 +166,9 @@ class HomeLock:
 def acquire_home_lock(home: Path) -> HomeLock:
     """Toma sem bloquear o flock do home (app e `--install-default-runtimes` compartilham este).
 
-    Também toma o flock do layout anterior quando o arquivo existe (sem criá-lo), para que um app
-    antigo aberto no mesmo home exclua este. `LockBusyError` se algum está com outro processo.
+    `LockBusyError` se está com outro processo.
     """
-    fds = [acquire_flock(lock_path(home))]
-    held = HomeLock(fds)
-    legacy = legacy_lock(home)
-    if os.path.lexists(legacy):
-        try:
-            fds.append(acquire_flock(legacy))
-        except BaseException:
-            held.release()
-            raise
-    return held
+    return HomeLock([acquire_flock(lock_path(home))])
 
 
 def _say(message: str) -> None:
@@ -387,31 +359,7 @@ class NotislakeSupervisor:
         self._reap_orphans()
         self._credentials = self._load_credentials()
         self._binary = self._install()
-        self._migrate_legacy()
         return self._launch(None)
-
-    def _migrate_legacy(self) -> None:
-        """Migra o layout anterior para `<home>/storage/data` e move a pasta legada para `storage/backup`.
-
-        Roda com o flock retido, órfãos encerrados, credencial e binário prontos e o storage novo
-        ainda parado. Grava `layout.state=done` explicitamente: o `data/` povoado aqui não passa por
-        `_needs_first_layout`. Sem pasta legada, não faz nada.
-        """
-        assert self._credentials is not None and self._binary is not None
-        try:
-            outcome = migration.run(
-                self._home, self._credentials, self._binary, should_stop=self._stop_event.is_set, say=_say
-            )
-            if outcome.populated:
-                self._write_layout_marker(_LAYOUT_DONE)
-            if outcome.archive_pending:
-                if self._home_lock is not None:
-                    self._home_lock.release_legacy()
-                migration.archive_legacy(self._home, _say)
-        except migration.MigrationStopped:
-            raise _StopRequested from None
-        except migration.MigrationError as exc:
-            raise StartError(exc.code, str(exc)) from None
 
     def _prepare_dirs(self) -> None:
         paths = self._paths

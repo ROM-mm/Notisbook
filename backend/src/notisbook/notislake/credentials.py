@@ -1,8 +1,5 @@
 """Credencial root do storage local, gerada uma vez e guardada em `<home>/storage/credentials.json` (0600).
 
-Na primeira subida após a troca de motor, os valores do arquivo do layout anterior são copiados: o painel
-("Copy credentials") e a migração seguem com a mesma credencial.
-
 A senha nunca aparece em `repr` nem nas mensagens de erro. A criação é atômica: o arquivo só
 fica visível já completo e com permissão 0600, e dois processos concorrentes convergem para o mesmo conteúdo.
 """
@@ -18,7 +15,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .paths import StoragePaths, legacy_credentials
+from .paths import StoragePaths
 
 VERSION = 1
 _USER_PREFIX = "notisbook-"
@@ -101,12 +98,10 @@ def _create(path: Path, creds: Credentials) -> None:
 def load_or_create(home: Path) -> Credentials:
     """Devolve a credencial de `<home>/storage/credentials.json`, criando-a na primeira chamada.
 
-    Sem o arquivo novo, copia os valores do legado (se existir e for válido); senão gera uma nova.
-    Levanta `CredentialsError` se um dos arquivos existir mas estiver ilegível ou inválido.
+    Levanta `CredentialsError` se o arquivo existir mas estiver ilegível ou inválido.
     """
     path = credentials_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not os.path.lexists(path):
-        legacy = legacy_credentials(home)
-        _create(path, _read(legacy) if os.path.lexists(legacy) else _generate())
+        _create(path, _generate())
     return _read(path)

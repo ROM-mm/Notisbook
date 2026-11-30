@@ -84,9 +84,9 @@ BUCKET_RE = re.compile(r"\bs3[an]?://[^/\s'\"`)]*", re.I)
 REJECTED = {
     "location_outside_mounts": "a location está fora das pastas compartilhadas com o runtime",
     "location_not_local": "a location não é uma pasta local",
-    "managed_location_rejected": "a location gerenciada não tem a forma s3a://notisbook-managed/<schema>/<tabela>",
-    "location_not_s3": "a location s3a não é s3a://<bucket>/<pasta>",
-    "not_s3": "a location não é s3://<bucket>/<pasta> nem s3a://<bucket>/<pasta> (s3n:// não é aceito)",
+    "managed_location_rejected": "a location gerenciada não tem a forma s3://notisbook-managed/<schema>/<tabela>",
+    "location_not_s3": "a location s3 não é s3://<bucket>/<pasta>",
+    "not_s3": "a location não é s3://<bucket>/<pasta> (s3n:// não é aceito)",
     "bad_bucket": "o nome do bucket da location não segue as regras de nome de bucket do S3",
     "too_shallow": "a location precisa ter ao menos uma pasta dentro do bucket",
     "bad_segment": "a location, o schema ou o nome da tabela tem um segmento inválido ('.', '..', vazio ou com barra)",
@@ -94,14 +94,14 @@ REJECTED = {
     "overlaps_table": "a location sobrepõe a pasta de outra tabela",
     "managed_rename": "tabela gerenciada não pode ser renomeada: a pasta fica em notisbook-managed/<schema>/<tabela>; crie a nova e copie os dados",
     "pending_cleanup": "a pasta da tabela anterior ainda aguarda exclusão por um kernel Spark/Glue; rode uma célula nele e tente de novo",
-    "schema_location_not_managed": "a location do schema precisa ser s3a://notisbook-managed/<schema>",
+    "schema_location_not_managed": "a location do schema precisa ser s3://notisbook-managed/<schema>",
     "catalog_unreadable": "não foi possível ler o registro de tabelas para confirmar que a pasta do schema está livre; tente de novo",
     "schema_folder_in_use": "ainda há tabela de algum catálogo na pasta do schema; remova as tabelas antes",
     "namespace_case_collision": "já existe um schema que difere do nome só pela caixa de letras; o armazenamento não as distingue",
     "namespace_missing": "o schema não existe; crie-o antes com CREATE SCHEMA",
     "default_unplaced": "o schema default não pôde ser movido para o bucket reservado nesta versão do Spark; crie um schema e use-o",
-    "schema_location_missing": "o schema do catálogo glue não tem location; crie-o com CREATE NAMESPACE sem LOCATION (o Notisbook completa) ou informe LOCATION 's3a://notisbook-managed/<schema>'",
-    "ambiguous_schema_statement": "não foi possível completar o CREATE SCHEMA com a location gerenciada; informe LOCATION 's3a://notisbook-managed/<schema>' explicitamente",
+    "schema_location_missing": "o schema do catálogo glue não tem location; crie-o com CREATE NAMESPACE sem LOCATION (o Notisbook completa) ou informe LOCATION 's3://notisbook-managed/<schema>'",
+    "ambiguous_schema_statement": "não foi possível completar o CREATE SCHEMA com a location gerenciada; informe LOCATION 's3://notisbook-managed/<schema>' explicitamente",
     "name_in_other_catalog": "já existe uma tabela com o mesmo schema e nome no catálogo Iceberg",
     "item_limits": "o nome, o schema ou a descrição excedem os limites permitidos",
     "name_in_spark_catalog": "já existe uma tabela com o mesmo schema e nome no catálogo do Spark (spark_catalog)",
@@ -233,7 +233,7 @@ def local_path(location):
 
 
 def is_s3a(location):
-    return isinstance(location, str) and location.startswith(S3A_SCHEME)
+    return isinstance(location, str) and LOCATIONS.canonical(location).startswith(S3A_SCHEME)
 
 
 def s3_uri(location):
@@ -296,7 +296,7 @@ class S3AUnavailable(Exception):
 def s3a_trip(session):
     STATE["s3a_open_until"] = time.monotonic() + S3A_PAUSE
     # Fixed text: Hadoop messages may echo the endpoint or the key.
-    warn(("s3a-down", session_key(session)), "s3a:// did not answer; its tables are not checked for %d s." % S3A_PAUSE)
+    warn(("s3a-down", session_key(session)), "s3:// did not answer; its tables are not checked for %d s." % S3A_PAUSE)
 
 
 def s3a_call(session, fn, timeout=S3A_PROBE_TIMEOUT, bulk=False):
@@ -313,7 +313,7 @@ def s3a_call(session, fn, timeout=S3A_PROBE_TIMEOUT, bulk=False):
     status = s3a_status(session)
     if status != "ok":
         if status != "failed":  # a failed setup already warned
-            warn(("s3a-unset", session_key(session)), "S3A is not configured in this session; s3a:// tables are not checked.")
+            warn(("s3a-unset", session_key(session)), "S3A is not configured in this session; s3:// tables are not checked.")
         raise S3AUnavailable()
     if time.monotonic() < STATE.get("s3a_open_until", 0.0):
         raise S3AUnavailable()
@@ -503,7 +503,7 @@ def delete_managed_s3a(session, items):
         cancelled.set()
     finished = dict(done)
     for row_id, _uri in todo:
-        outcome[row_id] = finished[row_id] if row_id in finished else "s3a:// did not finish in time or is not configured; the files may remain"
+        outcome[row_id] = finished[row_id] if row_id in finished else "s3:// did not finish in time or is not configured; the files may remain"
     return outcome
 
 
@@ -1080,7 +1080,7 @@ def ensure_default_location(session, skey):
     ok = LOCATIONS.schema_location_matches(DEFAULT_DB, namespace_location(session, DEFAULT_DB) or "")
     placed[skey] = ok
     if not ok:
-        warn(("default", skey), "o schema default não pôde ser movido para s3a://notisbook-managed/default; tabelas gerenciadas em default serão recusadas.")
+        warn(("default", skey), "o schema default não pôde ser movido para s3://notisbook-managed/default; tabelas gerenciadas em default serão recusadas.")
 
 
 def quiet_spark_logs(session):

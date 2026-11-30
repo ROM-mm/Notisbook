@@ -450,7 +450,7 @@ export function NotislakeTree() {
 
   return (
     <>
-      <div className={styles.treeBody} role="tree" aria-label="Notislake objects">
+      <div className={styles.treeBody} role="tree" aria-label="Storage objects">
         {rows.map((row) => {
           const indent = treeIndent(row.level);
           if (row.kind === "status") {

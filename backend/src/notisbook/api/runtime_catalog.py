@@ -123,7 +123,7 @@ class PlanBody(_Model):
 def _info(item: TableInfo) -> dict[str, Any]:
     return {
         "fmt": item.fmt,
-        "loc": item.loc,
+        "loc": notislake_locations.canonical(item.loc),  # `s3://` é registrado na forma interna `s3a://`
         "cols": [c.model_dump() for c in item.cols],
         "parts": list(item.parts),
         "dv": item.dv,
@@ -131,12 +131,17 @@ def _info(item: TableInfo) -> dict[str, Any]:
     }
 
 
+def _is_s3(location: str) -> bool:
+    """`s3a://` ou `s3://` (sinônimo na entrada); a forma interna é `s3a`."""
+    return notislake_locations.canonical(location).startswith(f"{notislake_locations.SCHEME}://")
+
+
 def _location_error(location: str, grant: RuntimeGrant) -> str | None:
     """Código do erro se a `location` não é local dentro das pastas montadas nem `s3a` válida.
 
     O ramo local só vê caminhos do usuário (montagens); uma URI `s3a` nunca chega ao `os.path`.
     """
-    if location.startswith(f"{notislake_locations.SCHEME}://"):
+    if _is_s3(location):
         return _s3a_location_error(location)
     path = registry.local_path(location)
     if path is None:
@@ -388,8 +393,8 @@ def _apply(home: Path, plan: dict[str, Any]) -> dict[str, Any]:
     kept = list(result["files_kept"])
     s3a_deletions = []
     for key, location in result["deletions"]:
-        if location.startswith(f"{notislake_locations.SCHEME}://"):
-            s3a_deletions.append({"key": key, "loc": location})
+        if _is_s3(location):
+            s3a_deletions.append({"key": key, "loc": notislake_locations.canonical(location)})
             continue
         kept.append(key)
     return _result(

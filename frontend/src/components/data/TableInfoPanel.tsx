@@ -48,7 +48,7 @@ function schemaInDeltaLog(info: TableInfo): boolean {
 
 const METADATA_ERRORS: Record<string, string> = {
   unavailable: "Iceberg metadata unavailable — showing catalog registration only.",
-  store_unavailable: "Notislake storage unavailable — showing catalog registration only.",
+  store_unavailable: "Storage unavailable — showing catalog registration only.",
 };
 
 const TABS = [

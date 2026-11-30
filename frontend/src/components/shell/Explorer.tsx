@@ -17,7 +17,7 @@ import { ResizeHandle } from "./ResizeHandle";
 const MIN_CARD_HEIGHT = 120;
 
 const GRIP_LABELS: Record<PanelCard, string> = {
-  catalog: "Resize catalog and notislake sections",
+  catalog: "Resize catalog and storage sections",
   notebooks: "",
   files: "",
 };
