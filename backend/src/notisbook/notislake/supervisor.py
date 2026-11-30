@@ -405,7 +405,6 @@ class NotislakeSupervisor:
         except migration.MigrationStopped:
             raise _StopRequested from None
         except migration.MigrationError as exc:
-            _say(f"migração: {exc}")
             raise StartError(exc.code, str(exc)) from None
 
     def _prepare_dirs(self) -> None:
