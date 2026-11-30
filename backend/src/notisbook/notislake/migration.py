@@ -101,8 +101,10 @@ def _tree_bytes(path: Path) -> int:
 def _has_data(data: Path) -> bool:
     try:
         return any(entry.name not in _IGNORED_NAMES for entry in data.iterdir())
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError as exc:
+        raise MigrationError("migration_failed", f"could not read {data} ({exc.strerror})") from None
 
 
 def _read_state(paths: StoragePaths) -> dict:
@@ -128,7 +130,7 @@ def _write_state(paths: StoragePaths, state: dict) -> None:
         raise MigrationError("migration_failed", f"could not write {paths.migration_state} ({exc.strerror})") from None
 
 
-def _client(port: int, credentials: Credentials):  # noqa: ANN202 - cliente boto3, importado sob demanda
+def _client(port: int, credentials: Credentials):
     import boto3
     from botocore.config import Config
 
@@ -197,7 +199,7 @@ class _Server:
 class _HashingReader:
     """Envolve o corpo do GET calculando sha256 e tamanho do que o upload consome."""
 
-    def __init__(self, stream) -> None:  # noqa: ANN001
+    def __init__(self, stream) -> None:
         self._stream = stream
         self.digest = hashlib.sha256()
         self.size = 0
@@ -213,7 +215,7 @@ def _object_args(head: dict) -> dict:
     return {name: head[name] for name in _OBJECT_ARGS if head.get(name)}
 
 
-def _stream_sha256(client, bucket: str, key: str) -> tuple[str, int]:  # noqa: ANN001
+def _stream_sha256(client, bucket: str, key: str) -> tuple[str, int]:
     body = client.get_object(Bucket=bucket, Key=key)["Body"]
     digest, size = hashlib.sha256(), 0
     try:
@@ -225,7 +227,7 @@ def _stream_sha256(client, bucket: str, key: str) -> tuple[str, int]:  # noqa: A
     return digest.hexdigest(), size
 
 
-def _copy_object(src, dst, bucket: str, key: str, size: int) -> int:  # noqa: ANN001
+def _copy_object(src, dst, bucket: str, key: str, size: int) -> int:
     """Copia um objeto e confere o sha256 lido da origem contra o relido do destino; devolve os bytes."""
     from boto3.s3.transfer import TransferConfig
 
@@ -251,7 +253,7 @@ def _copy_object(src, dst, bucket: str, key: str, size: int) -> int:  # noqa: AN
     return size
 
 
-def _listing(client, bucket: str, after: str = "") -> Iterator[tuple[str, int]]:  # noqa: ANN001
+def _listing(client, bucket: str, after: str = "") -> Iterator[tuple[str, int]]:
     kwargs: dict = {"Bucket": bucket, "PaginationConfig": {"PageSize": 1000}}
     if after:
         kwargs["StartAfter"] = after
@@ -260,12 +262,16 @@ def _listing(client, bucket: str, after: str = "") -> Iterator[tuple[str, int]]:
             yield obj["Key"], obj["Size"]
 
 
-def _probe(call: Callable[[], object]) -> object | None:
+def _s3_errors() -> tuple[type[Exception], ...]:
     from botocore.exceptions import BotoCoreError, ClientError
 
+    return (ClientError, BotoCoreError)
+
+
+def _probe(call: Callable[[], object]) -> object | None:
     try:
         return call()
-    except (ClientError, BotoCoreError):
+    except _s3_errors():
         return None
 
 
@@ -306,6 +312,13 @@ class _Run:
             state.update(status="failed", error={"code": exc.code, "message": str(exc)})
             _write_state(self._paths, state)
             raise
+        except MigrationStopped:
+            raise
+        except Exception as exc:  # noqa: BLE001 - qualquer falha inesperada vira `failed` com Retry
+            error = MigrationError("migration_failed", f"unexpected failure during the migration ({type(exc).__name__})")
+            state.update(status="failed", error={"code": error.code, "message": str(error)})
+            _write_state(self._paths, state)
+            raise error from None
         self._reap_legacy_orphans()
         state.update(status="done", finished_at=_now(), source=summary, error=None, cursor=None)
         _write_state(self._paths, state)
@@ -321,8 +334,8 @@ class _Run:
                 for left in alive:
                     left.kill()
                     psutil.wait_procs([left], timeout=_KILL_WAIT_S)
-            except Exception:  # noqa: BLE001 - o processo pode ter saído entre a varredura e o sinal
-                continue
+            except psutil.Error:  # o processo pode ter saído entre a varredura e o sinal
+                logger.debug("orphan legacy server (pid %s) could not be stopped", proc.pid, exc_info=True)
 
     def _copy_and_validate(self) -> dict:
         api_old, console_old, api_new, console_new = pick_free_ports(4)
@@ -357,7 +370,7 @@ class _Run:
             self._raise_if_stopped()
             raise MigrationError("migration_failed", f"the new storage did not become ready; see {self._paths.log}")
 
-    def _wait_old(self, server: _Server, client) -> None:  # noqa: ANN001
+    def _wait_old(self, server: _Server, client) -> None:
         deadline = time.monotonic() + _LEGACY_READY_TIMEOUT_S
         while server.alive() and time.monotonic() < deadline:
             self._raise_if_stopped()
@@ -373,9 +386,12 @@ class _Run:
         if self._should_stop():
             raise MigrationStopped
 
-    def _copy_all(self, src, dst) -> None:  # noqa: ANN001
+    def _copy_all(self, src, dst) -> None:
         state = self._state
-        buckets = sorted(b["Name"] for b in src.list_buckets()["Buckets"])
+        try:
+            buckets = sorted(b["Name"] for b in src.list_buckets()["Buckets"])
+        except _s3_errors() as exc:
+            raise MigrationError("migration_failed", f"could not list the previous storage buckets ({type(exc).__name__})") from None
         cursor = state.get("cursor") or {}
         for bucket in buckets:
             if bucket in state["completed_buckets"]:
@@ -388,16 +404,18 @@ class _Run:
             state["cursor"] = None
             _write_state(self._paths, state)
 
-    def _ensure_bucket(self, dst, bucket: str) -> None:  # noqa: ANN001
-        from botocore.exceptions import ClientError
+    def _ensure_bucket(self, dst, bucket: str) -> None:
+        from botocore.exceptions import BotoCoreError, ClientError
 
         try:
             dst.create_bucket(Bucket=bucket)
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
-                raise
+                raise MigrationError("migration_failed", f"could not create bucket {bucket} ({type(exc).__name__})") from None
+        except BotoCoreError as exc:
+            raise MigrationError("migration_failed", f"could not create bucket {bucket} ({type(exc).__name__})") from None
 
-    def _warn_bucket(self, src, bucket: str) -> None:  # noqa: ANN001
+    def _warn_bucket(self, src, bucket: str) -> None:
         found = []
         versioning = _probe(lambda: src.get_bucket_versioning(Bucket=bucket))
         if isinstance(versioning, dict) and versioning.get("Status"):
@@ -411,7 +429,7 @@ class _Run:
             self._state["warnings"].append(message)
             self._say(f"aviso: {message}")
 
-    def _copy_bucket(self, src, dst, bucket: str, after: str) -> None:  # noqa: ANN001
+    def _copy_bucket(self, src, dst, bucket: str, after: str) -> None:
         pool = ThreadPoolExecutor(max_workers=_WORKERS, thread_name_prefix="storage-migration")
         try:
             page: list[tuple[str, int]] = []
@@ -421,10 +439,12 @@ class _Run:
                 if page and (item is None or len(page) >= _PAGE_SIZE):
                     self._copy_page(pool, src, dst, bucket, page)
                     page = []
+        except _s3_errors() as exc:
+            raise MigrationError("migration_failed", f"could not list bucket {bucket} ({type(exc).__name__})") from None
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-    def _copy_page(self, pool: ThreadPoolExecutor, src, dst, bucket: str, page: list[tuple[str, int]]) -> None:  # noqa: ANN001
+    def _copy_page(self, pool: ThreadPoolExecutor, src, dst, bucket: str, page: list[tuple[str, int]]) -> None:
         futures = [pool.submit(self._guarded_copy, src, dst, bucket, key, size) for key, size in page]
         pending: set[Future] = set(futures)
         while pending:
@@ -435,25 +455,21 @@ class _Run:
         self._state["cursor"] = {"bucket": bucket, "after": page[-1][0]}
         _write_state(self._paths, self._state)
 
-    def _guarded_copy(self, src, dst, bucket: str, key: str, size: int) -> int:  # noqa: ANN001
-        from botocore.exceptions import BotoCoreError, ClientError
-
+    def _guarded_copy(self, src, dst, bucket: str, key: str, size: int) -> int:
         try:
             return _copy_object(src, dst, bucket, key, size)
-        except (ClientError, BotoCoreError, OSError) as exc:
+        except (*_s3_errors(), OSError) as exc:
             if self._should_stop():
                 raise MigrationStopped from None
             if shutil.disk_usage(self._paths.root).free < _LOW_SPACE_BYTES:
                 raise MigrationError("migration_no_space", f"the disk filled up while copying {bucket}/{key}") from None
             raise MigrationError("migration_failed", f"could not copy {bucket}/{key} ({type(exc).__name__})") from None
 
-    def _validate(self, src, dst) -> dict:  # noqa: ANN001
+    def _validate(self, src, dst) -> dict:
         """Compara chave e tamanho de todo objeto, bucket a bucket; devolve totais de objetos e bytes."""
-        from botocore.exceptions import BotoCoreError, ClientError
-
-        buckets = sorted(b["Name"] for b in src.list_buckets()["Buckets"])
         objects = size_total = 0
         try:
+            buckets = sorted(b["Name"] for b in src.list_buckets()["Buckets"])
             for bucket in buckets:
                 self._raise_if_stopped()
                 for left, right in itertools.zip_longest(_listing(src, bucket), _listing(dst, bucket)):
@@ -462,7 +478,7 @@ class _Run:
                         raise MigrationError("migration_failed", f"validation mismatch in bucket {bucket} at {key}")
                     objects += 1
                     size_total += left[1]
-        except (ClientError, BotoCoreError) as exc:
+        except _s3_errors() as exc:
             raise MigrationError("migration_failed", f"validation could not list the buckets ({type(exc).__name__})") from None
         return {"buckets": len(buckets), "objects": objects, "bytes": size_total}
 

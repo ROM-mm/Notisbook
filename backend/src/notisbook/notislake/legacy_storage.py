@@ -39,8 +39,11 @@ class LegacyBinary:
 
 
 def _entry() -> tuple[dict, str]:
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    return manifest["archs"][_ARCH], manifest["tag"]
+    try:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        return manifest["archs"][_ARCH], manifest["tag"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise LegacyBinaryError(f"the previous storage manifest {MANIFEST_PATH} could not be read ({type(exc).__name__})") from None
 
 
 def _sha256(path: Path) -> str | None:
@@ -64,7 +67,10 @@ def locate_binary(legacy_root: Path) -> LegacyBinary:
     if not is_apple_silicon():
         raise LegacyBinaryError("no legacy storage binary is registered for this platform")
     entry, tag = _entry()
-    expected = entry["minio"]["sha256"]
+    try:
+        expected = entry["minio"]["sha256"]
+    except (KeyError, TypeError):
+        raise LegacyBinaryError(f"the previous storage manifest {MANIFEST_PATH} has no checksum for this platform") from None
     path = legacy_root / "bin" / f"{_BINARY_PREFIX}-{tag}"
     actual = _sha256(path)
     if actual == expected:
