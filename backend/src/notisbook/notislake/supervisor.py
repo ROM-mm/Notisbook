@@ -29,7 +29,7 @@ from pathlib import Path
 import psutil
 
 from ..config import default_home
-from . import binary
+from . import binary, migration
 from .bootstrap import READY_TIMEOUT_S, BootstrapError, ensure_layout, ensure_managed_bucket, wait_ready
 from .credentials import Credentials, CredentialsError, load_or_create
 from .paths import StoragePaths, legacy_lock
@@ -72,6 +72,9 @@ _MESSAGES = {
     "start_failed": "O storage encerrou ao subir.",
     "not_ready": "O storage não ficou pronto no prazo.",
     "layout": "Não foi possível criar o bucket e os prefixos do notislake.",
+    "migration_legacy_binary_missing": "Migração dos dados anteriores bloqueada: o binário do storage anterior está ausente ou foi alterado. Seus dados foram preservados; veja o terminal para a recuperação.",
+    "migration_no_space": "Migração dos dados anteriores bloqueada: espaço em disco insuficiente. Libere espaço e use Retry; seus dados foram preservados.",
+    "migration_failed": "A migração dos dados anteriores falhou. Seus dados foram preservados; use Retry para continuar de onde parou.",
     "orphan": "Não foi possível encerrar um storage órfão de execução anterior.",
     "crash_loop": "O storage encerrou repetidamente e deixou de ser reiniciado.",
     "internal": "Erro interno ao supervisionar o storage.",
@@ -84,6 +87,11 @@ class StartError(Exception):
     def __init__(self, code: str, detail: str | None = None) -> None:
         self.code = code
         super().__init__(detail or _MESSAGES[code])
+
+    @property
+    def keeps_app_alive(self) -> bool:
+        """Falha de migração: o app sobe com o erro à vista e o Retry retoma; os dados ficam intactos."""
+        return self.code.startswith("migration_")
 
 
 class _StopRequested(Exception):
@@ -148,6 +156,15 @@ class HomeLock:
 
     def __init__(self, fds: list[int]) -> None:
         self._fds = fds
+
+    def release_legacy(self) -> None:
+        """Solta só o flock do layout anterior (o primeiro fd é o atual), antes de a pasta legada ser movida."""
+        extra, self._fds = self._fds[1:], self._fds[:1]
+        for fd in extra:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def release(self) -> None:
         fds, self._fds = self._fds, []
@@ -368,11 +385,28 @@ class NotislakeSupervisor:
         return self._launch(None)
 
     def _migrate_legacy(self) -> None:
-        """Ponto de encaixe da migração do layout anterior para `<home>/storage/data`.
+        """Migra o layout anterior para `<home>/storage/data` e move a pasta legada para `storage/backup`.
 
         Roda com o flock retido, órfãos encerrados, credencial e binário prontos e o storage novo
-        ainda parado; falhas devem sair como `StartError`. Ainda não implementado.
+        ainda parado. Grava `layout.state=done` explicitamente: o `data/` povoado aqui não passa por
+        `_needs_first_layout`. Sem pasta legada, não faz nada.
         """
+        assert self._credentials is not None and self._binary is not None
+        try:
+            outcome = migration.run(
+                self._home, self._credentials, self._binary, should_stop=self._stop_event.is_set, say=_say
+            )
+            if outcome.populated:
+                self._write_layout_marker(_LAYOUT_DONE)
+            if outcome.archive_pending:
+                if self._home_lock is not None:
+                    self._home_lock.release_legacy()
+                migration.archive_legacy(self._home, _say)
+        except migration.MigrationStopped:
+            raise _StopRequested from None
+        except migration.MigrationError as exc:
+            _say(f"migração: {exc}")
+            raise StartError(exc.code, str(exc)) from None
 
     def _prepare_dirs(self) -> None:
         paths = self._paths

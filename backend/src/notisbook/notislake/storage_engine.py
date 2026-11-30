@@ -57,6 +57,3 @@ PROFILE = EngineProfile(
     console_path="/rustfs/console/",
     version_args=("--version",),
 )
-
-# Pasta do motor anterior dentro do home (layout da v0.16.0); só a migração a lê.
-LEGACY_HOME_DIR = "minio"

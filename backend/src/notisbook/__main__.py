@@ -238,11 +238,17 @@ def _stop_owned_containers() -> None:
 
 
 def _start_notislake(supervisor: NotislakeSupervisor, sock: socket.socket) -> None:
-    """Sobe o storage ou sai: falha de subida (exit 1) e sinal/Ctrl+C na subida (128+sinal). A parada fica no `finally` do `main`."""
+    """Sobe o storage ou sai: falha de subida (exit 1) e sinal/Ctrl+C na subida (128+sinal). A parada fica no `finally` do `main`.
+
+    Falha de migração não sai: o app sobe com o erro no status do storage e o Retry retoma.
+    """
     print("Notisbook: iniciando o storage (notislake)…", file=sys.stderr, flush=True)
     try:
         supervisor.start()
     except StartError as exc:
+        if exc.keeps_app_alive:
+            print(f"Notisbook: {exc}. The app will start; use Retry in the storage panel once it is resolved.", file=sys.stderr)
+            return
         sock.close()
         if exc.code == "locked":
             print(
