@@ -7,6 +7,61 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-11-30
+
+RustFS replaces MinIO as the local storage, with a new storage layout, a Storage panel and `s3://` paths everywhere.
+This is a breaking change: objects kept by the previous MinIO storage are not migrated.
+
+### Added
+
+- **RustFS as the local storage.** The local S3 storage behind the Storage panel is now RustFS 1.0.7, supervised by
+  Notisbook on loopback ports with a credential generated on the first run. The engine facts (binary, upstream
+  download, environment variables, console and readiness paths) live in the `engine` block of
+  `storage_manifest.json`, so the rest of the app only talks about "storage". The package
+  `notisbook-storage-1.0.7-darwin-arm64.tar.gz` is built by `scripts/build_storage.py` from the official RustFS ZIP,
+  checked against a pinned SHA-256 and repackaged deterministically, with no Docker or Go needed.
+- **`--check-storage`.** `notisbook --check-storage` installs the bundled storage package into a temporary folder,
+  runs it with `--version` and exits, without starting the app or touching the data folder. The installer runs it
+  after copying the package.
+
+### Changed
+
+- **Breaking: new storage layout, no migration.** The storage now lives in `<home>/storage/` (`bin/`, `data/`,
+  `logs/`, `run/` and `credentials.json`). Objects kept by the previous MinIO storage are not migrated: a data folder
+  from an earlier version starts with an empty storage, and the old files stay where they were, neither read nor
+  deleted. One supervisor per data folder, guarded by a lock, restarts the storage after 1, 2, 4, 8 and 16 seconds;
+  after five failures in a row the panel shows the error and a Retry button.
+- **Storage panel.** The Notislake panel is now called Storage, and the "MinIO UI" menu item is now "Storage console",
+  which opens the RustFS console at `/rustfs/console/`. Messages, placeholders and tooltips no longer name the vendor.
+- **`s3://` everywhere.** `s3://` is accepted as a synonym of `s3a://` in the Iceberg REST catalog, the runtime catalog
+  and the kernel hook, and is stored in the internal `s3a://` form. Table and catalog locations in the panels, sample
+  notebooks and messages show `s3://`, and kernel warnings say "S3" instead of "S3A". The catalog info panel no longer
+  shows URI and FileIO, and shows the warehouse as `s3://`.
+- **Storage package in release, install, start and clean.** `NOTISBOOK_STORAGE_DIST` points to the storage package;
+  the `NOTISBOOK_MINIO_DIST` alias is gone. `./start.sh` builds the package when it is missing and only warns if the
+  build fails.
+- **Uninstall keeps the storage data.** `notisbook uninstall` removes `storage/bin`, `storage/logs` and `storage/run`,
+  and keeps `storage/data` and `storage/credentials.json` along with the catalog, notebooks and preferences.
+- **No more `<home>/warehouse`.** The folder is no longer created nor mounted in the AWS Glue container. Uninstall
+  still finds an older Glue container through the `notisbook.home` label or that legacy mount.
+- **Removed.** The `--check-notislake` alias, the `glue/catalog_tables` and `glue/s3_formats` sample notebooks and
+  `assets/banner.png`.
+- **Documentation.** The README, the architecture document, the diagrams, the ADRs and `docs/api/swagger.yaml` were
+  regenerated from the current code.
+
+### Fixed
+
+- **Slow bulk deletes on the local storage.** Deleting a bucket or a folder from the Storage panel now sends batches
+  of 100 keys with a 60-second read timeout and no automatic retry, instead of 1000-key batches that could time out.
+  Spark sessions on the local storage set `fs.s3a.bulk.delete.page.size` to 100, so deleting the folder of a dropped
+  table stays within the timeout too.
+- **Creating a bucket that already exists.** The local storage accepts creating an existing bucket, so the panel now
+  checks first and answers that the bucket already exists.
+- **Overlapping table-folder deletes.** While a kernel is still deleting the folders of dropped tables, the next cell
+  no longer starts another delete nor counts a failed attempt.
+- **`OPTIONS` colored as a keyword.** In Spark SQL cells `OPTIONS` takes the keyword color only when followed by `(`,
+  so a column named `options` stays neutral.
+
 ## [0.16.0] - 2026-11-30
 
 Colored syntax highlighting with a smoother VT323, optional Colorized themes with brand-colored icons, and a refreshed
