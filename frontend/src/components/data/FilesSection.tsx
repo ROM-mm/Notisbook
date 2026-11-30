@@ -1,7 +1,7 @@
 /**
  * Cartão Notislake do Explorer: cabeçalho com o título recolhível e os botões Refresh e "+"
- * (Create bucket, só no MinIO local); botão direito no cabeçalho abre o menu da conexão
- * (MinIO UI, Copy credentials, Settings). Abaixo, um nó `s3://<bucket>` por bucket; se
+ * (Create bucket, só no storage local); botão direito no cabeçalho abre o menu da conexão
+ * (Storage console, Copy credentials, Settings). Abaixo, um nó `s3://<bucket>` por bucket; se
  * habilitada, a pasta local salva como conexão.
  */
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
@@ -67,13 +67,13 @@ function NotislakeRoot() {
   } else if (!manual && local?.state === "restarting") {
     body = (
       <p className={styles.hint} role="status">
-        Restarting MinIO… attempt {local.restarts}
+        Restarting storage… attempt {local.restarts}
       </p>
     );
   } else if (!manual && local?.state === "failed") {
     body = (
       <div className={styles.notislakeStatus} role="alert">
-        <p className={styles.notice}>{local.error?.message ?? "MinIO failed to start."}</p>
+        <p className={styles.notice}>{local.error?.message ?? "Storage failed to start."}</p>
         <button type="button" className="btn btn-ghost" disabled={retrying} onClick={retry}>
           {retrying ? "Retrying…" : "Retry"}
         </button>
@@ -85,7 +85,7 @@ function NotislakeRoot() {
   } else if (statusError && !status) {
     body = <p className={styles.notice}>{statusError}</p>;
   } else {
-    body = <p className={styles.hint}>{status ? "MinIO is not running." : "Checking MinIO…"}</p>;
+    body = <p className={styles.hint}>{status ? "Local storage is not running." : "Checking storage…"}</p>;
   }
 
   return (
@@ -162,12 +162,12 @@ export function FilesSection({ collapsed, onToggle }: { collapsed: boolean; onTo
 
   const menuItems: MenuItem[] = [
     {
-      label: "MinIO UI",
+      label: "Storage console",
       disabled: !running || !consoleUrl,
       onSelect: () => {
         if (consoleUrl) window.open(consoleUrl, "_blank", "noopener,noreferrer");
       },
-      testId: "notislake-open-minio-ui",
+      testId: "storage-open-console",
     },
     {
       label: "Copy credentials",
@@ -197,7 +197,7 @@ export function FilesSection({ collapsed, onToggle }: { collapsed: boolean; onTo
           label="Notislake"
           collapsed={collapsed}
           onToggle={onToggle}
-          title="Right-click for MinIO UI, credentials and settings"
+          title="Right-click for Storage console, credentials and settings"
         />
         <div className={styles.sectionActions}>
           <button
