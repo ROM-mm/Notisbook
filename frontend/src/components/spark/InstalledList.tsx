@@ -29,6 +29,8 @@ interface Props {
   onRemoveDuckDB: (version: string) => Promise<void>;
   onDockerAction: (key: string, action: "stop" | "restart" | "remove") => Promise<void>;
   onDockerRecreate: (runtime: DockerRuntime) => void;
+  /** Plataforma do backend (`GET /api/system/prereqs`); fora de `darwin*` o Glue não é suportado. */
+  platform?: string | null;
 }
 
 function removeError(err: unknown): string {
@@ -257,7 +259,7 @@ function DuckDBRow({ item, sessions, installing, installingVersion, onRemove }: 
   );
 }
 
-export function InstalledList({ versions, duckdb, docker, connectionsDir, sessions, onRemove, onRemoveDuckDB, onDockerAction, onDockerRecreate }: Props) {
+export function InstalledList({ versions, duckdb, docker, connectionsDir, sessions, onRemove, onRemoveDuckDB, onDockerAction, onDockerRecreate, platform }: Props) {
   const data = versions.data;
   const duckInstalled = duckdb.data?.installed ?? [];
   const dockerInstalled = (docker.data?.runtimes ?? []).filter((r) => r.installed);
@@ -277,7 +279,9 @@ export function InstalledList({ versions, duckdb, docker, connectionsDir, sessio
       {docker.error ? <p className={styles.error}>Could not list the Docker runtimes: {docker.error}</p> : null}
       {docker.data && !docker.data.available ? (
         <p className={styles.notice} data-testid="docker-unavailable">
-          Docker is not available (start Colima or Docker Desktop). Docker runtimes cannot be checked or used until it is running.
+          {platform && !platform.startsWith("darwin")
+            ? "Glue runtime is only supported on macOS in this version."
+            : "Docker is not available (start Colima or Docker Desktop). Docker runtimes cannot be checked or used until it is running."}
         </p>
       ) : null}
       {loading ? <p className={styles.text}>Loading…</p> : null}

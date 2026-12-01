@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from ..config import default_home
-from ..platform_support import is_apple_silicon
+from ..platform_support import SUPPORTED_PLATFORMS, host_platform
 from .paths import StoragePaths
 from .storage_engine import PROFILE
 
@@ -35,7 +35,6 @@ _INSTALL_MODE = 0o755
 _CHUNK = 1024 * 1024
 # Folga sobre os ~260 MB do binário; barra tarball que declara tamanho absurdo.
 _MAX_MEMBER_BYTES = 1024 * 1024 * 1024
-_ARM64_ARCH = "darwin-arm64"
 
 
 class BinaryError(Exception):
@@ -112,15 +111,17 @@ def _load_manifest() -> dict:
 
 
 def _host_arch() -> str | None:
-    """Arquitetura do manifesto para este host; só Apple silicon (nativo ou sob Rosetta) é suportado."""
-    return _ARM64_ARCH if is_apple_silicon() else None
+    """Chave de `archs` do manifesto para este host (a própria chave de plataforma), ou None se não suportado."""
+    return host_platform()
 
 
 def _arch_entry(manifest: dict) -> dict:
     arch = _host_arch()
     entry = manifest["archs"].get(arch) if arch else None
     if not isinstance(entry, dict):
-        raise UnsupportedPlatformError(f"sem binário de storage para '{platform.system()}/{platform.machine()}'")
+        raise UnsupportedPlatformError(
+            f"sem binário de storage para '{platform.system()}/{platform.machine()}'; plataformas suportadas: {', '.join(SUPPORTED_PLATFORMS)}"
+        )
     where = f"archs.{arch}."
     _require_str(entry, "tarball", where)
     _require_str(entry, "sha256", where)

@@ -57,6 +57,10 @@ export interface Prereqs {
     spark4_ok: boolean;
   };
   java_home: string | null;
+  /** Plataforma do backend (`"darwin-arm64"`, `"linux-x86_64"`…); ausente ⇒ tratar como macOS. */
+  platform?: string | null;
+  /** Família do SO do backend para as dicas de instalação; ausente ⇒ `"macos"`. */
+  family?: "macos" | "debian" | "fedora" | "generic";
 }
 
 export interface CatalogVersion {

@@ -21,11 +21,13 @@ from typing import Any
 
 from ...config import default_root
 from ...jobs import Job, JobRegistry
+from ...platform_support import host_platform
 from ...spark.kernelspec import kernels_dir, legacy_kernels_dir
 from . import catalog, cli, kernelspec, launch
 
 log = logging.getLogger(__name__)
 
+GLUE_UNSUPPORTED_MESSAGE = "Glue runtime is only supported on macOS in this version"
 PHASES = ("docker", "image", "container", "validate", "kernelspec")
 OWNER_LABEL = "notisbook.owner"
 OWNER_VALUE = "notisbook"
@@ -59,6 +61,16 @@ class InstallInProgress(Exception):
 
 class SessionsActive(Exception):
     """Há sessão de kernel usando o runtime."""
+
+
+def glue_supported() -> bool:
+    """O runtime Glue depende do Colima (`host.lima.internal`); só o macOS arm64 o suporta."""
+    return host_platform() == "darwin-arm64"
+
+
+def _docker_available() -> bool:
+    """`cli.is_available` condicionado à plataforma: fora do macOS nem consulta o daemon."""
+    return glue_supported() and cli.is_available()
 
 
 class DockerUnavailable(Exception):
@@ -379,7 +391,7 @@ class DockerRuntimes:
         """Nunca levanta: falha vira warning e o próximo boot tenta de novo. Só toca no que tem rótulo/registro do app."""
         try:
             await asyncio.to_thread(_prune_stale_kernelspecs, self._home)
-            if not await asyncio.to_thread(cli.is_available):
+            if not await asyncio.to_thread(_docker_available):
                 return
             images = await asyncio.to_thread(_prune_stale_containers)
             await asyncio.to_thread(_prune_stale_images, images)
@@ -416,7 +428,7 @@ class DockerRuntimes:
 
     async def describe(self, runtime: catalog.DockerRuntime, connections_dir: str | None = None) -> dict[str, Any]:
         """Estado do runtime para a UI; sem Docker, só o que o disco informa (nunca levanta por isso)."""
-        available = await asyncio.to_thread(cli.is_available)
+        available = await asyncio.to_thread(_docker_available)
         registration = await asyncio.to_thread(kernelspec.read_registration, self._home, runtime)
         saved = await asyncio.to_thread(kernelspec.read_packages, self._home, runtime) or {}
         held = self.active_job(runtime.kernel_name)
@@ -530,6 +542,8 @@ class DockerRuntimes:
         await job.emit(phase, cli.redact_home(line), PHASES.index(phase) / len(PHASES))
 
     async def _phase_docker(self, job: Job) -> None:
+        if not glue_supported():
+            raise InstallError(GLUE_UNSUPPORTED_MESSAGE)
         await self._emit(job, "docker", "Verificando o Docker")
         result = await asyncio.to_thread(self._server_version)
         if result is None:
@@ -667,7 +681,7 @@ class DockerRuntimes:
         if not self.try_acquire(name, "", kind):
             raise InstallInProgress(runtime.key)
         try:
-            if not await asyncio.to_thread(cli.is_available):
+            if not await asyncio.to_thread(_docker_available):
                 raise DockerUnavailable
             info = await asyncio.to_thread(inspect_container, runtime)
             if info is not None and not info.owned_by(runtime):

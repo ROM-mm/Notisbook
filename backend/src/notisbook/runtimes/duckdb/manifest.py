@@ -6,14 +6,14 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...platform_support import is_apple_silicon
+from ...platform_support import SUPPORTED_PLATFORMS, host_platform
 
 MANIFEST_PATH = Path(__file__).with_name("extensions.json")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[a-z][a-z0-9_]*")
 # fullmatch + ASCII: a versão entra em caminho, URL e requisito pip.
 _VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
-_ARM64_KEY = "osx_arm64"
+_DUCKDB_PLATFORMS = {"darwin-arm64": "osx_arm64", "linux-arm64": "linux_arm64", "linux-x86_64": "linux_amd64"}
 
 
 def is_valid_version(version: str) -> bool:
@@ -57,10 +57,11 @@ class Manifest:
 
 
 def platform_key() -> str:
-    """Plataforma DuckDB do host (osx_arm64, inclusive sob Rosetta); levanta UnsupportedPlatform nas demais."""
-    if is_apple_silicon():
-        return _ARM64_KEY
-    raise UnsupportedPlatform(f"{platform.system()} {platform.machine()}")
+    """Plataforma DuckDB do host (osx_arm64 inclusive sob Rosetta, linux_arm64, linux_amd64); UnsupportedPlatform nas demais."""
+    key = _DUCKDB_PLATFORMS.get(host_platform() or "")
+    if key is None:
+        raise UnsupportedPlatform(f"{platform.system()} {platform.machine()} (supported: {', '.join(SUPPORTED_PLATFORMS)})")
+    return key
 
 
 def _parse_version(version: str, raw: object, base_url: str) -> Manifest:

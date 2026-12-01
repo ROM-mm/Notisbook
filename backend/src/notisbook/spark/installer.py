@@ -24,6 +24,7 @@ from typing import Any, Literal
 
 from ..catalog.store import ensure_catalog_db
 from ..jobs import Job, JobRegistry
+from ..maintenance.toolenv import find_uv
 from .bundles import (
     S3A_BY_HADOOP,
     Bundle,
@@ -248,7 +249,7 @@ class ManagedInstaller:
         UvNotFound or InstallInProgress before any change; callers check sessions with no await in between.
         """
         entry = self.find(version)
-        uv = shutil.which("uv")
+        uv = find_uv()
         if uv is None:
             raise UvNotFound
         name = self.lock_name(version, entry)
@@ -479,9 +480,9 @@ class SparkInstaller(ManagedInstaller):
     async def _check_prereqs(self, job: Job, version: str) -> tuple[str, str]:
         progress = self._progress("prereqs")
         prereqs = await check_prereqs()
-        uv = shutil.which("uv")
+        uv = find_uv()
         if uv is None:
-            raise InstallError("uv not found; install it with: brew install uv")
+            raise InstallError("uv not found; install it: https://docs.astral.sh/uv/getting-started/installation/")
         java_home = await jdk_for_spark(version)
         if java_home is None:
             wanted = " or ".join(str(m) for m in jdk_candidates(version))

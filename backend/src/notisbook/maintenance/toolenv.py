@@ -4,6 +4,7 @@ Fora de um `uv tool` (checkout de desenvolvimento, `uv run`) o app reporta vers�
 a do checkout; por isso a decisão vem do caminho do interpretador, não da versão.
 """
 
+import os
 import shutil
 import subprocess
 import sys
@@ -25,8 +26,30 @@ class ToolEnv:
     version: str
 
 
+def _executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
 def find_uv() -> str | None:
-    return shutil.which("uv")
+    """Caminho absoluto do `uv`: PATH, depois os destinos do instalador oficial.
+
+    O servidor pode subir sem `~/.local/bin` no PATH (serviço, container, shell não-login), mas é
+    onde o `install.sh` e o instalador do uv o colocam. `UV_INSTALL_DIR` e `XDG_BIN_HOME` só valem
+    se absolutos; um `uv` achado no PATH por caminho relativo (entrada vazia ou `.`) é descartado,
+    para nunca executar algo do cwd do servidor.
+    """
+    on_path = shutil.which("uv")
+    if on_path and Path(on_path).is_absolute():
+        return on_path
+    candidates: list[Path] = []
+    install_dir = os.environ.get("UV_INSTALL_DIR")
+    if install_dir and Path(install_dir).is_absolute():
+        candidates.append(Path(install_dir) / "uv")
+    xdg_bin = os.environ.get("XDG_BIN_HOME")
+    if xdg_bin and Path(xdg_bin).is_absolute():
+        candidates.append(Path(xdg_bin) / "uv")
+    candidates.append(Path.home() / ".local" / "bin" / "uv")
+    return next((str(c) for c in candidates if _executable_file(c)), None)
 
 
 def uv_tool_dir(uv: str) -> Path | None:

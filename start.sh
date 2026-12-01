@@ -112,9 +112,9 @@ if [[ -z "$STORAGE_DIST_DIR" ]]; then
   # Gera o tarball exato do manifesto só se faltar e se o storage ainda não estiver instalado no home; comando de
   # manutenção não baixa nada. O build é best-effort: o backend decide (sobe se instalado; senão nomeia o pacote
   # ausente). Sem tarball a variável não é exportada, preservando o diretório padrão do install.sh (XDG).
-  storage_info="$(uv run --project "$ROOT_DIR/backend" python -I -c 'import json,sys; m=json.load(open(sys.argv[1])); (a,) = m["archs"].values(); print(a["tarball"], a["binary"]["name"] + "-" + m["version"])' \
+  storage_info="$(uv run --project "$ROOT_DIR/backend" python -I -c 'import json,sys; from notisbook.platform_support import host_platform; m=json.load(open(sys.argv[1])); k=host_platform(); a=m["archs"][k]; print(a["tarball"], a["binary"]["name"] + "-" + m["version"], k)' \
     "$ROOT_DIR/backend/src/notisbook/notislake/storage_manifest.json" 2>/dev/null)" || storage_info=""
-  read -r storage_tarball storage_installed_name <<<"$storage_info"
+  read -r storage_tarball storage_installed_name storage_arch <<<"$storage_info"
   storage_home="${NOTISBOOK_HOME:-$HOME/.notisbook}"
   if [[ "$storage_home" == "~" || "$storage_home" == "~/"* ]]; then storage_home="$HOME${storage_home:1}"; fi
   if [[ -n "$storage_tarball" ]]; then
@@ -122,7 +122,7 @@ if [[ -z "$STORAGE_DIST_DIR" ]]; then
       && ! -e "$storage_home/storage/bin/$storage_installed_name" ]]; then
       echo "Notisbook: gerando o pacote do storage ($storage_tarball)…" >&2
       uv run --project "$ROOT_DIR/backend" python "$ROOT_DIR/scripts/build_storage.py" \
-        --out "$DEV_DIST_DIR" --verify-manifest >&2 \
+        --out "$DEV_DIST_DIR" --arch "$storage_arch" --verify-manifest >&2 \
         || echo "Aviso: não foi possível gerar $storage_tarball em $DEV_DIST_DIR; seguindo (o backend usa o storage já instalado, se houver)." >&2
     fi
     if [[ -f "$DEV_DIST_DIR/$storage_tarball" ]]; then STORAGE_DIST_DIR="$DEV_DIST_DIR"; fi

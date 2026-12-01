@@ -168,6 +168,7 @@ export function SparkSettings() {
           onRemoveDuckDB={removeDuckDB}
           onDockerAction={dockerAction}
           onDockerRecreate={(rt) => openDialog(rt, true)}
+          platform={prereqs.data?.platform}
         />
       </div>
       {dialog && dialogRuntime ? (
@@ -175,6 +176,7 @@ export function SparkSettings() {
           runtime={dialogRuntime}
           recreate={dialog.recreate}
           connectionsDir={connectionsDir}
+          platform={prereqs.data?.platform}
           job={jobs.find((j) => j.id === dialog.jobId)}
           onStart={async () => {
             const jobId = await installDocker(dialog.key, dialog.recreate);
