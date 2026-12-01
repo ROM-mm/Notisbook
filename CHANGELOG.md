@@ -7,6 +7,59 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-01
+
+Notisbook now installs on Linux (glibc 2.28 or newer, arm64 and x86_64) from Debian-based and Fedora-based
+distributions, with the same `install.sh` used on macOS.
+
+### Added
+
+- **Linux support.** The installer, the storage package and the DuckDB extensions now cover three platforms:
+  `darwin-arm64`, `linux-arm64` and `linux-x86_64`. On Linux it runs on Debian-based distributions (Ubuntu,
+  Linux Mint, elementary OS, Pop!_OS) and Fedora-based ones (Fedora, Fedora KDE). musl distributions such as Alpine
+  and systems with a glibc older than 2.28 are refused before anything is downloaded.
+- **Storage packages for Linux.** `storage_manifest.json` moves to schema 4 with one entry per platform, so a release
+  ships `notisbook-storage-1.0.7-linux-arm64.tar.gz` and `notisbook-storage-1.0.7-linux-x86_64.tar.gz` (RustFS
+  1.0.7 musl builds) next to the existing `notisbook-storage-1.0.7-darwin-arm64.tar.gz`. The macOS entry is unchanged.
+- **DuckDB extensions for Linux.** `scripts/build_duckdb_extensions.py` downloads the extensions and records their
+  hashes for `linux_amd64` and `linux_arm64`; with `--check` it verifies the pinned hashes, including the existing
+  `osx_arm64` ones.
+- **Host platform in the app.** `/api/system/prereqs` now returns `platform` and `family` (`macos`, `debian`,
+  `fedora` or `generic`), and the Runtimes prerequisites panel shows a "Host" line such as
+  "Debian/Ubuntu · linux-arm64".
+- **JDK discovery on Linux.** Spark runtimes find JDKs under `/usr/lib/jvm` and from the `java` on the `PATH`, so
+  `JAVA_HOME` is optional on Linux and only forces a specific JDK. The scanned folder can be overridden with
+  `NOTISBOOK_JVM_ROOT`.
+
+### Changed
+
+- **Installer checks and hints per distribution.** Before downloading, `install.sh` checks for `curl` (or `wget`),
+  `tar`, `gzip` and `sha256sum` (with a `shasum` fallback). When something is missing it prints the `apt-get` or
+  `dnf` command for the distribution family and never runs `sudo` itself. When no JDK 17 or 21 is found it suggests
+  `openjdk-17-jdk` on Debian-based systems and `java-17-openjdk-devel` on Fedora-based ones.
+- **PATH hint per family.** When `~/.local/bin` is not on the `PATH`, the installer prints the `export` line and, on
+  Debian-based systems, tells you to add it to `~/.bashrc` or `~/.zshrc`. On Fedora-based systems no extra note is
+  printed, since their default shell setup already adds `~/.local/bin`.
+- **Prerequisite hints per platform.** The Runtimes panel shows `brew` hints on macOS and `apt-get`/`dnf` hints on
+  Linux, and recommends JDK 17 on Linux for both Spark 3.x and 4.x.
+- **AWS Glue runtime is macOS-only.** The AWS Glue 6.0 (Docker) runtime depends on Colima's `host.lima.internal`
+  and is now refused outside macOS on Apple silicon; on Linux the install dialog says so instead of asking you to
+  start Colima or Docker Desktop.
+- **Release wheel gate.** `scripts/build_release.py` now also requires wheels for `aarch64-manylinux_2_28` and
+  `x86_64-manylinux_2_28`, next to `aarch64-apple-darwin`.
+- **Documentation.** `README.md`, `CONTRIBUTING.md`, `SECURITY.md` and `CODE_OF_CONDUCT.md` describe the Linux
+  support, and `SECURITY.md` now names RustFS as the local storage.
+
+### Fixed
+
+- **`uv` outside the `PATH`.** A server started without `~/.local/bin` on the `PATH` (a service, a container or a
+  non-login shell) could not find the `uv` installed by `install.sh`. Notisbook now also looks in `UV_INSTALL_DIR`,
+  `XDG_BIN_HOME` and `~/.local/bin` and always uses an absolute path.
+- **JDK scan in `/usr/lib/jvm`.** Symlink loops under `/usr/lib/jvm` are now ignored during the scan.
+- **Installer PATH check.** The PATH warning now checks the user's original `PATH`, not the one the installer
+  extends to find `uv`, and the `uv tool update-shell` suggestion uses the absolute path to `uv`. An empty
+  `JAVA_HOME` no longer makes the JDK hint test `/bin/java`.
+
 ## [0.17.1] - 2026-11-30
 
 The README is now in English, and the generated architecture documentation stays local.
