@@ -250,7 +250,7 @@ class DuckDBInstaller(ManagedInstaller):
             key = self._platform(manifest)
             uv = shutil.which("uv")
             if uv is None:
-                raise InstallError("uv not found; install it with: brew install uv")
+                raise InstallError("uv not found; install it: https://docs.astral.sh/uv/getting-started/installation/")
             await job.emit("prereqs", f"uv {uv}; DuckDB {manifest.duckdb_version} on {key}", self._progress("prereqs"))
             await self._cmd(job, "python", [uv, "python", "install", PYTHON_VERSION])
             env_dir = self.base_dir / ENVS_DIR / f"{ENV_PREFIX}{manifest.duckdb_version}-{uuid.uuid4().hex[:8]}"

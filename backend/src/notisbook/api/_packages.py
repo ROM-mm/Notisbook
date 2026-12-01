@@ -170,7 +170,7 @@ def start_packages(
     except VersionNotFound as exc:
         raise HTTPException(404, f"{installer.label} {version} is not installed") from exc
     except UvNotFound as exc:
-        raise HTTPException(503, "uv not found; install it with: brew install uv") from exc
+        raise HTTPException(503, "uv not found; install it: https://docs.astral.sh/uv/getting-started/installation/") from exc
     return {"job_id": job.id}
 
 
@@ -182,7 +182,7 @@ async def list_packages(installer: ManagedEnv, version: str) -> dict[str, Any]:
         raise HTTPException(404, f"{installer.label} {version} is not installed") from exc
     uv = shutil.which("uv")
     if uv is None:
-        raise HTTPException(503, "uv not found; install it with: brew install uv")
+        raise HTTPException(503, "uv not found; install it: https://docs.astral.sh/uv/getting-started/installation/")
     try:
         items = await list_installed(uv, entry.env_dir, installer.packages_env())
     except PackagesError as exc:

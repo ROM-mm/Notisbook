@@ -481,7 +481,7 @@ class SparkInstaller(ManagedInstaller):
         prereqs = await check_prereqs()
         uv = shutil.which("uv")
         if uv is None:
-            raise InstallError("uv not found; install it with: brew install uv")
+            raise InstallError("uv not found; install it: https://docs.astral.sh/uv/getting-started/installation/")
         java_home = await jdk_for_spark(version)
         if java_home is None:
             wanted = " or ".join(str(m) for m in jdk_candidates(version))
