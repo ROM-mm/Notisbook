@@ -291,7 +291,9 @@ dist_dir() {
   echo "$data_home/notisbook/notislake"
 }
 
+# Never edits the shell profile: it only tells the user how to reach the binary, per family.
 warn_path() {
+  family="${1:-generic}"
   bindir="$(uv_bin_dir)"
   path_missing=0
   case ":${user_path:-$PATH}:" in
@@ -299,10 +301,24 @@ warn_path() {
   esac
   path_missing=1
   say ""
-  say "$bindir is not in your PATH. Add it to your shell profile, for example:"
-  say "  export PATH=\"$bindir:\$PATH\""
-  # Absolute path: the user's PATH may lack uv when ensure_uv installed it here.
-  say "or run: $(command -v uv || echo uv) tool update-shell"
+  case "$family" in
+    fedora)
+      say "$bindir is not in this terminal's PATH. Open a new terminal to use notisbook, or run now:"
+      say "  export PATH=\"$bindir:\$PATH\""
+      ;;
+    debian)
+      # Debian's ~/.profile adds ~/.local/bin only at login, and only if the folder already existed.
+      say "$bindir is not in this terminal's PATH. Run now:"
+      say "  export PATH=\"$bindir:\$PATH\""
+      say "New logins pick it up from ~/.profile; on a desktop session, log out and back in."
+      ;;
+    *)
+      say "$bindir is not in your PATH. Add it to your shell profile, for example:"
+      say "  export PATH=\"$bindir:\$PATH\""
+      # Absolute path: the user's PATH may lack uv when ensure_uv installed it here.
+      say "or run: $(command -v uv || echo uv) tool update-shell"
+      ;;
+  esac
 }
 
 warn_brew() {
@@ -460,7 +476,7 @@ do_install() {
   "$bin" --runtimes-summary </dev/null || warn "could not list the installed runtimes"
   [ -z "$runtimes_note" ] || say "  $runtimes_note"
   [ -z "$brew_note" ] || warn "$brew_note"
-  warn_path
+  warn_path "$family"
   hint_java "$family"
   say ""
   if [ "$path_missing" = "1" ]; then
