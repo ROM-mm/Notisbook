@@ -281,9 +281,11 @@ dist_dir() {
 
 warn_path() {
   bindir="$(uv_bin_dir)"
-  case ":$PATH:" in
+  path_missing=0
+  case ":${user_path:-$PATH}:" in
     *":$bindir:"*) return 0 ;;
   esac
+  path_missing=1
   say ""
   say "$bindir is not in your PATH. Add it to your shell profile, for example:"
   say "  export PATH=\"$bindir:\$PATH\""
@@ -328,6 +330,8 @@ do_uninstall() {
 }
 
 do_install() {
+  # The user's PATH before ensure_uv prepends the uv directory; warn_path checks this one.
+  user_path="$PATH"
   need uname
   need awk
   platform="$(detect_platform)"
@@ -446,7 +450,11 @@ do_install() {
   warn_path
   hint_java "$family"
   say ""
-  say "To start: notisbook"
+  if [ "$path_missing" = "1" ]; then
+    say "To start: notisbook (after updating PATH, or run: $bin)"
+  else
+    say "To start: notisbook"
+  fi
 }
 
 main() {
