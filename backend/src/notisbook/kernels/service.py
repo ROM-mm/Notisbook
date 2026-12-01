@@ -32,7 +32,7 @@ from ..runtimes.docker import catalog as docker_catalog
 from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_spec
 from ..runtimes.docker import launch as docker_launch
-from ..runtimes.docker.engine import Engine, env_for, use_engine
+from ..runtimes.docker.engine import HOST_NET_HINT, Engine, env_for, use_engine
 from ..runtimes.docker.service import (
     DOCKER_DOWN_MESSAGE,
     ENGINE_UNSUPPORTED_MESSAGE,
@@ -122,6 +122,10 @@ TRUNCATION_NOTICE = "\n[output truncated: 1 MB limit per cell reached]\n"
 DOCKER_KERNEL_PREFIX = "notisbook-docker-"
 # Limites do ramo Docker: o encerramento do app e o fechamento de sessão não podem ficar presos no CLI.
 DOCKER_KILL_WAIT = 10.0
+START_TIMEOUT_MESSAGE = (
+    "O kernel Docker não respondeu ao iniciar. No Docker Desktop, ative Settings › Resources › Network › "
+    "Enable host networking (4.34+), clique em Apply and restart e tente de novo."
+)
 DOCKER_SWEEP_WAIT = 25.0
 DOCKER_STOP_WAIT = 25.0
 DOCKER_STOP_SKIPPED = (
@@ -295,6 +299,8 @@ class KernelSession:
     # Engine fixada durante a sessão (o kernel e o reaper falam com ela) e a liberação dessa fixação, chamada uma vez no close.
     docker_engine: Engine | None = None
     docker_unpin: Callable[[], None] | None = None
+    # Sonda bloqueante de host networking (Desktop), sem cache; usada só para explicar um timeout de início.
+    docker_host_net: Callable[[], str] | None = None
     # Token de runtime da sessão Docker ou DuckDB: emitido na criação, trocado no restart, revogado no close.
     runtime_tokens: RuntimeTokens | None = None
     runtime_grant: RuntimeGrant | None = None
@@ -431,6 +437,7 @@ class KernelSession:
         try:
             await client.wait_for_ready(timeout=READY_TIMEOUT)
         except RuntimeError:
+            await self._explain_docker_start_failure()
             await self._mark_dead()
             return
         except Exception:
@@ -440,6 +447,20 @@ class KernelSession:
         await self._install_display(client)
         if self.state in ("starting", "restarting") and not self.closing:
             await self.set_state("idle")
+
+    async def _explain_docker_start_failure(self) -> None:
+        """Kernel Docker sob Desktop que não respondeu: acrescenta a dica de host networking, salvo se a sonda a descarta."""
+        probe = self.docker_host_net
+        if probe is None or self.closing:
+            return
+        try:
+            status = await asyncio.wait_for(asyncio.to_thread(probe), DOCKER_KILL_WAIT)
+        except (TimeoutError, OSError):
+            status = "unknown"
+        if status == "ok":
+            return
+        log.warning("docker kernel of session %s did not become ready (host networking: %s)", self.session_id, status)
+        await self.emit(ErrorEvent(code="kernel_start_timeout", message=START_TIMEOUT_MESSAGE))
 
     async def _install_display(self, client: AsyncKernelClient) -> None:
         """Start the readers and install the DataFrame renderer and catalog hook with a silent execute.
@@ -875,6 +896,7 @@ class KernelService:
     def bind_docker(self, docker: DockerRuntimes) -> None:
         """Liga o serviço dos runtimes Docker (criado depois deste, pois recebe `has_session`)."""
         self._docker = docker
+        docker.bind_port(self._port)
 
     def bind_notislake(self, notislake: NotislakeSupervisor | None) -> None:
         """Liga o supervisor do storage; sem ele (testes, uso embutido) `create` não consulta o estado."""
@@ -951,6 +973,7 @@ class KernelService:
         if engine is not None and engine.id == "other":
             raise DockerRuntimeError(409, ENGINE_UNSUPPORTED_MESSAGE)
         if engine is None or not await asyncio.to_thread(docker_cli.is_available, env=env_for(engine)):
+            docker.forget_host_net()
             raise DockerRuntimeError(503, DOCKER_DOWN_MESSAGE)
         with use_engine(engine):
             installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
@@ -962,8 +985,20 @@ class KernelService:
                     await asyncio.to_thread(docker_launch.ensure_started, runtime)
                 except (docker_launch.LaunchError, docker_cli.DockerError) as exc:
                     raise DockerRuntimeError(503, f"Não foi possível iniciar o container do runtime Docker: {exc}") from exc
+            if engine.probe_host_net:
+                status = await asyncio.to_thread(docker.host_net_status, runtime, engine)
+                if status == "disabled":
+                    raise DockerRuntimeError(409, HOST_NET_HINT)
             await asyncio.to_thread(self._refresh_docker_spec, runtime, engine)
         return plan, engine
+
+    def _host_net_probe(
+        self, runtime: docker_catalog.DockerRuntime | None, engine: Engine | None
+    ) -> Callable[[], str] | None:
+        docker = self._docker
+        if docker is None or runtime is None or engine is None or not engine.probe_host_net:
+            return None
+        return lambda: docker.host_net_status(runtime, engine, use_cache=False)
 
     def _read_docker_registration(self, runtime: docker_catalog.DockerRuntime) -> dict[str, Any] | None:
         return docker_spec.read_registration(self._home, runtime)
@@ -1294,6 +1329,7 @@ class KernelService:
                 docker_runtime=docker_runtime,
                 docker_tag=docker_launch.tag_for(connection_file) if docker_runtime is not None else "",
                 docker_engine=docker_engine,
+                docker_host_net=self._host_net_probe(docker_runtime, docker_engine),
                 runtime_tokens=self.runtime_tokens if (docker_runtime is not None or is_duckdb) else None,
                 runtime_grant=runtime_grant,
             )

@@ -24,7 +24,14 @@ from ...jobs import Job, JobRegistry
 from ...platform_support import host_platform
 from ...spark.kernelspec import kernels_dir, legacy_kernels_dir
 from . import catalog, cli, kernelspec, launch
-from .engine import Engine, EngineResolver, env_for, use_engine
+from .engine import (
+    HOST_NET_HINT,
+    Engine,
+    EngineResolver,
+    HostNetProbe,
+    env_for,
+    use_engine,
+)
 
 log = logging.getLogger(__name__)
 
@@ -402,6 +409,23 @@ class DockerRuntimes:
         # kernel name -> (job id, kind); stop/restart/remove não têm job (id vazio).
         self._active: dict[str, tuple[str, str]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._host_net = HostNetProbe()
+        self._port: int | None = None
+
+    def bind_port(self, port: int) -> None:
+        """Porta do backend, alvo da sonda de host networking."""
+        self._port = port
+
+    def host_net_status(
+        self, runtime: catalog.DockerRuntime, engine: Engine, *, use_cache: bool = True
+    ) -> str:
+        """`ok`, `disabled` ou `unknown` (sem porta, engine sem sonda ou sonda inconclusiva). Bloqueante."""
+        if self._port is None:
+            return "unknown"
+        return self._host_net.check(engine, runtime.container, self._port, use_cache=use_cache)
+
+    def forget_host_net(self) -> None:
+        self._host_net.invalidate()
 
     @property
     def engines(self) -> EngineResolver:
@@ -504,6 +528,7 @@ class DockerRuntimes:
             "versions": saved.get("versions") or {},
         }
         if engine is None or not available:
+            self._host_net.invalidate()
             return state
         with use_engine(engine):
             try:
@@ -524,6 +549,10 @@ class DockerRuntimes:
             else {"status": info.status, "running": info.running, "owned": info.owned_by(runtime)}
         )
         state["mounts"] = await self._mounts_state(info, connections_dir, engine)
+        if engine.probe_host_net and info is not None and info.running and state["engine"] is not None:
+            # Só com o container rodando (a sonda não cria nada); com cache positivo não executa nada, o negativo sonda a cada GET (≤ ~2 s).
+            status = await asyncio.to_thread(self.host_net_status, runtime, engine)
+            state["engine"]["host_networking"] = status
         return state
 
     async def _mounts_state(
@@ -583,7 +612,7 @@ class DockerRuntimes:
             with self._engines.pinned(), use_engine(engine):
                 await self._phase_image(job, runtime)
                 await self._phase_container(job, runtime, plan, recreate, engine)
-                checks = await self._phase_validate(job, runtime)
+                checks = await self._phase_validate(job, runtime, engine)
                 await self._phase_kernelspec(job, runtime, checks, engine)
             await job.finish("succeeded")
         except asyncio.CancelledError:
@@ -716,8 +745,13 @@ class DockerRuntimes:
             tail = cli.redact_home((result.stderr.strip().splitlines() or [""])[-1])[:300]
             raise InstallError(f"Não foi possível {action}" + (f": {tail}" if tail else ""))
 
-    async def _phase_validate(self, job: Job, runtime: catalog.DockerRuntime) -> dict[str, Any]:
+    async def _phase_validate(self, job: Job, runtime: catalog.DockerRuntime, engine: Engine) -> dict[str, Any]:
         await self._emit(job, "validate", "Validando o runtime dentro do container (Spark, Glue e kernel)")
+        if engine.probe_host_net:
+            # Sem cache: a instalação confirma a rede host de agora, antes de gravar o kernelspec.
+            status = await asyncio.to_thread(self.host_net_status, runtime, engine, use_cache=False)
+            if status == "disabled":
+                raise InstallError(HOST_NET_HINT)
         script = (runtime.context_dir / VALIDATE_SCRIPT).read_text(encoding="utf-8")
         result = await asyncio.to_thread(
             lambda: cli.run(["exec", "-i", runtime.container, "python3", "-"], input_text=script, timeout=VALIDATE_TIMEOUT_S)

@@ -29,6 +29,25 @@ UNAVAILABLE_HOST = "unix:///var/empty/notisbook-no-docker-engine.sock"
 
 EngineId = Literal["desktop", "colima", "other"]
 EngineSource = Literal["auto", "env", "override"]
+HostNetStatus = Literal["ok", "disabled", "unknown"]
+
+HOST_NET_HINT = (
+    "Docker Desktop sem rede host: ative Settings › Resources › Network › Enable host networking "
+    "(Docker Desktop 4.34+), clique em Apply and restart e tente de novo."
+)
+HOST_NET_EXEC_TIMEOUT_S = 10.0
+_PROBE_UNREACHABLE = 10
+_PROBE_FOREIGN = 11
+# Roda dentro do container: conecta em 127.0.0.1:<porta> (2 s) e confere o marcador `X-Notisbook` do backend.
+_PROBE_CODE = (
+    "import http.client as h,sys\n"
+    "try:\n"
+    " c=h.HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=2);c.request('GET','/api/health')\n"
+    " ok=c.getresponse().getheader('X-Notisbook') is not None\n"
+    "except OSError:\n"
+    f" sys.exit({_PROBE_UNREACHABLE})\n"
+    f"sys.exit(0 if ok else {_PROBE_FOREIGN})\n"
+)
 
 
 class EngineConfigError(ValueError):
@@ -87,6 +106,52 @@ def use_engine(engine: Engine) -> Iterator[None]:
     """Dentro do bloco (e nas threads dele), todo `cli.run/stream` vai para `engine`, não para a resolvida."""
     with cli.env_override(env_for(engine)):
         yield
+
+
+class HostNetProbe:
+    """Sonda de `--network host` do Docker Desktop: o container alcança o 127.0.0.1 do Mac?
+
+    Só o resultado positivo é cacheado, para uma engine por vez; o negativo é sempre refeito.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ok_host: str | None = None
+
+    def cached_ok(self, engine: Engine) -> bool:
+        with self._lock:
+            return self._ok_host == engine.docker_host
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._ok_host = None
+
+    def check(self, engine: Engine, container: str, port: int, *, use_cache: bool = True) -> HostNetStatus:
+        """Bloqueante. `unknown` quando a sonda não conclui (container parado, daemon fora): não é evidência de rede desligada."""
+        if not engine.probe_host_net:
+            return "unknown"
+        if use_cache and self.cached_ok(engine):
+            return "ok"
+        try:
+            result = cli.run(
+                ["exec", container, "python3", "-c", _PROBE_CODE, str(port)],
+                timeout=HOST_NET_EXEC_TIMEOUT_S,
+                env=env_for(engine),
+            )
+        except cli.DockerError as exc:
+            logger.info("Sonda de host networking não concluiu: %s", exc)
+            return "unknown"
+        if result.returncode == 0:
+            with self._lock:
+                self._ok_host = engine.docker_host
+            return "ok"
+        with self._lock:
+            if self._ok_host == engine.docker_host:
+                self._ok_host = None
+        if result.returncode in (_PROBE_UNREACHABLE, _PROBE_FOREIGN):
+            return "disabled"
+        logger.info("Sonda de host networking sem resultado (código %s)", result.returncode)
+        return "unknown"
 
 
 def _probe_os(docker_host: str, base: Mapping[str, str]) -> str | None:
