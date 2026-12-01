@@ -215,15 +215,17 @@ def _stop_owned_containers() -> None:
         if docker_cli.docker_binary() is None:
             print("Notisbook: Docker indisponível; containers dos runtimes não foram verificados.", file=sys.stderr)
             return
-        survey = standalone_resolver().survey(deadline)
+        try:
+            survey = standalone_resolver().survey(deadline)
+        except (docker_cli.DockerError, OSError) as exc:
+            print(f"Notisbook: containers dos runtimes não foram parados ({exc}).", file=sys.stderr)
+            return
         for label in survey.stopped:
             print(f"Notisbook: {label} não está em execução; containers dos runtimes nele não foram verificados.", file=sys.stderr)
         for engine in survey.reachable:
             with use_engine(engine):
                 if not _stop_owned_in_engine(engine.label, deadline, default_home()):
                     return
-    except (docker_cli.DockerError, OSError) as exc:
-        print(f"Notisbook: containers dos runtimes não foram parados ({exc}).", file=sys.stderr)
     finally:
         signal.signal(signal.SIGINT, previous)
 
@@ -235,14 +237,18 @@ def _stop_owned_in_engine(label: str, deadline: float, home: Path) -> bool:
         if remaining <= 1:
             print("Notisbook: prazo esgotado; verifique os containers dos runtimes Docker.", file=sys.stderr)
             return False
-        info = inspect_container(runtime)
-        if info is None or not info.running or not info.owned_by(runtime) or not mounted_from(info, home):
+        try:
+            info = inspect_container(runtime)
+            if info is None or not info.running or not info.owned_by(runtime) or not mounted_from(info, home):
+                continue
+            print(f"Notisbook: parando container {runtime.container} ({label})…", file=sys.stderr, flush=True)
+            result = docker_cli.run(
+                ["stop", "-t", str(FALLBACK_STOP_GRACE_S), runtime.container],
+                timeout=max(1.0, deadline - time.monotonic()),
+            )
+        except (docker_cli.DockerError, OSError) as exc:
+            print(f"Notisbook: não foi possível verificar/parar o container {runtime.container} ({label}): {exc}.", file=sys.stderr)
             continue
-        print(f"Notisbook: parando container {runtime.container} ({label})…", file=sys.stderr, flush=True)
-        result = docker_cli.run(
-            ["stop", "-t", str(FALLBACK_STOP_GRACE_S), runtime.container],
-            timeout=max(1.0, deadline - time.monotonic()),
-        )
         if result.returncode != 0:
             print(f"Notisbook: não foi possível parar o container {runtime.container} ({label}).", file=sys.stderr)
     return True

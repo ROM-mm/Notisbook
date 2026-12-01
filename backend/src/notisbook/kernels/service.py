@@ -1124,13 +1124,22 @@ class KernelService:
             info = await asyncio.to_thread(inspect_container, runtime)
         except docker_cli.DockerError as exc:
             raise DockerRuntimeError(503, "Docker não respondeu ao consultar o container do runtime") from exc
-        if info is None and installed_engine not in (None, "unknown", engine.id):
-            # Nunca `docker start` às cegas: o container instalado vive em outra engine.
-            raise DockerRuntimeError(
-                409,
-                f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id}: "
-                "instale ou recrie o runtime aqui (Settings › Runtimes)",
-            )
+        if installed_engine not in (None, "unknown", engine.id):
+            if info is None:
+                # Nunca `docker start` às cegas: o container instalado vive em outra engine.
+                raise DockerRuntimeError(
+                    409,
+                    f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id}: "
+                    "instale ou recrie o runtime aqui (Settings › Runtimes)",
+                )
+            if not (info.owned_by(runtime) and mounted_from(info, self._home)):
+                raise DockerRuntimeError(
+                    409,
+                    f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id} e o container "
+                    f"{runtime.container} nela não é deste Notisbook/pasta de dados: "
+                    "instale ou recrie o runtime aqui (Settings › Runtimes)",
+                )
+            # Container nosso desta pasta na engine atual: `_refresh_docker_spec` regrava o kernelspec com ela.
         if info is None and installed_engine == "unknown":
             # Kernelspec anterior ao campo `engine`: o container pode estar na outra engine (ex.: Colima).
             found = await asyncio.to_thread(self._find_elsewhere, runtime, engine)
@@ -1183,14 +1192,12 @@ class KernelService:
         return plan
 
     def _refresh_docker_spec(self, runtime: docker_catalog.DockerRuntime, engine: Engine) -> None:
-        """Regrava o kernelspec se o `argv[0]` não for o Python deste app (ex.: venv recriada) ou se ele não registra a engine."""
+        """Regrava o kernelspec se o `argv[0]` não for o Python deste app (ex.: venv recriada) ou se ele não registra a engine atual."""
         spec = self._specs.get_kernel_spec(runtime.kernel_name)
         installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
-        if not spec.argv or spec.argv[0] != sys.executable or installed in (None, "unknown"):
-            # O container existe nesta engine (checado antes); spec sem o campo passa a registrá-la.
-            docker_spec.write_kernelspec(
-                self._home, runtime, engine=engine.id if installed in (None, "unknown") else installed
-            )
+        if not spec.argv or spec.argv[0] != sys.executable or installed != engine.id:
+            # O container nosso existe nesta engine (checado antes); o spec passa a registrá-la (campo ausente ou divergente).
+            docker_spec.write_kernelspec(self._home, runtime, engine=engine.id)
 
     def _ensure_log4j2(self, spec: Any) -> None:
         """Keep the log4j2 config of a Notisbook-managed Spark env current; never blocks the start."""
