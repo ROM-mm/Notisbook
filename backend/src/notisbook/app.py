@@ -1,6 +1,7 @@
 """FastAPI application factory."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
@@ -13,11 +14,15 @@ from .kernels.service import KernelService
 from .notebooks.store import NotebookStore
 from .notislake.supervisor import NotislakeSupervisor
 from .preferences import protected_paths
+from .runtimes.docker import cli as docker_cli
+from .runtimes.docker.engine import EngineConfigError, EngineResolver, env_for
 from .runtimes.docker.service import DockerRuntimes
 from .runtimes.duckdb.installer import DuckDBInstaller
 from .spark.catalog import CatalogService
 from .spark.installer import SparkInstaller
 from .static import mount_frontend
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -66,11 +71,24 @@ def create_app(
     )
     app.state.duckdb = DuckDBInstaller(settings.home, app.state.jobs, kernels.has_session, pypi_url=settings.pypi_url)
     app.state.catalog = CatalogService(settings.pypi_url)
+    try:
+        resolver = EngineResolver()
+    except EngineConfigError as exc:
+        logger.warning("Engine Docker desativada (o resto do app sobe): %s", exc)
+        resolver = EngineResolver(config_error=str(exc))
+    app.state.docker_engine = resolver
+    docker_cli.set_env_provider(lambda: env_for(resolver.resolve()))
+    engine = resolver.resolve()
+    if engine is None:
+        logger.info("Engine Docker: nenhuma disponível")
+    else:
+        logger.info("Engine Docker: %s (%s, origem %s)", engine.label, engine.id, engine.source)
     app.state.docker = DockerRuntimes(
         settings.home,
         app.state.jobs,
         lambda: app.state.store.root,
         kernels.has_session,
+        engines=resolver,
     )
     kernels.bind_docker(app.state.docker)
     kernels.bind_notislake(notislake)

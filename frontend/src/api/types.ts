@@ -210,7 +210,22 @@ export interface DockerMounts {
   stale: boolean;
   missing: string[];
   extra: string[];
+  /** Aliases `--add-host` que a engine exige e o container não tem (também marca `stale`: pede Recriar). */
+  missing_hosts?: string[];
   error: string | null;
+}
+
+/** Engine Docker resolvida pelo backend; `other` é detectada mas não suportada pelo Glue. */
+export type DockerEngineId = "desktop" | "colima" | "other";
+
+export interface DockerEngine {
+  id: DockerEngineId;
+  /** Nome para a UI (ex.: "Docker Desktop", "Colima"). */
+  label: string;
+  /** auto = detecção; env = DOCKER_HOST/DOCKER_CONTEXT explícitos; override = NOTISBOOK_DOCKER_ENGINE. */
+  source: "auto" | "env" | "override";
+  /** Rede host do Docker Desktop: `unknown` sem sonda concluída; `n/a` onde não se aplica (Colima). */
+  host_networking: "ok" | "disabled" | "unknown" | "n/a";
 }
 
 export interface DockerContainer {
@@ -231,6 +246,12 @@ export interface DockerRuntime {
   container_name: string;
   dockerfile: DockerfileInfo;
   available: boolean;
+  /** Engine atual; null sem engine Docker disponível (ausente em backends antigos). */
+  engine?: DockerEngine | null;
+  /** `NOTISBOOK_DOCKER_ENGINE` inválido (com `engine` null e `available` false); null com configuração válida. Ausente em backends antigos. */
+  engine_error?: string | null;
+  /** Engine onde o runtime foi instalado; `unknown` em kernelspec antigo; null se não instalado. */
+  installed_engine?: DockerEngineId | "unknown" | null;
   installed: boolean;
   busy: boolean;
   job: { id: string; kind: "install" | "recreate" } | null;
@@ -243,9 +264,12 @@ export interface DockerRuntime {
 
 export interface DockerRuntimes {
   available: boolean;
+  /** Mesmo `engine_error` dos runtimes, no topo da resposta (preferido). Ausente em backends antigos. */
+  engine_error?: string | null;
   runtimes: DockerRuntime[];
 }
 
+/** Details de um runtime; herda `engine_error` (no topo do objeto) de `DockerRuntime`. */
 export interface DockerRuntimeDetails extends DockerRuntime {
   python: string | null;
   packages: PackageItem[];

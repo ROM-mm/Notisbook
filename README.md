@@ -46,8 +46,10 @@ Data and analytics engineers who want a local lakehouse for development, on one 
 |---|---|---|
 | Command-line tools | `curl`, `tar`, `gzip`, `shasum` (already in macOS) | `curl`, `tar`, `gzip`, `sha256sum` (the installer also accepts `wget`, but `notisbook update` needs `/usr/bin/curl`) |
 | Spark runtimes | JDK 17 (Spark 3.x) or JDK 21/17 (Spark 4.x) | Same JDKs, found through `JAVA_HOME` or under `/usr/lib/jvm` |
-| AWS Glue runtime | Docker running on Colima | Not available |
+| AWS Glue runtime | Docker running on Colima, or Docker Desktop 4.34+ with host networking enabled (see below) | Not available |
 | DuckDB runtime | Nothing else | Nothing else |
+
+**AWS Glue on Docker Desktop:** the Glue container runs with `--network host`, so Docker Desktop must have host networking turned on. Open **Settings › Resources › Network**, enable **Enable host networking** (Docker Desktop 4.34 or newer), then click **Apply and restart**. Without it, the Glue kernel does not become ready and Notisbook shows this same hint.
 
 The installer never runs a package manager or `sudo`. When a tool is missing it stops and prints the command for your distribution, for example:
 
