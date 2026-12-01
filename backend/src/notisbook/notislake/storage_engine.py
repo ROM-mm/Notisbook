@@ -1,9 +1,10 @@
 """Perfil único do motor de storage local.
 
-Os fatos do motor (binário, URLs upstream, variáveis de ambiente, console) vivem no bloco `engine`
+Os fatos do motor (binário, variáveis de ambiente, console) vivem no bloco `engine`
 de `storage_manifest.json`; este módulo só define o tipo e monta `PROFILE` a partir dele.
-Trocar de motor é editar o bloco `engine` e regenerar o pacote com `scripts/build_storage.py`,
-que preserva o bloco. O restante do código fala só em "storage".
+O ZIP upstream (URL e sha256) fica em cada `archs.<plataforma>`. Trocar de motor é editar o bloco
+`engine` e regenerar o pacote com `scripts/build_storage.py`, que preserva o bloco. O restante do
+código fala só em "storage".
 Versão fixa: o motor não suporta rollback e só certifica upgrade de versões adjacentes,
 então cada atualização é tratada como migração.
 """
@@ -19,12 +20,10 @@ MANIFEST_PATH = Path(__file__).with_name("storage_manifest.json")
 
 @dataclass(frozen=True)
 class EngineProfile:
-    """Fatos do motor: distribuição (`upstream_*`) e execução (argv, env, prontidão, console)."""
+    """Fatos do motor: origem (`upstream_source_url`) e execução (argv, env, prontidão, console)."""
 
     version: str
     binary_name: str
-    upstream_zip_url: str
-    upstream_zip_sha256: str
     upstream_source_url: str
     health_path: str
     # Variáveis do motor que o ambiente do operador não pode injetar no processo filho.

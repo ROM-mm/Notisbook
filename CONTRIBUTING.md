@@ -5,12 +5,16 @@ branches and commits, and how the review process works all the way to a publishe
 
 ## Prerequisites
 
-- Mac with **Apple silicon** (arm64). Since version 0.9.0, Notisbook does not support Intel Macs.
+- One of the supported platforms: **macOS on Apple silicon** (arm64; Intel Macs are not supported) or **Linux with
+  glibc 2.28+** on arm64/x86_64, from a Debian-based (Ubuntu, Linux Mint, elementary OS, Pop!_OS…) or Fedora-based
+  (Fedora, Fedora KDE…) distribution. musl-based distributions such as Alpine are not supported.
 - [Git](https://git-scm.com/) and a GitHub account.
 - [`uv`](https://docs.astral.sh/uv/) for the backend (Python 3.12, as set in `backend/.python-version`).
 - [Node.js](https://nodejs.org/) and `npm` for the frontend.
 - Optional, only for working with Spark runtimes: JDK 17 (Spark 3.x) or JDK 21/17 (Spark 4.x).
-- Optional, only for the AWS Glue runtime: Docker (for example, via Colima). See the details in the [README](README.md#requirements).
+  On Linux, Notisbook uses `JAVA_HOME` when it points to a valid JDK, otherwise the JDKs installed under `/usr/lib/jvm`.
+- Optional, only for the AWS Glue runtime (macOS only): Docker running on Colima. On Linux this runtime is not
+  available. See the details in the [README](README.md#requirements).
 
 ## How to contribute
 
@@ -168,3 +172,13 @@ See [SECURITY.md](SECURITY.md) for the full security policy.
 
 Notisbook is distributed under the [Apache-2.0](LICENSE) license. By submitting a contribution, you agree that it
 will be licensed under the same terms.
+
+---
+
+**Author:** Romerito Morais
+
+**Version:** 20261201084513
+
+**Date:** 2026-12-01 08:45:13
+
+**SKILL:** Document

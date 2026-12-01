@@ -6,7 +6,29 @@
         "sha256": "05646b53bc37cc8d0c418158859cfd42a12cfbc2f2bf0588edc1612c506094ef"
       },
       "sha256": "7f9547e66a4b3f33030956b74f581da614a63bbed53d6943935cef4add4dd0bb",
-      "tarball": "notisbook-storage-1.0.7-darwin-arm64.tar.gz"
+      "tarball": "notisbook-storage-1.0.7-darwin-arm64.tar.gz",
+      "upstream_zip_sha256": "4b8c7cf06c9b1c640bf48efdb92f0ab6857cac2836f591f3642c81d2d2f0813f",
+      "upstream_zip_url": "https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-macos-aarch64-v1.0.7.zip"
+    },
+    "linux-arm64": {
+      "binary": {
+        "name": "rustfs",
+        "sha256": "554839c3d963eb44a7c20390d859dabcdae3659a3aa6bf3881a833dfdc96e7a7"
+      },
+      "sha256": "2e1bf938623934b33e355cb0117152a4abf4e20dc59dc617276727638587c82d",
+      "tarball": "notisbook-storage-1.0.7-linux-arm64.tar.gz",
+      "upstream_zip_sha256": "e2c6d45105dd05df2f35547fbebfacf40dfba6ec4f8c31b86e30934faea79e76",
+      "upstream_zip_url": "https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-linux-aarch64-musl-v1.0.7.zip"
+    },
+    "linux-x86_64": {
+      "binary": {
+        "name": "rustfs",
+        "sha256": "8943cca5bea1735dc924b52b3cdb5f4f62499dba092f0b74f43e80f5c395fba3"
+      },
+      "sha256": "41906ed9947527571ab71ccd922baf54095e55d27c916c300408a6493f96e68a",
+      "tarball": "notisbook-storage-1.0.7-linux-x86_64.tar.gz",
+      "upstream_zip_sha256": "c90a40ba8cdc1468c71029a4d65fdd13449720183d3a8e00bc61ab09fcd448a5",
+      "upstream_zip_url": "https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-linux-x86_64-musl-v1.0.7.zip"
     }
   },
   "engine": {
@@ -19,12 +41,10 @@
     "health_path": "/health/ready",
     "secret_key_env": "RUSTFS_SECRET_KEY",
     "upstream_source_url": "https://github.com/rustfs/rustfs/tree/1.0.7",
-    "upstream_zip_sha256": "4b8c7cf06c9b1c640bf48efdb92f0ab6857cac2836f591f3642c81d2d2f0813f",
-    "upstream_zip_url": "https://github.com/rustfs/rustfs/releases/download/1.0.7/rustfs-macos-aarch64-v1.0.7.zip",
     "version_args": [
       "--version"
     ]
   },
-  "schema": 3,
+  "schema": 4,
   "version": "1.0.7"
 }

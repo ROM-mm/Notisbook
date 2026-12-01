@@ -1,5 +1,5 @@
 #!/bin/sh
-# Notisbook installer (macOS, Apple silicon).
+# Notisbook installer (macOS Apple silicon and Linux glibc, arm64/x86_64).
 #
 #   curl -LsSf https://github.com/ROM-mm/Notisbook/releases/latest/download/install.sh | sh
 #
@@ -18,6 +18,7 @@ set -eu
 REPO="ROM-mm/Notisbook"
 UV_PINNED_VERSION="0.10.8"
 UV_MIN_VERSION="0.8.4"
+GLIBC_MIN_VERSION="2.28"
 PYTHON_VERSION="3.12"
 
 say() { printf '%s\n' "$*"; }
@@ -30,7 +31,7 @@ need() { command -v "$1" >/dev/null 2>&1 || err "needs \`$1\`; install it and re
 
 usage() {
   cat <<'EOF'
-Notisbook installer (macOS, Apple silicon).
+Notisbook installer (macOS (Apple silicon) and Linux (glibc, arm64/x86_64)).
 
   curl -LsSf https://github.com/ROM-mm/Notisbook/releases/latest/download/install.sh | sh
 
@@ -61,6 +62,17 @@ fetch() {
   fi
 }
 
+download_stdout() {
+  # download_stdout <url>: HTTPS body on stdout with curl, or wget when curl is absent.
+  if command -v curl >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -fsSL "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O - "$1"
+  else
+    err "needs curl or wget"
+  fi
+}
+
 latest_version() {
   # Follows the "latest" redirect; falls back to the API. No jq needed.
   url="https://github.com/$REPO/releases/latest"
@@ -82,17 +94,147 @@ latest_version() {
   printf '%s\n' "$tag"
 }
 
-detect_arch() {
-  [ "$(uname -s)" = "Darwin" ] || err "Notisbook supports macOS only"
+# Prints the platform key shared with the backend (platform_support.host_platform):
+# darwin-arm64 | linux-arm64 | linux-x86_64.
+detect_platform() {
+  os="$(uname -s)"
   machine="$(uname -m)"
-  # A shell running under Rosetta reports x86_64 on Apple silicon.
-  if [ "$machine" = "x86_64" ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
-    machine="arm64"
+  case "$os" in
+    Darwin)
+      # A shell running under Rosetta reports x86_64 on Apple silicon.
+      if [ "$machine" = "x86_64" ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+        machine="arm64"
+      fi
+      case "$machine" in
+        arm64 | aarch64) echo "darwin-arm64" ;;
+        x86_64) err "Notisbook supports Apple silicon only (detected x86_64)" ;;
+        *) err "unsupported CPU architecture: $machine" ;;
+      esac
+      ;;
+    Linux)
+      require_glibc
+      case "$machine" in
+        aarch64 | arm64) echo "linux-arm64" ;;
+        x86_64 | amd64) echo "linux-x86_64" ;;
+        *) err "unsupported CPU architecture: $machine (supported: arm64/aarch64 and x86_64 on Linux, arm64 on macOS)" ;;
+      esac
+      ;;
+    *) err "unsupported system: $os (supported: macOS on Apple silicon, Linux glibc on arm64/x86_64)" ;;
+  esac
+}
+
+# `getconf GNU_LIBC_VERSION` only succeeds on glibc (musl rejects the variable), so it is
+# the positive test; `ldd --version` is read just to name musl in the error.
+require_glibc() {
+  glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')" || glibc=""
+  if [ -z "$glibc" ]; then
+    if ldd --version 2>&1 | grep -qi musl; then
+      err "this Linux uses musl (Alpine); Notisbook needs glibc $GLIBC_MIN_VERSION or newer"
+    fi
+    err "could not confirm glibc; Notisbook needs a glibc $GLIBC_MIN_VERSION or newer Linux (musl/Alpine is not supported)"
   fi
-  case "$machine" in
-    arm64 | aarch64) echo "arm64" ;;
-    x86_64) err "Notisbook supports Apple silicon only (detected x86_64)" ;;
-    *) err "unsupported CPU architecture: $machine" ;;
+  uv_version_ok "$glibc" "$GLIBC_MIN_VERSION" ||
+    err "glibc $glibc is too old; Notisbook needs glibc $GLIBC_MIN_VERSION or newer"
+}
+
+# Prints macos | debian | fedora | generic; only used to pick package hints.
+detect_family() {
+  platform="$1"
+  case "$platform" in
+    darwin-*)
+      echo macos
+      return 0
+      ;;
+  esac
+  ids=""
+  if [ -r /etc/os-release ]; then
+    # Subshell: os-release must not leak variables into this script.
+    ids="$( (. /etc/os-release && printf '%s %s' "${ID:-}" "${ID_LIKE:-}") 2>/dev/null)" || ids=""
+  fi
+  for id in $ids; do
+    case "$id" in
+      debian | ubuntu | linuxmint | pop | raspbian) echo debian; return 0 ;;
+    esac
+  done
+  for id in $ids; do
+    case "$id" in
+      fedora | rhel | centos | rocky | almalinux) echo fedora; return 0 ;;
+    esac
+  done
+  echo generic
+}
+
+# Checks the commands the installer needs before any download. Never runs a package
+# manager or sudo: it prints the command for the family and exits.
+check_prereqs() {
+  family="$1"
+  missing=""
+  pkgs=""
+  for cmd in tar gzip; do
+    command -v "$cmd" >/dev/null 2>&1 || {
+      missing="$missing $cmd"
+      pkgs="$pkgs $cmd"
+    }
+  done
+  # One downloader is enough (fetch, latest_version and ensure_uv accept curl or wget).
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    missing="$missing curl-or-wget"
+    pkgs="$pkgs curl"
+  fi
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    missing="$missing sha256sum"
+    pkgs="$pkgs coreutils"
+  fi
+  [ -n "$missing" ] || return 0
+  printf 'notisbook install: missing required commands:%s\n' "$missing" >&2
+  case "$family" in
+    debian) printf 'Install them with:\n  sudo apt-get update && sudo apt-get install -y%s ca-certificates\nthen run the installer again.\n' "$pkgs" >&2 ;;
+    fedora) printf 'Install them with:\n  sudo dnf install -y%s\nthen run the installer again.\n' "$pkgs" >&2 ;;
+    *) printf 'Install them with your package manager and run the installer again.\n' >&2 ;;
+  esac
+  exit 1
+}
+
+# Verifies a checksum file in the current directory with whichever tool exists.
+sums_check() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$1"
+  else
+    shasum -a 256 -c "$1"
+  fi
+}
+
+# True when /usr/lib/jvm holds a JDK 17 or 21 (a dir with bin/java and a release file).
+has_system_jdk() {
+  for rel in /usr/lib/jvm/*/release; do
+    [ -f "$rel" ] || continue
+    [ -x "${rel%/release}/bin/java" ] || continue
+    case "$(sed -n 's/^JAVA_VERSION="\([0-9]*\).*/\1/p' "$rel" | head -n 1)" in
+      17|21) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Spark needs a JDK; only a hint on Linux, never blocks the install.
+hint_java() {
+  [ "$1" = "macos" ] && return 0
+  # On Linux the Spark backend uses a valid JAVA_HOME, else the JDKs under /usr/lib/jvm.
+  [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ] && return 0
+  has_system_jdk && return 0
+  say ""
+  if command -v java >/dev/null 2>&1; then
+    say "Note: the Spark runtime needs a JDK 17 or 21. The java in your PATH is not a JDK 17/21"
+    say "  under /usr/lib/jvm and JAVA_HOME is unset or invalid. Install a JDK 17 or 21, or point"
+    say "  JAVA_HOME at one (add it to your shell profile; it must be a JDK, not just a JRE):"
+    say '  export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"'
+    return 0
+  fi
+  say "Note: the Spark runtime needs a JDK 17 or 21, and none was found (no java in PATH, none in /usr/lib/jvm)."
+  case "$1" in
+    debian) say "  Install it with: sudo apt-get install -y openjdk-17-jdk" ;;
+    fedora) say "  Install it with: sudo dnf install -y java-17-openjdk-devel" ;;
+    *) say "  Install a JDK 17 or 21 with your package manager." ;;
   esac
 }
 
@@ -115,10 +257,9 @@ uv_version_ok() {
 
 ensure_uv() {
   if ! command -v uv >/dev/null 2>&1; then
-    need curl
     say "Installing uv $UV_PINNED_VERSION..."
     uv_dir="${HOME:?HOME is not set}/.local/bin"
-    curl --proto '=https' --tlsv1.2 -LsSf "https://astral.sh/uv/$UV_PINNED_VERSION/install.sh" |
+    download_stdout "https://astral.sh/uv/$UV_PINNED_VERSION/install.sh" |
       env UV_NO_MODIFY_PATH=1 UV_INSTALL_DIR="$uv_dir" sh >/dev/null ||
       err "could not install uv $UV_PINNED_VERSION"
     PATH="$uv_dir:$PATH"
@@ -150,15 +291,38 @@ dist_dir() {
   echo "$data_home/notisbook/notislake"
 }
 
+# Never edits the shell profile: it only tells the user how to reach the binary, per family.
 warn_path() {
+  path_family="${1:-generic}"
   bindir="$(uv_bin_dir)"
-  case ":$PATH:" in
+  path_missing=0
+  case ":${user_path:-$PATH}:" in
     *":$bindir:"*) return 0 ;;
   esac
+  path_missing=1
   say ""
-  say "$bindir is not in your PATH. Add it to your shell profile, for example:"
+  # The fedora/debian texts assume the default folder; any other bindir gets the generic advice.
+  [ "$bindir" = "$HOME/.local/bin" ] || path_family=generic
+  case "${SHELL:-}" in
+    */bash | bash) rc_file="~/.bashrc" ;;
+    */zsh | zsh) rc_file="~/.zshrc" ;;
+    *) rc_file="your shell profile (e.g. ~/.bashrc or ~/.zshrc)" ;;
+  esac
+  say "$bindir is not in this terminal's PATH. To use notisbook now, run:"
   say "  export PATH=\"$bindir:\$PATH\""
-  say "or run: uv tool update-shell"
+  say "To make it permanent, add that line to $rc_file."
+  case "$path_family" in
+    # Explicit empty branch: without it fedora would fall into *) and get the update-shell hint.
+    fedora) ;;
+    debian)
+      # Debian's ~/.profile adds ~/.local/bin only at login, and only if the folder already existed.
+      say "On Debian/Ubuntu, new logins also pick it up from ~/.profile (on a desktop, log out and back in)."
+      ;;
+    *)
+      # Absolute path: the user's PATH may lack uv when ensure_uv installed it here.
+      say "Or run: $(command -v uv || echo uv) tool update-shell"
+      ;;
+  esac
 }
 
 warn_brew() {
@@ -199,10 +363,13 @@ do_uninstall() {
 }
 
 do_install() {
+  # The user's PATH before ensure_uv prepends the uv directory; warn_path checks this one.
+  user_path="$PATH"
   need uname
   need awk
-  need shasum
-  arch="$(detect_arch)"
+  platform="$(detect_platform)"
+  family="$(detect_family "$platform")"
+  check_prereqs "$family"
   ensure_uv
 
   tmp="$(mktemp -d 2>/dev/null || mktemp -d -t notisbook)"
@@ -232,8 +399,8 @@ do_install() {
 
   wheel="notisbook-$version-py3-none-any.whl"
   constraints="constraints-$version.txt"
-  storage="$(sums_names "^notisbook-storage-.*-darwin-$arch\\.tar\\.gz\$" "$tmp/SHA256SUMS" | head -n 1)"
-  [ -n "$storage" ] || err "SHA256SUMS lists no storage package for darwin-$arch"
+  storage="$(sums_names "^notisbook-storage-.*-$platform\\.tar\\.gz\$" "$tmp/SHA256SUMS" | head -n 1)"
+  [ -n "$storage" ] || err "SHA256SUMS lists no storage package for $platform"
 
   : >"$tmp/SHA256SUMS.selected"
   for name in "$wheel" "$constraints" "$storage"; do
@@ -241,7 +408,7 @@ do_install() {
     grep -q "[ *]$name\$" "$tmp/SHA256SUMS.selected" || err "$name is not listed in SHA256SUMS"
     fetch "$name" "$tmp/$name" || err "cannot get $name"
   done
-  (cd "$tmp" && shasum -a 256 -c SHA256SUMS.selected >/dev/null 2>&1) ||
+  (cd "$tmp" && sums_check SHA256SUMS.selected >/dev/null 2>&1) ||
     err "checksum mismatch; the download is corrupt or was tampered with. Nothing was installed."
 
   warn_brew
@@ -313,9 +480,14 @@ do_install() {
   "$bin" --runtimes-summary </dev/null || warn "could not list the installed runtimes"
   [ -z "$runtimes_note" ] || say "  $runtimes_note"
   [ -z "$brew_note" ] || warn "$brew_note"
-  warn_path
+  warn_path "$family"
+  hint_java "$family"
   say ""
-  say "To start: notisbook"
+  if [ "$path_missing" = "1" ]; then
+    say "To start: notisbook (after updating PATH, or run: $bin)"
+  else
+    say "To start: notisbook"
+  fi
 }
 
 main() {
