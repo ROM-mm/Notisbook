@@ -9,6 +9,7 @@ import { useEffect, useMemo, useState } from "react";
 import { duckdbKernelName } from "../../api/duckdb";
 import { ApiError, errorMessage } from "../../api/http";
 import type { DockerRuntime, DockerRuntimes, DuckDBStatus, Prereqs, SparkCatalog } from "../../api/types";
+import { DockerEngineNotices, engineName } from "./DockerDetailsDialog";
 import { RuntimeCombo, type RuntimeCategory, type RuntimeOption } from "./RuntimeCombo";
 import { hasFormats } from "./supportLabel";
 import type { Loadable } from "./useSparkData";
@@ -112,7 +113,7 @@ function buildOptions(
       id: `${DOCKER}${r.key}`,
       category: "docker",
       label: r.label,
-      description: r.image,
+      description: r.engine ? `${r.image} · ${engineName(r.engine)}` : r.image,
       state: r.installed ? "installed" : r.busy ? "installing" : !r.available ? "unavailable" : null,
       disabled: r.installed || r.busy || !r.available,
     });
@@ -188,7 +189,7 @@ export function InstallPanel({ catalog, duckdb, docker, prereqs, busyVersions, b
       </div>
       <p className={styles.text}>
         {chosenDocker
-          ? "Runs inside a Docker container; nothing is installed on this machine."
+          ? `Runs inside a Docker container${chosenDocker.engine ? ` on ${engineName(chosenDocker.engine)}` : ""}; nothing is installed on this machine.`
           : "Pick a runtime, then press Install. Only stable releases are listed; the badge shows each one's table format support. Installed ones are marked ✓."}
       </p>
       {fallback ? (
@@ -215,6 +216,7 @@ export function InstallPanel({ catalog, duckdb, docker, prereqs, busyVersions, b
           {submitting ? "Submitting…" : chosenDocker ? "Install…" : "Install"}
         </button>
       </div>
+      {chosenDocker ? <DockerEngineNotices engine={chosenDocker.engine} /> : null}
       {allInstalled ? <p className={styles.text}>All runtimes in the catalog are already installed.</p> : null}
       {warn ? <p className={styles.notice}>{warn}</p> : null}
       {error ? (

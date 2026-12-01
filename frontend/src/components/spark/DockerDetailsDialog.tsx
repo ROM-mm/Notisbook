@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getDockerDetails } from "../../api/docker";
 import { ApiError, errorMessage } from "../../api/http";
-import type { DockerRuntime, DockerRuntimeDetails, SessionInfo } from "../../api/types";
+import type { DockerEngine, DockerRuntime, DockerRuntimeDetails, DockerRuntimes, SessionInfo } from "../../api/types";
 import dlg from "../../styles/dialog.module.css";
 import styles from "./Spark.module.css";
 
@@ -17,8 +17,79 @@ export function formatBytes(bytes: number | null): string | null {
   return `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
 }
 
+const ENGINE_LABEL: Record<string, string> = { desktop: "Docker Desktop", colima: "Colima", other: "unsupported engine" };
+
+export const ENGINE_UNSUPPORTED = "Detected Docker engine is not supported (Docker Desktop or Colima required).";
+export const HOST_NET_DISABLED =
+  "Docker Desktop host networking is off. Enable Settings › Resources › Network › Enable host networking (Docker Desktop 4.34+), then Apply and restart.";
+
+/** Engine atual (a mesma para todos os runtimes da resposta); null sem engine ou em backend antigo. */
+export function currentEngine(data: DockerRuntimes | null): DockerEngine | null {
+  return data?.runtimes.find((r) => r.engine)?.engine ?? null;
+}
+
+/** Nome da engine a partir do id gravado no kernelspec. */
+export function engineLabel(id: string): string {
+  return ENGINE_LABEL[id] ?? id;
+}
+
+/** Nome da engine atual; `other` usa o nome da UI (o `label` do backend não é exibível). */
+export function engineName(engine: DockerEngine): string {
+  return engine.id === "other" ? engineLabel("other") : engine.label;
+}
+
+/** Engine atual com a origem quando não foi a detecção automática. */
+export function engineText(engine: DockerEngine): string {
+  if (engine.source === "override") return `${engineName(engine)} (forced by NOTISBOOK_DOCKER_ENGINE)`;
+  if (engine.source === "env") return `${engineName(engine)} (from DOCKER_HOST / DOCKER_CONTEXT)`;
+  return engineName(engine);
+}
+
+/** Instalado em outra engine que a atual; `unknown` (kernelspec antigo) não gera aviso. */
+export function engineMismatch(rt: DockerRuntime): string | null {
+  const installed = rt.installed_engine;
+  const engine = rt.engine;
+  if (!installed || installed === "unknown" || !engine || installed === engine.id) return null;
+  return `Installed on ${engineLabel(installed)}; the current engine is ${engineName(engine)}. Install or recreate it here to use it.`;
+}
+
+/** Docker indisponível, coerente com a engine detectada. */
+export function dockerUnavailableText(engine: DockerEngine | null | undefined, platform?: string | null): string {
+  if (platform && !platform.startsWith("darwin")) return "Glue runtime is only supported on macOS in this version.";
+  if (engine?.id === "other") return ENGINE_UNSUPPORTED;
+  if (engine) return `${engine.label} is not responding. Start it and try again.`;
+  return "No Docker engine is running. Start Docker Desktop or Colima and try again.";
+}
+
+/** Causa da defasagem do container (quem chama diz como Recriar); alias de host faltando tem precedência sobre as pastas. */
+export function staleText(rt: DockerRuntime): string | null {
+  const hosts = rt.mounts?.missing_hosts ?? [];
+  if (hosts.length > 0)
+    return `The container was created without the host alias ${hosts.join(", ")} that ${rt.engine ? engineName(rt.engine) : "the current engine"} requires.`;
+  return rt.mounts?.stale ? "The mounted folders differ from the current ones." : null;
+}
+
+/** Avisos da engine: não suportada (erro) e rede host do Docker Desktop desligada. */
+export function DockerEngineNotices({ engine }: { engine: DockerEngine | null | undefined }) {
+  if (!engine) return null;
+  if (engine.id === "other")
+    return (
+      <p className={styles.error} data-testid="docker-engine-unsupported">
+        {ENGINE_UNSUPPORTED}
+      </p>
+    );
+  if (engine.host_networking === "disabled")
+    return (
+      <p className={styles.notice} data-testid="docker-host-net-disabled">
+        {HOST_NET_DISABLED}
+      </p>
+    );
+  return null;
+}
+
 /** Estado do container para a UI; "Docker unavailable" quando o daemon não responde. */
 export function containerState(rt: DockerRuntime): string {
+  if (rt.engine?.id === "other") return "engine not supported";
   if (!rt.available) return "Docker unavailable";
   if (!rt.container) return "container missing";
   return rt.container.running ? "running" : rt.container.status;
@@ -96,6 +167,8 @@ export function DockerDetailsDialog({ runtime, connectionsDir, sessions, onActio
   }, [details, filter]);
   const v = rt.versions;
   const size = formatBytes(rt.image_size);
+  const mismatch = engineMismatch(rt);
+  const stale = staleText(rt);
 
   const act = async (action: "stop" | "restart") => {
     setActing(action);
@@ -129,6 +202,12 @@ export function DockerDetailsDialog({ runtime, connectionsDir, sessions, onActio
       </div>
 
       <dl className={`${styles.facts} ${styles.dockerFacts}`}>
+        <dt>Engine</dt>
+        <dd data-testid="docker-details-engine">{rt.engine ? engineText(rt.engine) : "none detected"}</dd>
+        <dt>Installed on</dt>
+        <dd data-testid="docker-details-installed-engine">
+          {!rt.installed_engine ? "—" : rt.installed_engine === "unknown" ? "unknown (installed before engine tracking)" : engineLabel(rt.installed_engine)}
+        </dd>
         <dt>Dockerfile</dt>
         <dd className={styles.mono}>{rt.dockerfile.path}</dd>
         <dt>Base image</dt>
@@ -170,7 +249,17 @@ export function DockerDetailsDialog({ runtime, connectionsDir, sessions, onActio
       </dl>
 
       {actionError ? <p className={styles.error}>{actionError}</p> : null}
-      {rt.mounts?.stale ? <p className={styles.notice}>The mounted folders differ from the current ones. Recreate the runtime from the Installed list to apply them.</p> : null}
+      <DockerEngineNotices engine={rt.engine} />
+      {mismatch ? (
+        <p className={styles.notice} data-testid="docker-details-engine-mismatch">
+          {mismatch}
+        </p>
+      ) : null}
+      {stale ? (
+        <p className={styles.notice} data-testid="docker-details-stale">
+          {stale} Recreate the runtime from the Installed list to fix it.
+        </p>
+      ) : null}
 
       <div className={styles.pkgToolbar}>
         <h3 className={styles.blockTitle}>Python libraries</h3>
