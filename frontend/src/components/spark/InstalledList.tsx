@@ -12,6 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 import { duckdbKernelName, getDuckDBExtensions } from "../../api/duckdb";
 import { ApiError, errorMessage } from "../../api/http";
 import type { DockerRuntime, DockerRuntimes, DuckDBExtensions, DuckDBStatus, InstalledDuckDB, InstalledSpark, SessionInfo, SparkVersions } from "../../api/types";
+import { currentEngine, dockerEngineError, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText } from "./DockerDetailsDialog";
 import { DockerInstalledRow } from "./DockerInstalledRow";
 import { PackagesDialog } from "./PackagesDialog";
 import { CategoryTag, SupportBadge } from "./RuntimeCombo";
@@ -259,6 +260,30 @@ function DuckDBRow({ item, sessions, installing, installingVersion, onRemove }: 
   );
 }
 
+/** Runtime instalado em outra engine: mesmo visual do aviso de defasagem, com Recriar na engine atual. */
+function EngineMismatchBox({ runtime, message, sessions, onRecreate }: { runtime: DockerRuntime; message: string; sessions: SessionInfo[]; onRecreate: Props["onDockerRecreate"] }) {
+  const using = sessions.filter((s) => s.kernel_name === runtime.kernel_name);
+  const reason = runtime.busy
+    ? "A job is running for this runtime."
+    : using.length > 0
+      ? `In use by ${inUse(using)}. Close the tab first.`
+      : !runtime.available
+        ? "Docker is not available."
+        : `Create the container of ${runtime.label} on the current engine`;
+  return (
+    <div className={styles.staleBox} data-testid="docker-engine-mismatch" data-runtime={runtime.key}>
+      <span>
+        {runtime.label}: {message}
+      </span>
+      <span title={reason}>
+        <button type="button" className="btn" data-testid="docker-engine-mismatch-recreate" disabled={runtime.busy || using.length > 0 || !runtime.available} onClick={() => onRecreate(runtime)}>
+          Recreate here
+        </button>
+      </span>
+    </div>
+  );
+}
+
 export function InstalledList({ versions, duckdb, docker, connectionsDir, sessions, onRemove, onRemoveDuckDB, onDockerAction, onDockerRecreate, platform }: Props) {
   const data = versions.data;
   const duckInstalled = duckdb.data?.installed ?? [];
@@ -268,6 +293,7 @@ export function InstalledList({ versions, duckdb, docker, connectionsDir, sessio
   const duckBusy = new Set((duckdb.data?.installing ?? []).map((i) => i.kernel_name));
   const duckInstalling = new Set((duckdb.data?.installing ?? []).filter((i) => i.kind === "duckdb-install").map((i) => i.kernel_name));
   const empty = (data?.installed.length ?? 0) === 0 && duckInstalled.length === 0 && dockerInstalled.length === 0;
+  const engine = currentEngine(docker.data);
   const loading = !data && versions.loading;
   return (
     <div className={styles.block} data-testid="spark-installed">
@@ -279,11 +305,23 @@ export function InstalledList({ versions, duckdb, docker, connectionsDir, sessio
       {docker.error ? <p className={styles.error}>Could not list the Docker runtimes: {docker.error}</p> : null}
       {docker.data && !docker.data.available ? (
         <p className={styles.notice} data-testid="docker-unavailable">
-          {platform && !platform.startsWith("darwin")
-            ? "Glue runtime is only supported on macOS in this version."
-            : "Docker is not available (start Colima or Docker Desktop). Docker runtimes cannot be checked or used until it is running."}
+          {dockerUnavailableText(engine, platform, dockerEngineError(docker.data))}
         </p>
       ) : null}
+      {docker.data?.available && engine ? (
+        <>
+          {dockerInstalled.length > 0 ? (
+            <p className={styles.text} data-testid="docker-engine">
+              Docker engine: {engineText(engine)}
+            </p>
+          ) : null}
+          <DockerEngineNotices engine={engine} />
+        </>
+      ) : null}
+      {dockerInstalled.map((rt) => {
+        const message = engineMismatch(rt);
+        return message ? <EngineMismatchBox key={rt.key} runtime={rt} message={message} sessions={sessions} onRecreate={onDockerRecreate} /> : null;
+      })}
       {loading ? <p className={styles.text}>Loading…</p> : null}
       {!loading && empty ? <p className={styles.text}>No runtimes installed yet.</p> : null}
       {!empty ? (

@@ -6,7 +6,7 @@
 import { useState } from "react";
 import { ApiError } from "../../api/http";
 import type { DockerRuntime, SessionInfo } from "../../api/types";
-import { containerState, DockerDetailsDialog, dockerError } from "./DockerDetailsDialog";
+import { containerState, DockerDetailsDialog, dockerError, staleText } from "./DockerDetailsDialog";
 import { CategoryTag } from "./RuntimeCombo";
 import styles from "./Spark.module.css";
 
@@ -76,7 +76,7 @@ export function DockerInstalledRow({ runtime, connectionsDir, sessions, onAction
         </div>
         {stale ? (
           <div className={styles.staleBox} data-testid="docker-runtime-stale">
-            <span>The container mounts folders that no longer match the current ones (for example, the Connections folder changed). Recreate it to apply them.</span>
+            <span>{staleText(runtime)} Recreate it to apply the current settings.</span>
             <span title={reason ?? "Recreate the container with the current folders"}>
               <button type="button" className="btn" data-testid="docker-runtime-recreate" disabled={blocked || busy || !runtime.available} onClick={() => onRecreate(runtime)}>
                 Recreate

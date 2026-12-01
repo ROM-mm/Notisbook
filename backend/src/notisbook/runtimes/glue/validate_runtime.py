@@ -24,6 +24,7 @@ from importlib import metadata
 from typing import Any
 
 KERNEL_TIMEOUT_S = 60
+JVM_IPV4_OPTION = "-Djava.net.preferIPv4Stack=true"
 S3A_FILESYSTEM_CLASS = "org.apache.hadoop.fs.s3a.S3AFileSystem"
 LAKEHOUSE_CLASSES = {
     "iceberg_catalog": "org.apache.iceberg.spark.SparkCatalog",
@@ -170,6 +171,10 @@ def _collect_stream(client: Any, msg_id: str, timeout: float) -> str:
 def check_spark_session(state: dict[str, Any]) -> Result:
     from pyspark.sql import SparkSession
 
+    # Mesma opção do kernel (incontainer.py): em modo local o pyspark lança a JVM via spark-submit, que lê o env.
+    current = os.environ.get("SPARK_SUBMIT_OPTS", "")
+    if JVM_IPV4_OPTION not in current.split():
+        os.environ["SPARK_SUBMIT_OPTS"] = f"{current} {JVM_IPV4_OPTION}".strip()
     spark = (
         SparkSession.builder.master("local[1]")
         .appName("notisbook-validate-runtime")

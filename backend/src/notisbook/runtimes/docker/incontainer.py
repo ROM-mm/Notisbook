@@ -168,6 +168,21 @@ def _glue_env(tag: str, glue_uri: str) -> None:
     os.environ["AWS_SHARED_CREDENTIALS_FILE"] = _credentials_path(tag)
 
 
+JVM_IPV4_OPTION = "-Djava.net.preferIPv4Stack=true"
+
+
+def _jvm_ipv4() -> None:
+    """Força a JVM do driver a IPv4 via `SPARK_SUBMIT_OPTS`, sem substituir o que a imagem já define.
+
+    Com `--network host` no Docker Desktop o `connect()` IPv6 em loopback é recusado; a JVM dual-stack falha ao
+    abrir o worker Python (`PythonWorkerFactory`). O mesmo valor é usado em `validate_runtime.py`.
+    """
+    current = os.environ.get("SPARK_SUBMIT_OPTS", "")
+    if JVM_IPV4_OPTION in current.split():
+        return
+    os.environ["SPARK_SUBMIT_OPTS"] = f"{current} {JVM_IPV4_OPTION}" if current else JVM_IPV4_OPTION
+
+
 def _jvm_logging() -> None:
     """Aponta o driver para a config log4j2 acima, via `SPARK_SUBMIT_OPTS`.
 
@@ -334,6 +349,7 @@ def cmd_run(tag: str, options: dict[str, str]) -> None:
         _unlink(_pid_path(tag))
         _unlink(_conn_path(tag))
         _fail(3, str(exc))
+    _jvm_ipv4()
     _jvm_logging()
     glue_uri = options["--glue-uri"]
     _glue_env(tag, glue_uri)
