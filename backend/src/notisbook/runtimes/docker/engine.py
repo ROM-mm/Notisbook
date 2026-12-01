@@ -325,21 +325,29 @@ class EngineResolver:
         """
         survey = EngineSurvey()
         probed: dict[str, Engine | None] = {}
+        # (label, host) de cada candidata: a engine selecionada é removida por endpoint, não por label,
+        # pois perfis do Colima compartilham o label e um perfil nomeado não deve apagar o `default` parado.
+        stopped_hosts: list[tuple[str, str]] = []
+        absent_hosts: list[tuple[str, str]] = []
         for candidate in _AUTO_CANDIDATES:
-            if not candidate.socket(self._env()).exists():
-                survey.absent.append(candidate.label)
+            sock = candidate.socket(self._env())
+            host = f"unix://{sock}"
+            if not sock.exists():
+                absent_hosts.append((candidate.label, host))
                 continue
             engine = self._from_candidate(candidate, "auto", deadline)
             probed[candidate.id] = engine
             if engine is None:
-                survey.stopped.append(candidate.label)
+                stopped_hosts.append((candidate.label, host))
             else:
                 survey.reachable.append(engine)
         selected = self._resolve_uncached(probed, deadline)
         if selected is not None and selected.id != "other" and all(e.docker_host != selected.docker_host for e in survey.reachable):
             survey.reachable.append(selected)
-            survey.stopped[:] = [label for label in survey.stopped if label != selected.label]
-            survey.absent[:] = [label for label in survey.absent if label != selected.label]
+            stopped_hosts = [(lb, h) for lb, h in stopped_hosts if h != selected.docker_host]
+            absent_hosts = [(lb, h) for lb, h in absent_hosts if h != selected.docker_host]
+        survey.stopped.extend(lb for lb, _ in stopped_hosts)
+        survey.absent.extend(lb for lb, _ in absent_hosts)
         return survey
 
     def reachable_engines(self, deadline: float | None = None) -> list[Engine]:
