@@ -441,7 +441,6 @@ class DockerRuntimes:
             "container_name": runtime.container,
             "dockerfile": await asyncio.to_thread(_dockerfile_info, runtime),
             "available": available,
-            "unavailable_reason": None if glue_supported() else GLUE_UNSUPPORTED_MESSAGE,
             "installed": registration is not None,
             "busy": self.is_mutating(runtime.kernel_name),
             "job": {"id": held[0], "kind": held[1]} if held else None,

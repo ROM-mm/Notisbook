@@ -38,8 +38,3 @@ def host_platform() -> str | None:
     if system == "Linux" and platform.libc_ver()[0] == "glibc":
         return f"linux-{arch}"
     return None
-
-
-def is_apple_silicon() -> bool:
-    """True em Darwin arm64/aarch64 ou x86_64 traduzido pelo Rosetta."""
-    return host_platform() == "darwin-arm64"

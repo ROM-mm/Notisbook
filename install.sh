@@ -62,6 +62,17 @@ fetch() {
   fi
 }
 
+download_stdout() {
+  # download_stdout <url>: HTTPS body on stdout with curl, or wget when curl is absent.
+  if command -v curl >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -fsSL "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O - "$1"
+  else
+    err "needs curl or wget"
+  fi
+}
+
 latest_version() {
   # Follows the "latest" redirect; falls back to the API. No jq needed.
   url="https://github.com/$REPO/releases/latest"
@@ -159,12 +170,17 @@ check_prereqs() {
   family="$1"
   missing=""
   pkgs=""
-  for cmd in curl tar gzip; do
+  for cmd in tar gzip; do
     command -v "$cmd" >/dev/null 2>&1 || {
       missing="$missing $cmd"
       pkgs="$pkgs $cmd"
     }
   done
+  # One downloader is enough (fetch, latest_version and ensure_uv accept curl or wget).
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    missing="$missing curl-or-wget"
+    pkgs="$pkgs curl"
+  fi
   if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
     missing="$missing sha256sum"
     pkgs="$pkgs coreutils"
@@ -191,10 +207,17 @@ sums_check() {
 # Spark needs a JDK; only a hint on Linux, never blocks the install.
 hint_java() {
   [ "$1" = "macos" ] && return 0
-  command -v java >/dev/null 2>&1 && return 0
-  [ -z "${JAVA_HOME:-}" ] || return 0
+  # The Spark backend finds the JDK only through JAVA_HOME on Linux.
+  [ -x "${JAVA_HOME:-}/bin/java" ] && return 0
   say ""
-  say "Note: the Spark runtime needs a JDK 17 or 21, and none was found (no java in PATH, JAVA_HOME unset)."
+  if command -v java >/dev/null 2>&1; then
+    say "Note: the Spark runtime needs a JDK 17 or 21 and finds it only through JAVA_HOME,"
+    say "  which is unset or does not point to a JDK. A java is in your PATH; to use it, run"
+    say "  (and add to your shell profile; it must be a JDK, not just a JRE):"
+    say '  export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"'
+    return 0
+  fi
+  say "Note: the Spark runtime needs a JDK 17 or 21, and none was found (no java in PATH, JAVA_HOME unset or invalid)."
   case "$1" in
     debian) say "  Install it with: sudo apt-get install -y openjdk-17-jdk" ;;
     fedora) say "  Install it with: sudo dnf install -y java-17-openjdk-devel" ;;
@@ -222,10 +245,9 @@ uv_version_ok() {
 
 ensure_uv() {
   if ! command -v uv >/dev/null 2>&1; then
-    need curl
     say "Installing uv $UV_PINNED_VERSION..."
     uv_dir="${HOME:?HOME is not set}/.local/bin"
-    curl --proto '=https' --tlsv1.2 -LsSf "https://astral.sh/uv/$UV_PINNED_VERSION/install.sh" |
+    download_stdout "https://astral.sh/uv/$UV_PINNED_VERSION/install.sh" |
       env UV_NO_MODIFY_PATH=1 UV_INSTALL_DIR="$uv_dir" sh >/dev/null ||
       err "could not install uv $UV_PINNED_VERSION"
     PATH="$uv_dir:$PATH"
