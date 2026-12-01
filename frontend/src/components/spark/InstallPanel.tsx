@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState } from "react";
 import { duckdbKernelName } from "../../api/duckdb";
 import { ApiError, errorMessage } from "../../api/http";
 import type { DockerRuntime, DockerRuntimes, DuckDBStatus, Prereqs, SparkCatalog } from "../../api/types";
-import { DockerEngineNotices, engineName } from "./DockerDetailsDialog";
+import { dockerEngineError, DockerEngineNotices, engineName } from "./DockerDetailsDialog";
 import { RuntimeCombo, type RuntimeCategory, type RuntimeOption } from "./RuntimeCombo";
 import { hasFormats } from "./supportLabel";
 import type { Loadable } from "./useSparkData";
@@ -113,7 +113,7 @@ function buildOptions(
       id: `${DOCKER}${r.key}`,
       category: "docker",
       label: r.label,
-      description: r.engine ? `${r.image} · ${engineName(r.engine)}` : r.image,
+      description: r.engine ? `${r.image} · ${engineName(r.engine)}` : dockerEngineError(docker, r) ? `${r.image} · engine selection invalid` : r.image,
       state: r.installed ? "installed" : r.busy ? "installing" : !r.available ? "unavailable" : null,
       disabled: r.installed || r.busy || !r.available,
     });

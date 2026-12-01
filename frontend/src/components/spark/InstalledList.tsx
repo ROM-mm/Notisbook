@@ -12,7 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 import { duckdbKernelName, getDuckDBExtensions } from "../../api/duckdb";
 import { ApiError, errorMessage } from "../../api/http";
 import type { DockerRuntime, DockerRuntimes, DuckDBExtensions, DuckDBStatus, InstalledDuckDB, InstalledSpark, SessionInfo, SparkVersions } from "../../api/types";
-import { currentEngine, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText } from "./DockerDetailsDialog";
+import { currentEngine, dockerEngineError, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText } from "./DockerDetailsDialog";
 import { DockerInstalledRow } from "./DockerInstalledRow";
 import { PackagesDialog } from "./PackagesDialog";
 import { CategoryTag, SupportBadge } from "./RuntimeCombo";
@@ -305,7 +305,7 @@ export function InstalledList({ versions, duckdb, docker, connectionsDir, sessio
       {docker.error ? <p className={styles.error}>Could not list the Docker runtimes: {docker.error}</p> : null}
       {docker.data && !docker.data.available ? (
         <p className={styles.notice} data-testid="docker-unavailable">
-          {dockerUnavailableText(engine, platform)}
+          {dockerUnavailableText(engine, platform, dockerEngineError(docker.data))}
         </p>
       ) : null}
       {docker.data?.available && engine ? (

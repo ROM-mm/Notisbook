@@ -248,6 +248,8 @@ export interface DockerRuntime {
   available: boolean;
   /** Engine atual; null sem engine Docker disponível (ausente em backends antigos). */
   engine?: DockerEngine | null;
+  /** `NOTISBOOK_DOCKER_ENGINE` inválido (com `engine` null e `available` false); null com configuração válida. Ausente em backends antigos. */
+  engine_error?: string | null;
   /** Engine onde o runtime foi instalado; `unknown` em kernelspec antigo; null se não instalado. */
   installed_engine?: DockerEngineId | "unknown" | null;
   installed: boolean;
@@ -262,9 +264,12 @@ export interface DockerRuntime {
 
 export interface DockerRuntimes {
   available: boolean;
+  /** Mesmo `engine_error` dos runtimes, no topo da resposta (preferido). Ausente em backends antigos. */
+  engine_error?: string | null;
   runtimes: DockerRuntime[];
 }
 
+/** Details de um runtime; herda `engine_error` (no topo do objeto) de `DockerRuntime`. */
 export interface DockerRuntimeDetails extends DockerRuntime {
   python: string | null;
   packages: PackageItem[];

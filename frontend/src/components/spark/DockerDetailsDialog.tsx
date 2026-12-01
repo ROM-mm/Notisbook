@@ -53,9 +53,15 @@ export function engineMismatch(rt: DockerRuntime): string | null {
   return `Installed on ${engineLabel(installed)}; the current engine is ${engineName(engine)}. Install or recreate it here to use it.`;
 }
 
-/** Docker indisponível, coerente com a engine detectada. */
-export function dockerUnavailableText(engine: DockerEngine | null | undefined, platform?: string | null): string {
+/** `NOTISBOOK_DOCKER_ENGINE` inválido: prefere o `engine_error` do topo da resposta e cai para o de algum runtime. */
+export function dockerEngineError(data: DockerRuntimes | null, rt?: DockerRuntime | null): string | null {
+  return data?.engine_error || rt?.engine_error || data?.runtimes.find((r) => r.engine_error)?.engine_error || null;
+}
+
+/** Docker indisponível, coerente com a engine detectada; `engineError` (seleção inválida) tem precedência sobre "nenhuma engine". */
+export function dockerUnavailableText(engine: DockerEngine | null | undefined, platform?: string | null, engineError?: string | null): string {
   if (platform && !platform.startsWith("darwin")) return "Glue runtime is only supported on macOS in this version.";
+  if (engineError) return `Docker engine selection is invalid: ${engineError}`;
   if (engine?.id === "other") return ENGINE_UNSUPPORTED;
   if (engine) return `${engine.label} is not responding. Start it and try again.`;
   return "No Docker engine is running. Start Docker Desktop or Colima and try again.";
@@ -90,6 +96,7 @@ export function DockerEngineNotices({ engine }: { engine: DockerEngine | null | 
 /** Estado do container para a UI; "Docker unavailable" quando o daemon não responde. */
 export function containerState(rt: DockerRuntime): string {
   if (rt.engine?.id === "other") return "engine not supported";
+  if (!rt.available && rt.engine_error) return "engine selection invalid";
   if (!rt.available) return "Docker unavailable";
   if (!rt.container) return "container missing";
   return rt.container.running ? "running" : rt.container.status;
@@ -203,7 +210,7 @@ export function DockerDetailsDialog({ runtime, connectionsDir, sessions, onActio
 
       <dl className={`${styles.facts} ${styles.dockerFacts}`}>
         <dt>Engine</dt>
-        <dd data-testid="docker-details-engine">{rt.engine ? engineText(rt.engine) : "none detected"}</dd>
+        <dd data-testid="docker-details-engine">{rt.engine ? engineText(rt.engine) : rt.engine_error ? "invalid selection (NOTISBOOK_DOCKER_ENGINE)" : "none detected"}</dd>
         <dt>Installed on</dt>
         <dd data-testid="docker-details-installed-engine">
           {!rt.installed_engine ? "—" : rt.installed_engine === "unknown" ? "unknown (installed before engine tracking)" : engineLabel(rt.installed_engine)}
@@ -249,6 +256,11 @@ export function DockerDetailsDialog({ runtime, connectionsDir, sessions, onActio
       </dl>
 
       {actionError ? <p className={styles.error}>{actionError}</p> : null}
+      {rt.engine_error ? (
+        <p className={styles.error} data-testid="docker-details-engine-error">
+          {dockerUnavailableText(rt.engine, null, rt.engine_error)}
+        </p>
+      ) : null}
       <DockerEngineNotices engine={rt.engine} />
       {mismatch ? (
         <p className={styles.notice} data-testid="docker-details-engine-mismatch">
