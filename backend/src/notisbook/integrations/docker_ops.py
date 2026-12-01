@@ -143,6 +143,23 @@ class DockerOps:
                 "ele não foi alterado. Renomeie ou remova esse container e tente de novo."
             )
 
+    def exec_in_container(self, command: list[str], *, timeout: float, input_text: str | None = None) -> cli.CliResult:
+        """`docker exec` no container, só se for o nosso e estiver em execução (nunca em container alheio).
+
+        Com `input_text` abre o stdin (`-i`) e o envia. `IntegrationError`/`ForeignContainerError` sem executar nada.
+        """
+        state = self.inspect_container()
+        if state is None:
+            raise IntegrationError(f"O container {self._integration.container} não existe; abra o Notisbook com a integração habilitada.")
+        self._require_owned(state)
+        if not state.running:
+            raise IntegrationError(f"O container {self._integration.container} não está em execução ({state.status or 'parado'}).")
+        flags = ["-i"] if input_text is not None else []
+        try:
+            return cli.run(["exec", *flags, self._integration.container, *command], timeout=timeout, input_text=input_text, env=self._env)
+        except cli.DockerError as exc:
+            raise IntegrationError(str(exc)) from exc
+
     def image_dockerfile_hash(self) -> str | None:
         """Label `notisbook.dockerfile.sha256` da imagem; None se a imagem não existe ou não tem a label."""
         result = self._run(
