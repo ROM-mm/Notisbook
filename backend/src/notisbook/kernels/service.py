@@ -50,6 +50,7 @@ from ..runtimes.docker.service import (
     hosts_drift_message,
     inspect_container,
     missing_hosts,
+    mounted_from,
 )
 from ..runtimes.duckdb import kernelspec as duckdb_kernelspec
 from ..runtimes.duckdb.hook import build_bootstrap_code as build_duckdb_bootstrap_code
@@ -129,6 +130,7 @@ START_TIMEOUT_MESSAGE = (
 )
 DOCKER_SWEEP_WAIT = 25.0
 DOCKER_STOP_WAIT = 25.0
+DOCKER_ELSEWHERE_WAIT = 5.0
 DOCKER_STOP_SKIPPED = (
     TimeoutError,
     ContainerMissing,
@@ -956,8 +958,13 @@ class KernelService:
             return
         for engine in engines:
             for runtime in docker_catalog.CATALOG:
+                if time.monotonic() >= deadline:
+                    log.warning("docker shutdown budget exhausted; remaining containers were not stopped")
+                    return
                 try:
-                    await asyncio.wait_for(docker.stop(runtime, engine, home_only=True), DOCKER_STOP_WAIT)
+                    await asyncio.wait_for(
+                        docker.stop(runtime, engine, home_only=True), max(1.0, deadline - time.monotonic())
+                    )
                 except ContainerMissing:  # normal: o container só existe na engine em que foi instalado
                     continue
                 except DOCKER_STOP_SKIPPED as exc:  # Docker fora do ar, timeout: nada a parar
@@ -1092,9 +1099,26 @@ class KernelService:
                 409, "O runtime Docker está sendo instalado, recriado ou alterado; tente de novo quando a operação terminar"
             )
 
-    @staticmethod
+    def _find_elsewhere(self, runtime: docker_catalog.DockerRuntime, engine: Engine) -> str | None:
+        """Label da outra engine alcançável que tem o container desta pasta de dados; None se nenhuma. Bloqueante."""
+        docker = self._docker
+        if docker is None:
+            return None
+        deadline = time.monotonic() + DOCKER_ELSEWHERE_WAIT
+        for other in docker.engines.survey(deadline).reachable:
+            if other.docker_host == engine.docker_host:
+                continue
+            try:
+                with use_engine(other):
+                    info = inspect_container(runtime)
+            except docker_cli.DockerError:
+                continue
+            if info is not None and info.owned_by(runtime) and mounted_from(info, self._home):
+                return other.label
+        return None
+
     async def _inspect_docker(
-        runtime: docker_catalog.DockerRuntime, engine: Engine, installed_engine: str | None
+        self, runtime: docker_catalog.DockerRuntime, engine: Engine, installed_engine: str | None
     ) -> ContainerInfo:
         try:
             info = await asyncio.to_thread(inspect_container, runtime)
@@ -1106,6 +1130,21 @@ class KernelService:
                 409,
                 f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id}: "
                 "instale ou recrie o runtime aqui (Settings › Runtimes)",
+            )
+        if info is None and installed_engine == "unknown":
+            # Kernelspec anterior ao campo `engine`: o container pode estar na outra engine (ex.: Colima).
+            found = await asyncio.to_thread(self._find_elsewhere, runtime, engine)
+            if found is not None:
+                raise DockerRuntimeError(
+                    409,
+                    f"O runtime Docker foi instalado em {found}; a engine atual é {engine.label}: "
+                    "instale ou recrie o runtime aqui (Settings › Runtimes)",
+                )
+            raise DockerRuntimeError(
+                409,
+                f"O container {runtime.container} não existe na engine atual ({engine.label}): use Recriar no runtime "
+                "Docker (Settings › Runtimes). Se ele foi instalado em outra engine, defina "
+                "NOTISBOOK_DOCKER_ENGINE=colima para forçar o Colima",
             )
         if info is None:
             raise DockerRuntimeError(

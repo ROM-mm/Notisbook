@@ -9,7 +9,7 @@ final porque o Python não sobrevive ao ambiente que o hospeda. As mensagens sae
 import os
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..api import lifecycle
@@ -145,6 +145,7 @@ class _EngineContainer:
     label: str
     state: str
     engine: Engine | None = None
+    error: str | None = None
 
 
 def _assess_in(engine: Engine, home: Path) -> str:
@@ -171,17 +172,24 @@ def _assess_containers(home: Path) -> list[_EngineContainer]:
 
 
 def _remove_containers(home: Path) -> list[_EngineContainer]:
-    """Para e remove o container desta pasta em cada engine onde é nosso; `DockerError` se o docker falhar."""
+    """Para e remove o container desta pasta em cada engine onde é nosso.
+
+    Uma falha numa engine fica em `error` do item e não impede as demais; quem chama decide o que fazer com ela.
+    """
     name = docker_catalog.CATALOG[0].container
     results = _assess_containers(home)
-    for item in results:
+    for index, item in enumerate(results):
         if item.state != "ours" or item.engine is None:
             continue
-        with use_engine(item.engine):
-            docker_cli.run(["stop", "-t", str(DOCKER_STOP_GRACE_S), name], timeout=DOCKER_TIMEOUT_S)
-            result = docker_cli.run(["rm", "-f", name], timeout=DOCKER_TIMEOUT_S)
-        if result.returncode != 0:
-            raise docker_cli.DockerError(f"docker rm: could not remove the container ({item.label})")
+        try:
+            with use_engine(item.engine):
+                docker_cli.run(["stop", "-t", str(DOCKER_STOP_GRACE_S), name], timeout=DOCKER_TIMEOUT_S)
+                result = docker_cli.run(["rm", "-f", name], timeout=DOCKER_TIMEOUT_S)
+            error = None if result.returncode == 0 else f"docker rm: could not remove the container ({item.label})"
+        except docker_cli.DockerError as exc:
+            error = str(exc)
+        if error is not None:
+            results[index] = replace(item, error=error)
     return results
 
 
@@ -256,7 +264,10 @@ def _clean_container(home: Path, failures: list[str]) -> None:
     except docker_cli.DockerError as exc:
         failures.append(str(exc))
         return
+    failures.extend(item.error for item in results if item.error is not None)
     for item in results:
+        if item.error is not None:
+            continue
         if item.state == "unavailable":
             print(
                 f"Notisbook: {item.label} is not running; container {runtime.container} was not checked there. If it exists "
@@ -267,7 +278,7 @@ def _clean_container(home: Path, failures: list[str]) -> None:
             print(f"Removed container {runtime.container} ({item.label}).")
     checked = [item.state for item in results if item.engine is not None]
     # Sem engine alcançável nada foi verificado; com alguma, valem só as verificadas (as paradas já foram avisadas).
-    if not checked or any(state not in ("ours", "absent") for state in checked):
+    if not checked or any(state not in ("ours", "absent") for state in checked) or any(i.error for i in results):
         return
     state = "ours" if "ours" in checked else "absent"
     # Sem container nosso por perto, só o kernelspec que aponta para este ambiente é do app.
