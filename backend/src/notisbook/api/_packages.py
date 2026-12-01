@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -13,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from ..jobs import Job
 from ..kernels.service import KernelService
+from ..maintenance.toolenv import find_uv
 from ..spark.installer import InstallInProgress, VersionNotFound
 from ..spark.packages import (
     PackagesError,
@@ -135,7 +135,7 @@ async def pins(installer: ManagedEnv, version: str) -> list[str]:
         entry = await asyncio.to_thread(installer.find, version)
     except VersionNotFound:
         return []
-    uv = shutil.which("uv")
+    uv = find_uv()
     if uv is None:
         return []
     try:
@@ -180,7 +180,7 @@ async def list_packages(installer: ManagedEnv, version: str) -> dict[str, Any]:
         entry = await asyncio.to_thread(installer.find, version)
     except VersionNotFound as exc:
         raise HTTPException(404, f"{installer.label} {version} is not installed") from exc
-    uv = shutil.which("uv")
+    uv = find_uv()
     if uv is None:
         raise HTTPException(503, "uv not found; install it: https://docs.astral.sh/uv/getting-started/installation/")
     try:

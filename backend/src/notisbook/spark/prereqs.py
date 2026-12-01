@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..maintenance.toolenv import find_uv
+
 MIN_JAVA = 17
 JAVA_HOME_TOOL = Path("/usr/libexec/java_home")
 # Test seam: path of an executable that replaces java_home (e.g. one that finds no JDK).
@@ -225,7 +227,7 @@ async def _java_version(java_home: str | None) -> str | None:
 
 
 async def check_prereqs() -> Prereqs:
-    uv = shutil.which("uv")
+    uv = find_uv()
     uv_version = await _uv_version(uv) if uv else None
     java_home = await resolve_java_home()
     java_version = await _java_version(java_home)
