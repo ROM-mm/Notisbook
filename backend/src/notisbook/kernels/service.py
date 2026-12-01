@@ -1183,10 +1183,10 @@ class KernelService:
         return plan
 
     def _refresh_docker_spec(self, runtime: docker_catalog.DockerRuntime, engine: Engine) -> None:
-        """Regrava o kernelspec se o `argv[0]` não for o Python deste app (ex.: venv recriada), mantendo a engine instalada."""
+        """Regrava o kernelspec se o `argv[0]` não for o Python deste app (ex.: venv recriada) ou se ele não registra a engine."""
         spec = self._specs.get_kernel_spec(runtime.kernel_name)
-        if not spec.argv or spec.argv[0] != sys.executable:
-            installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
+        installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
+        if not spec.argv or spec.argv[0] != sys.executable or installed in (None, "unknown"):
             # O container existe nesta engine (checado antes); spec sem o campo passa a registrá-la.
             docker_spec.write_kernelspec(
                 self._home, runtime, engine=engine.id if installed in (None, "unknown") else installed
