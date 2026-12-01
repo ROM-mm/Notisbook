@@ -303,22 +303,25 @@ warn_path() {
   say ""
   # The fedora/debian texts assume the default folder; any other bindir gets the generic advice.
   [ "$bindir" = "$HOME/.local/bin" ] || path_family=generic
+  case "${SHELL:-}" in
+    */bash | bash) rc_file="~/.bashrc" ;;
+    */zsh | zsh) rc_file="~/.zshrc" ;;
+    *) rc_file="your shell profile (e.g. ~/.bashrc or ~/.zshrc)" ;;
+  esac
+  say "$bindir is not in this terminal's PATH. To use notisbook now, run:"
+  say "  export PATH=\"$bindir:\$PATH\""
+  say "To make it permanent, add that line to $rc_file."
   case "$path_family" in
     fedora)
-      say "$bindir is not in this terminal's PATH. Open a new terminal to use notisbook, or run now:"
-      say "  export PATH=\"$bindir:\$PATH\""
+      say "Fedora's default ~/.bashrc already does this, so a new terminal is enough."
       ;;
     debian)
       # Debian's ~/.profile adds ~/.local/bin only at login, and only if the folder already existed.
-      say "$bindir is not in this terminal's PATH. Run now:"
-      say "  export PATH=\"$bindir:\$PATH\""
-      say "New logins pick it up from ~/.profile; on a desktop session, log out and back in."
+      say "On Debian/Ubuntu, new logins also pick it up from ~/.profile (on a desktop, log out and back in)."
       ;;
     *)
-      say "$bindir is not in your PATH. Add it to your shell profile, for example:"
-      say "  export PATH=\"$bindir:\$PATH\""
       # Absolute path: the user's PATH may lack uv when ensure_uv installed it here.
-      say "or run: $(command -v uv || echo uv) tool update-shell"
+      say "Or run: $(command -v uv || echo uv) tool update-shell"
       ;;
   esac
 }
