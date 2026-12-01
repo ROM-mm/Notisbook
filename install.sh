@@ -293,7 +293,7 @@ dist_dir() {
 
 # Never edits the shell profile: it only tells the user how to reach the binary, per family.
 warn_path() {
-  family="${1:-generic}"
+  path_family="${1:-generic}"
   bindir="$(uv_bin_dir)"
   path_missing=0
   case ":${user_path:-$PATH}:" in
@@ -301,7 +301,9 @@ warn_path() {
   esac
   path_missing=1
   say ""
-  case "$family" in
+  # The fedora/debian texts assume the default folder; any other bindir gets the generic advice.
+  [ "$bindir" = "$HOME/.local/bin" ] || path_family=generic
+  case "$path_family" in
     fedora)
       say "$bindir is not in this terminal's PATH. Open a new terminal to use notisbook, or run now:"
       say "  export PATH=\"$bindir:\$PATH\""
