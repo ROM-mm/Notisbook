@@ -8,10 +8,12 @@ do operador; mensagens citam só o subcomando. A saída exibida ao usuário troc
 
 import asyncio
 import codecs
+import contextvars
 import logging
 import shutil
 import subprocess
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,9 +57,27 @@ def set_env_provider(provider: Callable[[], Mapping[str, str] | None] | None) ->
     _env_provider = provider
 
 
+# Env fixo para o contexto atual (propaga para `asyncio.to_thread`): prende uma sequência de chamadas a uma engine.
+_env_override: contextvars.ContextVar[Mapping[str, str] | None] = contextvars.ContextVar(
+    "docker_env_override", default=None
+)
+
+
+@contextmanager
+def env_override(env: Mapping[str, str]) -> Iterator[None]:
+    """Dentro do bloco, chamadas sem `env` explícito usam `env` em vez do provedor."""
+    token = _env_override.set(env)
+    try:
+        yield
+    finally:
+        _env_override.reset(token)
+
+
 def _resolve_env(env: Mapping[str, str] | None) -> Mapping[str, str] | None:
     if env is not None:
         return env
+    if (pinned := _env_override.get()) is not None:
+        return pinned
     return _env_provider() if _env_provider is not None else None
 
 

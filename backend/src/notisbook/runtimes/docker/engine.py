@@ -82,6 +82,13 @@ def env_for(engine: Engine | None, base: Mapping[str, str] | None = None) -> dic
     return env
 
 
+@contextmanager
+def use_engine(engine: Engine) -> Iterator[None]:
+    """Dentro do bloco (e nas threads dele), todo `cli.run/stream` vai para `engine`, não para a resolvida."""
+    with cli.env_override(env_for(engine)):
+        yield
+
+
 def _probe_os(docker_host: str, base: Mapping[str, str]) -> str | None:
     """`.OperatingSystem` do daemon em `docker_host`, ou None se não responde no prazo."""
     env = env_for(Engine("other", "", docker_host, (), False, "auto"), base)
@@ -182,6 +189,27 @@ class EngineResolver:
             self._resolved_at = self._clock()
             return self._engine
 
+    def survey(self) -> tuple[list[Engine], list[str]]:
+        """Engines conhecidas que respondem agora e os rótulos das conhecidas que não respondem. Bloqueante.
+
+        Ignora o override: serve a ações não destrutivas (parar) e ao inventário do uninstall, que olham todas.
+        """
+        reachable: list[Engine] = []
+        down: list[str] = []
+        for candidate in _AUTO_CANDIDATES:
+            if (engine := self._from_candidate(candidate, "auto")) is not None:
+                reachable.append(engine)
+            else:
+                down.append(candidate.label)
+        selected = self.resolve()
+        if selected is not None and selected.id != "other" and all(e.docker_host != selected.docker_host for e in reachable):
+            reachable.append(selected)
+            down = [label for label in down if label != selected.label]
+        return reachable, down
+
+    def reachable_engines(self) -> list[Engine]:
+        return self.survey()[0]
+
     def _resolve_uncached(self) -> Engine | None:
         environ = self._env()
         override = self._override_id()
@@ -224,3 +252,9 @@ class EngineResolver:
         else:
             return Engine("other", "Outra engine Docker", host, (), False, "env")
         return Engine(c.id, c.label, host, c.extra_hosts, c.probe_host_net, "env")
+
+
+def standalone_resolver() -> EngineResolver:
+    """Resolver para processos sem o app (uninstall, fallback de shutdown); um override inválido não os impede."""
+    environ = {k: v for k, v in os.environ.items() if k != OVERRIDE_VAR}
+    return EngineResolver(environ=environ)

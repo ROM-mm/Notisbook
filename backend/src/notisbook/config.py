@@ -10,7 +10,8 @@ from .spark.kernelspec import ENVS_DIR
 # Bind is always loopback; there is intentionally no way to configure it.
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
-# Nome pelo qual o container (Colima) alcança o backend do Mac; só as rotas de runtime aceitam esse Host.
+# Alias interno pelo qual o container alcança o backend do Mac; só as rotas de runtime aceitam esse Host.
+# O Colima o resolve nativamente; o Docker Desktop o recebe por `--add-host` (ver `runtimes/docker/engine.py`).
 RUNTIME_HOST = "host.lima.internal"
 
 

@@ -24,10 +24,15 @@ from ...jobs import Job, JobRegistry
 from ...platform_support import host_platform
 from ...spark.kernelspec import kernels_dir, legacy_kernels_dir
 from . import catalog, cli, kernelspec, launch
+from .engine import Engine, EngineResolver, env_for, use_engine
 
 log = logging.getLogger(__name__)
 
 GLUE_UNSUPPORTED_MESSAGE = "Glue runtime is only supported on macOS in this version"
+DOCKER_DOWN_MESSAGE = "Docker indisponível: inicie o Docker Desktop ou o Colima e tente de novo"
+ENGINE_UNSUPPORTED_MESSAGE = (
+    "A engine Docker detectada não é o Docker Desktop nem o Colima e não é suportada pelo runtime Glue"
+)
 PHASES = ("docker", "image", "container", "validate", "kernelspec")
 OWNER_LABEL = "notisbook.owner"
 OWNER_VALUE = "notisbook"
@@ -37,7 +42,7 @@ HOME_LABEL = "notisbook.home"
 # Montagem de containers criados antes de o runtime deixar de usá-la; tolerada, nunca exigida nem criada.
 LEGACY_WAREHOUSE_DIR = "warehouse"
 VALIDATE_SCRIPT = "validate_runtime.py"
-# Imagem Glue: ~5 GiB de conteúdo e ~12 GiB em disco; o disco do Colima é um arquivo no disco do Mac.
+# Imagem Glue: ~5 GiB de conteúdo e ~12 GiB em disco; o disco da VM do Docker é um arquivo no disco do Mac.
 MIN_BUILD_FREE_BYTES = 15 * 1024**3
 BUILD_TIMEOUT_S = 3600.0
 VALIDATE_TIMEOUT_S = 900.0
@@ -64,17 +69,41 @@ class SessionsActive(Exception):
 
 
 def glue_supported() -> bool:
-    """O runtime Glue depende do Colima (`host.lima.internal`); só o macOS arm64 o suporta."""
+    """O runtime Glue roda em Docker Desktop ou Colima; só o macOS arm64 o suporta."""
     return host_platform() == "darwin-arm64"
 
 
-def _docker_available() -> bool:
-    """`cli.is_available` condicionado à plataforma: fora do macOS nem consulta o daemon."""
-    return glue_supported() and cli.is_available()
+def _engine_status(resolver: EngineResolver) -> tuple[Engine | None, bool]:
+    """Engine resolvida e se o Glue pode usá-la agora; fora do macOS nem consulta o daemon. Bloqueante.
+
+    Engine `other` volta como (engine, False): é detectada mas não suportada.
+    """
+    if not glue_supported():
+        return None, False
+    engine = resolver.resolve()
+    if engine is None or engine.id == "other":
+        return engine, False
+    return engine, cli.is_available(env=env_for(engine))
+
+
+def _engine_state(engine: Engine | None) -> dict[str, str] | None:
+    """Engine para a UI; `host_networking` fica `unknown` onde a sonda ainda não rodou e `n/a` onde não se aplica."""
+    if engine is None:
+        return None
+    return {
+        "id": engine.id,
+        "label": engine.label,
+        "source": engine.source,
+        "host_networking": "unknown" if engine.probe_host_net else "n/a",
+    }
 
 
 class DockerUnavailable(Exception):
     """O daemon Docker não responde."""
+
+
+class EngineUnsupported(Exception):
+    """A engine detectada não é Docker Desktop nem Colima."""
 
 
 class ContainerMissing(Exception):
@@ -111,9 +140,22 @@ class ContainerInfo:
     running: bool
     labels: dict[str, str]
     mounts: tuple[str, ...]
+    extra_hosts: tuple[str, ...] = ()
 
     def owned_by(self, runtime: catalog.DockerRuntime) -> bool:
         return self.labels.get(OWNER_LABEL) == OWNER_VALUE and self.labels.get(RUNTIME_LABEL) == runtime.key
+
+
+def missing_hosts(info: ContainerInfo, engine: Engine) -> list[str]:
+    """Aliases `--add-host` que a engine exige e o container não tem (criado antes do alias ou em outra engine)."""
+    return [entry for entry in engine.extra_hosts if entry not in info.extra_hosts]
+
+
+def hosts_drift_message(engine: Engine, missing: list[str]) -> str:
+    return (
+        f"O container foi criado sem o alias de host ({', '.join(missing)}) que o {engine.label} exige; "
+        "use Recriar para aplicá-lo"
+    )
 
 
 def _parts(path: Path) -> tuple[str, ...]:
@@ -130,7 +172,7 @@ def _within(child: Path, parent: Path) -> bool:
 def check_mount(raw: str, field: str, data_home: Path) -> Path:
     """Caminho resolvido de uma pasta montável; levanta `MountRejected`. I/O bloqueante.
 
-    O Colima só compartilha o `$HOME` e o container usa rede host: recusa o próprio `$HOME`, seus
+    O Docker só compartilha o `$HOME` com a VM e o container usa rede host: recusa o próprio `$HOME`, seus
     ancestrais, pastas fora dele, diretórios sensíveis do home, a pasta de dados do Notisbook (que
     guarda o `catalog.db`) e qualquer pasta que a contenha. Dentro da pasta de dados só valem
     `notebooks/`. Vírgula e aspas ficam fora porque o `--mount` é CSV.
@@ -177,6 +219,7 @@ def _parse_container(raw: dict[str, Any]) -> ContainerInfo:
         running=bool(state.get("Running")),
         labels={str(k): str(v) for k, v in labels.items()},
         mounts=mounts,
+        extra_hosts=tuple(str(h) for h in (raw.get("HostConfig") or {}).get("ExtraHosts") or []),
     )
 
 
@@ -349,7 +392,9 @@ class DockerRuntimes:
         jobs: JobRegistry,
         notebooks_root: Callable[[], Path],
         has_active_session: Callable[[str], bool] | None = None,
+        engines: EngineResolver | None = None,
     ) -> None:
+        self._engines = engines or EngineResolver()
         self._home = home
         self._jobs = jobs
         self._notebooks_root = notebooks_root
@@ -357,6 +402,10 @@ class DockerRuntimes:
         # kernel name -> (job id, kind); stop/restart/remove não têm job (id vazio).
         self._active: dict[str, tuple[str, str]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def engines(self) -> EngineResolver:
+        return self._engines
 
     def try_acquire(self, name: str, job_id: str, kind: str) -> bool:
         """Lock por runtime, compartilhado por instalação, recriação, stop, restart e remoção."""
@@ -391,10 +440,12 @@ class DockerRuntimes:
         """Nunca levanta: falha vira warning e o próximo boot tenta de novo. Só toca no que tem rótulo/registro do app."""
         try:
             await asyncio.to_thread(_prune_stale_kernelspecs, self._home)
-            if not await asyncio.to_thread(_docker_available):
+            engine, available = await asyncio.to_thread(_engine_status, self._engines)
+            if engine is None or not available:
                 return
-            images = await asyncio.to_thread(_prune_stale_containers)
-            await asyncio.to_thread(_prune_stale_images, images)
+            with use_engine(engine):
+                images = await asyncio.to_thread(_prune_stale_containers)
+                await asyncio.to_thread(_prune_stale_images, images)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - o startup não pode cair por causa da limpeza
@@ -428,7 +479,7 @@ class DockerRuntimes:
 
     async def describe(self, runtime: catalog.DockerRuntime, connections_dir: str | None = None) -> dict[str, Any]:
         """Estado do runtime para a UI; sem Docker, só o que o disco informa (nunca levanta por isso)."""
-        available = await asyncio.to_thread(_docker_available)
+        engine, available = await asyncio.to_thread(_engine_status, self._engines)
         registration = await asyncio.to_thread(kernelspec.read_registration, self._home, runtime)
         saved = await asyncio.to_thread(kernelspec.read_packages, self._home, runtime) or {}
         held = self.active_job(runtime.kernel_name)
@@ -441,6 +492,8 @@ class DockerRuntimes:
             "container_name": runtime.container,
             "dockerfile": await asyncio.to_thread(_dockerfile_info, runtime),
             "available": available,
+            "engine": _engine_state(engine),
+            "installed_engine": kernelspec.installed_engine(registration),
             "installed": registration is not None,
             "busy": self.is_mutating(runtime.kernel_name),
             "job": {"id": held[0], "kind": held[1]} if held else None,
@@ -450,31 +503,39 @@ class DockerRuntimes:
             "mounts": None,
             "versions": saved.get("versions") or {},
         }
-        if not available:
+        if engine is None or not available:
             return state
-        try:
-            size = await asyncio.to_thread(image_size, runtime)
-        except cli.DockerError as exc:
-            log.warning("falha ao inspecionar a imagem: %s", exc)
-        else:
-            state["image_present"] = size is not None
-            state["image_size"] = size
-        try:
-            info = await asyncio.to_thread(inspect_container, runtime)
-        except cli.DockerError as exc:
-            log.warning("falha ao inspecionar o container: %s", exc)
-            info = None
+        with use_engine(engine):
+            try:
+                size = await asyncio.to_thread(image_size, runtime)
+            except cli.DockerError as exc:
+                log.warning("falha ao inspecionar a imagem: %s", exc)
+            else:
+                state["image_present"] = size is not None
+                state["image_size"] = size
+            try:
+                info = await asyncio.to_thread(inspect_container, runtime)
+            except cli.DockerError as exc:
+                log.warning("falha ao inspecionar o container: %s", exc)
+                info = None
         state["container"] = (
             None
             if info is None
             else {"status": info.status, "running": info.running, "owned": info.owned_by(runtime)}
         )
-        state["mounts"] = await self._mounts_state(info, connections_dir)
+        state["mounts"] = await self._mounts_state(info, connections_dir, engine)
         return state
 
-    async def _mounts_state(self, info: ContainerInfo | None, connections_dir: str | None) -> dict[str, Any]:
+    async def _mounts_state(
+        self, info: ContainerInfo | None, connections_dir: str | None, engine: Engine
+    ) -> dict[str, Any]:
+        """Pastas e aliases de host do container frente às atuais; qualquer diferença marca `stale` (Recriar)."""
         registered = list(info.mounts) if info is not None else []
-        body: dict[str, Any] = {"registered": registered, "current": None, "stale": False, "missing": [], "extra": [], "error": None}
+        hosts = missing_hosts(info, engine) if info is not None else []
+        body: dict[str, Any] = {
+            "registered": registered, "current": None, "stale": bool(hosts), "missing": [], "extra": [],
+            "missing_hosts": hosts, "error": None,
+        }  # fmt: skip
         try:
             plan = await asyncio.to_thread(self.plan_mounts, connections_dir)
         except MountRejected as exc:
@@ -486,7 +547,7 @@ class DockerRuntimes:
         body["current"] = [str(p) for p in plan.paths]
         if info is not None:
             drift = self._mount_drift(info.mounts, plan, check_connections=connections_dir is not None)
-            body.update(drift, stale=bool(drift["missing"] or drift["extra"]))
+            body.update(drift, stale=bool(drift["missing"] or drift["extra"] or hosts))
         return body
 
     async def details(self, runtime: catalog.DockerRuntime, connections_dir: str | None = None) -> dict[str, Any]:
@@ -517,11 +578,13 @@ class DockerRuntimes:
     async def _run(self, job: Job, runtime: catalog.DockerRuntime, plan: MountPlan, recreate: bool) -> None:
         try:
             await job.start()
-            await self._phase_docker(job)
-            await self._phase_image(job, runtime)
-            await self._phase_container(job, runtime, plan, recreate)
-            checks = await self._phase_validate(job, runtime)
-            await self._phase_kernelspec(job, runtime, checks)
+            engine = await self._phase_docker(job)
+            # Fixa a engine do job: o resolver não a troca no meio da instalação.
+            with self._engines.pinned(), use_engine(engine):
+                await self._phase_image(job, runtime)
+                await self._phase_container(job, runtime, plan, recreate, engine)
+                checks = await self._phase_validate(job, runtime)
+                await self._phase_kernelspec(job, runtime, checks, engine)
             await job.finish("succeeded")
         except asyncio.CancelledError:
             await job.finish("failed", "cancelado")
@@ -541,19 +604,27 @@ class DockerRuntimes:
     async def _emit(job: Job, phase: str, line: str) -> None:
         await job.emit(phase, cli.redact_home(line), PHASES.index(phase) / len(PHASES))
 
-    async def _phase_docker(self, job: Job) -> None:
+    async def _phase_docker(self, job: Job) -> Engine:
         if not glue_supported():
             raise InstallError(GLUE_UNSUPPORTED_MESSAGE)
         await self._emit(job, "docker", "Verificando o Docker")
-        result = await asyncio.to_thread(self._server_version)
+        engine = await asyncio.to_thread(self._engines.resolve)
+        if engine is None:
+            raise InstallError(DOCKER_DOWN_MESSAGE)
+        if engine.id == "other":
+            raise InstallError(ENGINE_UNSUPPORTED_MESSAGE)
+        result = await asyncio.to_thread(self._server_version, engine)
         if result is None:
-            raise InstallError("Docker indisponível: inicie o Colima (ou o daemon Docker) e tente de novo")
-        await self._emit(job, "docker", f"Docker disponível (servidor {result})")
+            raise InstallError(DOCKER_DOWN_MESSAGE)
+        await self._emit(job, "docker", f"{engine.label} disponível (servidor {result})")
+        return engine
 
     @staticmethod
-    def _server_version() -> str | None:
+    def _server_version(engine: Engine) -> str | None:
         try:
-            out = cli.run(["info", "--format", "{{.ServerVersion}}"], timeout=cli.AVAILABILITY_TIMEOUT_S)
+            out = cli.run(
+                ["info", "--format", "{{.ServerVersion}}"], timeout=cli.AVAILABILITY_TIMEOUT_S, env=env_for(engine)
+            )
         except cli.DockerError:
             return None
         return out.stdout.strip() or "?" if out.returncode == 0 else None
@@ -586,7 +657,7 @@ class DockerRuntimes:
         await self._emit(job, "image", f"Imagem {runtime.image} construída")
 
     async def _phase_container(
-        self, job: Job, runtime: catalog.DockerRuntime, plan: MountPlan, recreate: bool
+        self, job: Job, runtime: catalog.DockerRuntime, plan: MountPlan, recreate: bool, engine: Engine
     ) -> None:
         name = runtime.container
         await self._emit(job, "container", f"Verificando o container {name}")
@@ -604,18 +675,20 @@ class DockerRuntimes:
             await self._emit(job, "container", "Criando o container com as pastas montadas:")
             for path in plan.paths:
                 await self._emit(job, "container", f"  {path}")
-            await self._docker_ok(self._run_args(runtime, plan, self._home), "criar o container", timeout=120.0)
+            await self._docker_ok(self._run_args(runtime, plan, self._home, engine), "criar o container", timeout=120.0)
             await self._emit(job, "container", f"Container {name} criado e iniciado")
             return
         drift = self._mount_drift(info.mounts, plan, check_connections=plan.connections is not None)
         if drift["missing"] or drift["extra"]:
             raise InstallError("As pastas montadas no container estão defasadas; use Recriar para aplicar as atuais")
+        if hosts := missing_hosts(info, engine):
+            raise InstallError(hosts_drift_message(engine, hosts))
         if not info.running:
             await self._docker_ok(["start", name], "iniciar o container", timeout=launch.START_TIMEOUT_S)
         await self._emit(job, "container", f"Container {name} já existe com as pastas atuais; reaproveitado")
 
     @staticmethod
-    def _run_args(runtime: catalog.DockerRuntime, plan: MountPlan, home: Path) -> list[str]:
+    def _run_args(runtime: catalog.DockerRuntime, plan: MountPlan, home: Path, engine: Engine) -> list[str]:
         args = [
             "run", "-d",
             "--name", runtime.container,
@@ -630,6 +703,8 @@ class DockerRuntimes:
             "--restart", "no",
             "--user", "hadoop",
         ]  # fmt: skip
+        for entry in engine.extra_hosts:
+            args += ["--add-host", entry]
         for path in plan.paths:
             args += ["--mount", f"type=bind,source={path},target={path}"]
         return [*args, runtime.image]
@@ -665,38 +740,56 @@ class DockerRuntimes:
             raise InstallError("A validação do runtime falhou: " + (", ".join(failed) or f"código {result.returncode}"))
         return checks
 
-    async def _phase_kernelspec(self, job: Job, runtime: catalog.DockerRuntime, checks: dict[str, Any]) -> None:
+    async def _phase_kernelspec(
+        self, job: Job, runtime: catalog.DockerRuntime, checks: dict[str, Any], engine: Engine
+    ) -> None:
         await self._emit(job, "kernelspec", f"Gravando o kernelspec {runtime.kernel_name}")
         data = await asyncio.to_thread(launch.packages, runtime)
         data["versions"] = _versions(checks)
-        await asyncio.to_thread(kernelspec.write_kernelspec, self._home, runtime, data)
+        await asyncio.to_thread(kernelspec.write_kernelspec, self._home, runtime, data, None, engine.id)
 
     # --- stop / restart / remove ---
 
-    async def _control(self, runtime: catalog.DockerRuntime, kind: str, action: Callable[[ContainerInfo | None], None]) -> None:
-        """Roda `action` (bloqueante, em thread) sob o lock do runtime; exige Docker e container do app."""
+    async def _control(
+        self,
+        runtime: catalog.DockerRuntime,
+        kind: str,
+        action: Callable[[ContainerInfo | None], None],
+        engine: Engine | None = None,
+    ) -> None:
+        """Roda `action` (bloqueante, em thread) sob o lock do runtime; exige Docker e container do app.
+
+        Sem `engine`, age na engine selecionada; o encerramento do app passa cada engine alcançável.
+        """
         name = runtime.kernel_name
         if self._has_active_session(name):
             raise SessionsActive(runtime.key)
         if not self.try_acquire(name, "", kind):
             raise InstallInProgress(runtime.key)
         try:
-            if not await asyncio.to_thread(_docker_available):
+            if engine is None:
+                target, available = await asyncio.to_thread(_engine_status, self._engines)
+            else:
+                target, available = engine, await asyncio.to_thread(cli.is_available, env=env_for(engine))
+            if target is not None and target.id == "other":
+                raise EngineUnsupported
+            if target is None or not available:
                 raise DockerUnavailable
-            info = await asyncio.to_thread(inspect_container, runtime)
-            if info is not None and not info.owned_by(runtime):
-                raise ContainerForeign(runtime.container)
-            await asyncio.to_thread(action, info)
+            with self._engines.pinned(), use_engine(target):
+                info = await asyncio.to_thread(inspect_container, runtime)
+                if info is not None and not info.owned_by(runtime):
+                    raise ContainerForeign(runtime.container)
+                await asyncio.to_thread(action, info)
         finally:
             self.release(name)
 
-    async def stop(self, runtime: catalog.DockerRuntime) -> None:
+    async def stop(self, runtime: catalog.DockerRuntime, engine: Engine | None = None) -> None:
         def act(info: ContainerInfo | None) -> None:
             if info is None:
                 raise ContainerMissing(runtime.container)
             self._docker_must(["stop", "-t", "10", runtime.container], STOP_TIMEOUT_S, "parar")
 
-        await self._control(runtime, "stop", act)
+        await self._control(runtime, "stop", act, engine)
 
     async def restart(self, runtime: catalog.DockerRuntime) -> None:
         def act(info: ContainerInfo | None) -> None:

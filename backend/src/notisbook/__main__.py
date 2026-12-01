@@ -41,6 +41,7 @@ from .notislake.supervisor import NotislakeSupervisor, StartError
 from .onboarding import run_onboarding, saved_or_default_root
 from .runtimes.docker import catalog as docker_catalog
 from .runtimes.docker import cli as docker_cli
+from .runtimes.docker.engine import standalone_resolver, use_engine
 from .runtimes.docker.service import inspect_container
 
 # Prazo para a aba/WebSockets abertos soltarem o servidor: sem ele o 1º Ctrl+C espera sem limite e o 2º
@@ -203,34 +204,47 @@ def _resolve_root(cli_root: Path | None, home: Path) -> tuple[Path, str, bool]:
 def _stop_owned_containers() -> None:
     """Fallback síncrono pós-servidor: para (nunca remove) containers do catálogo com label de dono e ainda rodando.
 
-    Idempotente: o lifespan normalmente já parou tudo. SIGINT é ignorado aqui (prazo total limitado) para
-    um Ctrl+C a mais não abortar o `docker stop`.
+    Percorre toda engine alcançável (Docker Desktop e Colima) e pula as paradas com aviso. Idempotente: o
+    lifespan normalmente já parou tudo. SIGINT é ignorado aqui (prazo total limitado) para um Ctrl+C a mais
+    não abortar o `docker stop`.
     """
     deadline = time.monotonic() + FALLBACK_STOP_BUDGET_S
     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        if docker_cli.docker_binary() is None or not docker_cli.is_available(timeout=min(5.0, FALLBACK_STOP_BUDGET_S)):
+        if docker_cli.docker_binary() is None:
             print("Notisbook: Docker indisponível; containers dos runtimes não foram verificados.", file=sys.stderr)
             return
-        for runtime in docker_catalog.CATALOG:
-            remaining = deadline - time.monotonic()
-            if remaining <= 1:
-                print("Notisbook: prazo esgotado; verifique os containers dos runtimes Docker.", file=sys.stderr)
-                return
-            info = inspect_container(runtime)
-            if info is None or not info.running or not info.owned_by(runtime):
-                continue
-            print(f"Notisbook: parando container {runtime.container}…", file=sys.stderr, flush=True)
-            result = docker_cli.run(
-                ["stop", "-t", str(FALLBACK_STOP_GRACE_S), runtime.container],
-                timeout=max(1.0, deadline - time.monotonic()),
-            )
-            if result.returncode != 0:
-                print(f"Notisbook: não foi possível parar o container {runtime.container}.", file=sys.stderr)
+        engines, down = standalone_resolver().survey()
+        for label in down:
+            print(f"Notisbook: {label} não está em execução; containers dos runtimes nele não foram verificados.", file=sys.stderr)
+        for engine in engines:
+            with use_engine(engine):
+                if not _stop_owned_in_engine(engine.label, deadline):
+                    return
     except (docker_cli.DockerError, OSError) as exc:
         print(f"Notisbook: containers dos runtimes não foram parados ({exc}).", file=sys.stderr)
     finally:
         signal.signal(signal.SIGINT, previous)
+
+
+def _stop_owned_in_engine(label: str, deadline: float) -> bool:
+    """Para os containers de dono na engine ativa no contexto; False se o prazo total esgotou."""
+    for runtime in docker_catalog.CATALOG:
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            print("Notisbook: prazo esgotado; verifique os containers dos runtimes Docker.", file=sys.stderr)
+            return False
+        info = inspect_container(runtime)
+        if info is None or not info.running or not info.owned_by(runtime):
+            continue
+        print(f"Notisbook: parando container {runtime.container} ({label})…", file=sys.stderr, flush=True)
+        result = docker_cli.run(
+            ["stop", "-t", str(FALLBACK_STOP_GRACE_S), runtime.container],
+            timeout=max(1.0, deadline - time.monotonic()),
+        )
+        if result.returncode != 0:
+            print(f"Notisbook: não foi possível parar o container {runtime.container} ({label}).", file=sys.stderr)
+    return True
 
 
 def _start_notislake(supervisor: NotislakeSupervisor, sock: socket.socket) -> None:

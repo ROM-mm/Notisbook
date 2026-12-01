@@ -32,17 +32,23 @@ from ..runtimes.docker import catalog as docker_catalog
 from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_spec
 from ..runtimes.docker import launch as docker_launch
+from ..runtimes.docker.engine import Engine, env_for, use_engine
 from ..runtimes.docker.service import (
+    DOCKER_DOWN_MESSAGE,
+    ENGINE_UNSUPPORTED_MESSAGE,
     ContainerForeign,
     ContainerInfo,
     ContainerMissing,
     DockerRuntimes,
     DockerUnavailable,
+    EngineUnsupported,
     InstallInProgress,
     MountPlan,
     MountRejected,
     SessionsActive,
+    hosts_drift_message,
     inspect_container,
+    missing_hosts,
 )
 from ..runtimes.duckdb import kernelspec as duckdb_kernelspec
 from ..runtimes.duckdb.hook import build_bootstrap_code as build_duckdb_bootstrap_code
@@ -123,6 +129,7 @@ DOCKER_STOP_SKIPPED = (
     ContainerMissing,
     ContainerForeign,
     DockerUnavailable,
+    EngineUnsupported,
     InstallInProgress,
     SessionsActive,
     docker_cli.DockerError,
@@ -285,6 +292,9 @@ class KernelSession:
     # Runtime Docker da sessão (None no Local) e tag do kernel no container, usada pelo reaper do close.
     docker_runtime: docker_catalog.DockerRuntime | None = None
     docker_tag: str = ""
+    # Engine fixada durante a sessão (o kernel e o reaper falam com ela) e a liberação dessa fixação, chamada uma vez no close.
+    docker_engine: Engine | None = None
+    docker_unpin: Callable[[], None] | None = None
     # Token de runtime da sessão Docker ou DuckDB: emitido na criação, trocado no restart, revogado no close.
     runtime_tokens: RuntimeTokens | None = None
     runtime_grant: RuntimeGrant | None = None
@@ -676,15 +686,29 @@ class KernelSession:
                 log.warning("graceful shutdown failed for %s; killing", self.session_id, exc_info=True)
                 with contextlib.suppress(Exception):
                     await self.manager.shutdown_kernel(now=True)
-            await self._reap_docker_kernel()
+            try:
+                await self._reap_docker_kernel()
+            finally:
+                unpin, self.docker_unpin = self.docker_unpin, None
+                if unpin is not None:
+                    unpin()
 
     async def _reap_docker_kernel(self) -> None:
         """Mata o grupo do kernel no container: matar o `docker exec` local não encerra o que roda lá dentro."""
         runtime = self.docker_runtime
         if runtime is None:
             return
+        engine = self.docker_engine
+
+        def kill() -> bool:
+            # Na engine da sessão, não na que o resolver escolheria agora.
+            if engine is None:
+                return docker_launch.kill_kernel(runtime, self.docker_tag)
+            with use_engine(engine):
+                return docker_launch.kill_kernel(runtime, self.docker_tag)
+
         try:
-            await asyncio.wait_for(asyncio.to_thread(docker_launch.kill_kernel, runtime, self.docker_tag), DOCKER_KILL_WAIT)
+            await asyncio.wait_for(asyncio.to_thread(kill), DOCKER_KILL_WAIT)
         except (TimeoutError, docker_launch.LaunchError, docker_cli.DockerError, OSError) as exc:
             log.warning("kernel of session %s may still run in the container: %s", self.session_id, type(exc).__name__)
 
@@ -868,18 +892,26 @@ class KernelService:
             log.warning("orphan kernel sweep skipped: %s", type(exc).__name__)
 
     async def _sweep_running_containers(self) -> None:
-        if not await asyncio.to_thread(docker_cli.is_available):
+        """Varre só a engine selecionada: o kernel órfão mora no container dela."""
+        docker = self._docker
+        if docker is None:
             return
-        for runtime in docker_catalog.CATALOG:
-            info = await asyncio.to_thread(inspect_container, runtime)
-            if info is None or not info.running or not info.owned_by(runtime):
-                continue
-            killed = await asyncio.to_thread(docker_launch.sweep, runtime)
-            if killed:
-                log.info("swept %d orphan kernel(s) in container of runtime %s", killed, runtime.key)
+        engine = await asyncio.to_thread(docker.engines.resolve)
+        if engine is None or engine.id == "other":
+            return
+        if not await asyncio.to_thread(docker_cli.is_available, env=env_for(engine)):
+            return
+        with use_engine(engine):
+            for runtime in docker_catalog.CATALOG:
+                info = await asyncio.to_thread(inspect_container, runtime)
+                if info is None or not info.running or not info.owned_by(runtime):
+                    continue
+                killed = await asyncio.to_thread(docker_launch.sweep, runtime)
+                if killed:
+                    log.info("swept %d orphan kernel(s) in container of runtime %s", killed, runtime.key)
 
     async def stop_docker_runtimes(self) -> None:
-        """No encerramento do app: para (sem remover) os containers do app; falhas não travam o shutdown."""
+        """No encerramento do app: para (sem remover) os containers do app em toda engine alcançável; falhas não travam o shutdown."""
         task, self._sweep_task = self._sweep_task, None
         if task is not None and not task.done():
             task.cancel()
@@ -887,16 +919,27 @@ class KernelService:
         docker = self._docker
         if docker is None:
             return
-        for runtime in docker_catalog.CATALOG:
-            try:
-                await asyncio.wait_for(docker.stop(runtime), DOCKER_STOP_WAIT)
-            except DOCKER_STOP_SKIPPED as exc:  # container ausente, Docker fora do ar, timeout: nada a parar
-                log.warning("container %s was not stopped at shutdown: %s", runtime.container, type(exc).__name__)
+        try:
+            engines = await asyncio.wait_for(asyncio.to_thread(docker.engines.reachable_engines), DOCKER_STOP_WAIT)
+        except DOCKER_STOP_SKIPPED as exc:
+            log.warning("docker engines were not enumerated at shutdown: %s", type(exc).__name__)
+            return
+        for engine in engines:
+            for runtime in docker_catalog.CATALOG:
+                try:
+                    await asyncio.wait_for(docker.stop(runtime, engine), DOCKER_STOP_WAIT)
+                except ContainerMissing:  # normal: o container só existe na engine em que foi instalado
+                    continue
+                except DOCKER_STOP_SKIPPED as exc:  # Docker fora do ar, timeout: nada a parar
+                    log.warning(
+                        "container %s was not stopped at shutdown (%s): %s", runtime.container, engine.id, type(exc).__name__
+                    )
 
-    async def _prepare_docker(self, runtime: docker_catalog.DockerRuntime) -> MountPlan:
+    async def _prepare_docker(self, runtime: docker_catalog.DockerRuntime) -> tuple[MountPlan, Engine]:
         """Garante que o runtime Docker pode abrir um kernel e deixa o container rodando; levanta `DockerRuntimeError`.
 
-        Devolve o plano de montagens validado, de onde saem as pastas que o token de runtime da sessão alcança.
+        Devolve o plano de montagens validado, de onde saem as pastas que o token de runtime da sessão alcança,
+        e a engine em que o container vive (o chamador a fixa enquanto a sessão durar).
         """
         docker = self._docker
         if docker is None:
@@ -904,18 +947,26 @@ class KernelService:
         sweep = self._sweep_task
         if sweep is not None and not sweep.done():
             await asyncio.shield(sweep)
-        if not await asyncio.to_thread(docker_cli.is_available):
-            raise DockerRuntimeError(503, "Docker indisponível: inicie o Colima (ou o daemon Docker) e tente de novo")
-        info = await self._inspect_docker(runtime)
-        plan = await self._check_docker_mounts(docker, info)
-        self._refuse_if_mutating(docker, runtime)
-        if not info.running:
-            try:
-                await asyncio.to_thread(docker_launch.ensure_started, runtime)
-            except (docker_launch.LaunchError, docker_cli.DockerError) as exc:
-                raise DockerRuntimeError(503, f"Não foi possível iniciar o container do runtime Docker: {exc}") from exc
-        await asyncio.to_thread(self._refresh_docker_spec, runtime)
-        return plan
+        engine = await asyncio.to_thread(docker.engines.resolve)
+        if engine is not None and engine.id == "other":
+            raise DockerRuntimeError(409, ENGINE_UNSUPPORTED_MESSAGE)
+        if engine is None or not await asyncio.to_thread(docker_cli.is_available, env=env_for(engine)):
+            raise DockerRuntimeError(503, DOCKER_DOWN_MESSAGE)
+        with use_engine(engine):
+            installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
+            info = await self._inspect_docker(runtime, engine, installed)
+            plan = await self._check_docker_mounts(docker, info, engine)
+            self._refuse_if_mutating(docker, runtime)
+            if not info.running:
+                try:
+                    await asyncio.to_thread(docker_launch.ensure_started, runtime)
+                except (docker_launch.LaunchError, docker_cli.DockerError) as exc:
+                    raise DockerRuntimeError(503, f"Não foi possível iniciar o container do runtime Docker: {exc}") from exc
+            await asyncio.to_thread(self._refresh_docker_spec, runtime, engine)
+        return plan, engine
+
+    def _read_docker_registration(self, runtime: docker_catalog.DockerRuntime) -> dict[str, Any] | None:
+        return docker_spec.read_registration(self._home, runtime)
 
     def _resolve_s3a(self, *, docker: bool) -> S3AResolution:
         """Resolve a conexão S3A (`objectstore.resolve`) e gera as opções do kernel, local ou Docker.
@@ -999,11 +1050,20 @@ class KernelService:
             )
 
     @staticmethod
-    async def _inspect_docker(runtime: docker_catalog.DockerRuntime) -> ContainerInfo:
+    async def _inspect_docker(
+        runtime: docker_catalog.DockerRuntime, engine: Engine, installed_engine: str | None
+    ) -> ContainerInfo:
         try:
             info = await asyncio.to_thread(inspect_container, runtime)
         except docker_cli.DockerError as exc:
             raise DockerRuntimeError(503, "Docker não respondeu ao consultar o container do runtime") from exc
+        if info is None and installed_engine not in (None, "unknown", engine.id):
+            # Nunca `docker start` às cegas: o container instalado vive em outra engine.
+            raise DockerRuntimeError(
+                409,
+                f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id}: "
+                "instale ou recrie o runtime aqui (Settings › Runtimes)",
+            )
         if info is None:
             raise DockerRuntimeError(
                 409,
@@ -1014,13 +1074,15 @@ class KernelService:
         return info
 
     @staticmethod
-    async def _check_docker_mounts(docker: DockerRuntimes, info: ContainerInfo) -> MountPlan:
+    async def _check_docker_mounts(docker: DockerRuntimes, info: ContainerInfo, engine: Engine) -> MountPlan:
         try:
             plan = await asyncio.to_thread(docker.plan_mounts, None)
         except MountRejected as exc:
             raise DockerRuntimeError(409, f"A pasta atual não serve ao runtime Docker ({exc.field}): {exc.message}") from exc
         except OSError as exc:
             raise DockerRuntimeError(503, "Não foi possível preparar as pastas do runtime Docker") from exc
+        if hosts := missing_hosts(info, engine):
+            raise DockerRuntimeError(409, f"{hosts_drift_message(engine, hosts)} no runtime Docker (Settings › Runtimes)")
         required = {str(plan.notebooks)}
         if required - set(info.mounts):
             raise DockerRuntimeError(
@@ -1038,11 +1100,15 @@ class KernelService:
                 return replace(plan, connections=connections)
         return plan
 
-    def _refresh_docker_spec(self, runtime: docker_catalog.DockerRuntime) -> None:
-        """Regrava o kernelspec se o `argv[0]` não for o Python deste app (ex.: venv recriada)."""
+    def _refresh_docker_spec(self, runtime: docker_catalog.DockerRuntime, engine: Engine) -> None:
+        """Regrava o kernelspec se o `argv[0]` não for o Python deste app (ex.: venv recriada), mantendo a engine instalada."""
         spec = self._specs.get_kernel_spec(runtime.kernel_name)
         if not spec.argv or spec.argv[0] != sys.executable:
-            docker_spec.write_kernelspec(self._home, runtime)
+            installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
+            # O container existe nesta engine (checado antes); spec sem o campo passa a registrá-la.
+            docker_spec.write_kernelspec(
+                self._home, runtime, engine=engine.id if installed in (None, "unknown") else installed
+            )
 
     def _ensure_log4j2(self, spec: Any) -> None:
         """Keep the log4j2 config of a Notisbook-managed Spark env current; never blocks the start."""
@@ -1154,6 +1220,7 @@ class KernelService:
         # Sem o metadata do kernelspec (só chega após o await) o DuckDB não é visível; docker e local já se decidem aqui.
         docker_runtime = docker_catalog.by_kernel_name(kernel_name)
         is_docker = docker_runtime is not None
+        docker_engine: Engine | None = None
         s3a = self._resolve_s3a(docker=is_docker)
         session_id = uuid.uuid4().hex
         # Registered before the spec lookup so has_session sees the session during the whole arranque.
@@ -1183,9 +1250,10 @@ class KernelService:
                 # O DuckDB só usa s3a (sem pastas locais): roots vazio; o fingerprint libera a gravação em s3a.
                 runtime_grant = RuntimeGrant(session_id=session_id, roots=(), s3a_fingerprint=s3a.fingerprint)
             elif docker_runtime is not None:
+                docker_plan, docker_engine = await self._prepare_docker(docker_runtime)
                 runtime_grant = self._runtime_grant(
                     session_id,
-                    await self._prepare_docker(docker_runtime),
+                    docker_plan,
                     s3a.fingerprint,
                     glue=docker_runtime.key == "glue",
                 )
@@ -1225,13 +1293,19 @@ class KernelService:
                 s3a_notice=s3a.notice,
                 docker_runtime=docker_runtime,
                 docker_tag=docker_launch.tag_for(connection_file) if docker_runtime is not None else "",
+                docker_engine=docker_engine,
                 runtime_tokens=self.runtime_tokens if (docker_runtime is not None or is_duckdb) else None,
                 runtime_grant=runtime_grant,
             )
             session.issue_runtime_token()
             env = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV}
-            if docker_runtime is not None:
+            if docker_runtime is not None and docker_engine is not None and self._docker is not None:
                 env[docker_launch.PORT_ENV] = str(self._port)
+                # DOCKER_HOST da engine fixada, sem DOCKER_CONTEXT: `launch` e `docker exec` herdam este env e caem na mesma engine.
+                env = env_for(docker_engine, env)
+                resolver = self._docker.engines
+                resolver.pin()
+                session.docker_unpin = resolver.unpin
             try:
                 await session.start(env, cwd)
             except Exception:

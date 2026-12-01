@@ -84,6 +84,7 @@ def create_app(
         app.state.jobs,
         lambda: app.state.store.root,
         kernels.has_session,
+        engines=resolver,
     )
     kernels.bind_docker(app.state.docker)
     kernels.bind_notislake(notislake)

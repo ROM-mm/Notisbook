@@ -8,10 +8,12 @@ from pydantic import BaseModel
 
 from ..runtimes.docker import catalog, cli
 from ..runtimes.docker.service import (
+    ENGINE_UNSUPPORTED_MESSAGE,
     ContainerForeign,
     ContainerMissing,
     DockerRuntimes,
     DockerUnavailable,
+    EngineUnsupported,
     InstallInProgress,
     MountPlan,
     MountRejected,
@@ -60,7 +62,9 @@ async def _guarded(call: Any, runtime: catalog.DockerRuntime) -> None:
     except InstallInProgress as exc:
         raise HTTPException(409, "Há outra operação em andamento neste runtime") from exc
     except DockerUnavailable as exc:
-        raise HTTPException(503, "Docker indisponível: inicie o Colima (ou o daemon Docker)") from exc
+        raise HTTPException(503, "Docker indisponível: inicie o Docker Desktop ou o Colima") from exc
+    except EngineUnsupported as exc:
+        raise HTTPException(409, ENGINE_UNSUPPORTED_MESSAGE) from exc
     except ContainerForeign as exc:
         raise HTTPException(409, "O container com esse nome não pertence ao Notisbook; ele não foi alterado") from exc
     except ContainerMissing as exc:

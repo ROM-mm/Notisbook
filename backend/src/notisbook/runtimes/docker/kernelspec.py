@@ -52,7 +52,16 @@ def kernelspec_dir(home: Path, runtime: catalog.DockerRuntime) -> Path:
     return kernels_dir(home) / runtime.kernel_name
 
 
-def build_spec(runtime: catalog.DockerRuntime, python: str) -> dict[str, Any]:
+def build_spec(runtime: catalog.DockerRuntime, python: str, engine: str | None = None) -> dict[str, Any]:
+    """`engine` é o id da engine onde o runtime foi instalado; omitido, o campo não é gravado."""
+    metadata: dict[str, Any] = {
+        "key": runtime.key,
+        "image": runtime.image,
+        "container": runtime.container,
+        "formats": list(runtime.formats),
+    }
+    if engine:
+        metadata["engine"] = engine
     return {
         # `-I` mantém a pasta do notebook (cwd) fora do sys.path do launcher.
         "argv": [
@@ -68,14 +77,7 @@ def build_spec(runtime: catalog.DockerRuntime, python: str) -> dict[str, Any]:
         "display_name": runtime.label,
         "language": "python",
         "interrupt_mode": "message",
-        "metadata": {
-            METADATA_KEY: {
-                "key": runtime.key,
-                "image": runtime.image,
-                "container": runtime.container,
-                "formats": list(runtime.formats),
-            }
-        },
+        "metadata": {METADATA_KEY: metadata},
     }
 
 
@@ -84,6 +86,7 @@ def write_kernelspec(
     runtime: catalog.DockerRuntime,
     packages: dict[str, Any] | None = None,
     python: str | None = None,
+    engine: str | None = None,
 ) -> Path:
     """Cria ou substitui o kernelspec de forma atômica; `kernel.json` sai por último (é ele que registra)."""
     target = kernelspec_dir(home, runtime)
@@ -91,7 +94,7 @@ def write_kernelspec(
     if packages is not None:
         _write_json_atomic(target / PACKAGES_FILE, packages)
     _write_json_atomic(
-        target / "kernel.json", build_spec(runtime, python or sys.executable)
+        target / "kernel.json", build_spec(runtime, python or sys.executable, engine)
     )
     return target / "kernel.json"
 
@@ -117,6 +120,14 @@ def read_registration_at(spec_dir: Path, runtime: catalog.DockerRuntime) -> dict
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return meta if isinstance(meta, dict) and meta.get("key") == runtime.key else None
+
+
+def installed_engine(registration: dict[str, Any] | None) -> str | None:
+    """Id da engine do registro; `unknown` em kernelspecs anteriores ao campo; None sem registro."""
+    if registration is None:
+        return None
+    engine = registration.get("engine")
+    return engine if isinstance(engine, str) and engine else "unknown"
 
 
 def is_ours_at(spec_dir: Path, runtime: catalog.DockerRuntime) -> bool:

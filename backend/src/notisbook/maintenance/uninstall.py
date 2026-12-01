@@ -24,6 +24,7 @@ from ..notislake.supervisor import (
 from ..runtimes.docker import catalog as docker_catalog
 from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_kernelspec
+from ..runtimes.docker.engine import Engine, standalone_resolver, use_engine
 from ..runtimes.docker.service import (
     HOME_LABEL,
     LEGACY_WAREHOUSE_DIR,
@@ -161,13 +162,21 @@ def _mounted_from(info: ContainerInfo, home: Path) -> bool:
     return any(_same_path(mount, legacy) for mount in info.mounts)
 
 
-def _assess_container(home: Path) -> str:
-    """`ours` | `absent` | `foreign` | `other_home` | `unavailable`; só leitura."""
+@dataclass(frozen=True)
+class _EngineContainer:
+    """Estado do container numa engine; `engine` é None quando a engine não foi verificada (parada)."""
+
+    label: str
+    state: str
+    engine: Engine | None = None
+
+
+def _assess_in(engine: Engine, home: Path) -> str:
+    """`ours` | `absent` | `foreign` | `other_home` | `unavailable` na engine dada; só leitura."""
     runtime = docker_catalog.CATALOG[0]
     try:
-        if docker_cli.docker_binary() is None or not docker_cli.is_available():
-            return "unavailable"
-        info = inspect_container(runtime)
+        with use_engine(engine):
+            info = inspect_container(runtime)
     except docker_cli.DockerError:
         return "unavailable"
     if info is None:
@@ -177,17 +186,27 @@ def _assess_container(home: Path) -> str:
     return "ours" if _mounted_from(info, home) else "other_home"
 
 
-def _remove_container(home: Path) -> str | None:
-    """Para e remove o container desta pasta. Devolve o estado avaliado; `DockerError` se o docker falhar."""
-    state = _assess_container(home)
-    if state != "ours":
-        return state
+def _assess_containers(home: Path) -> list[_EngineContainer]:
+    """Avalia o container em cada engine alcançável e lista as engines paradas como não verificadas."""
+    engines, down = standalone_resolver().survey()
+    found = [_EngineContainer(engine.label, _assess_in(engine, home), engine) for engine in engines]
+    found += [_EngineContainer(label, "unavailable") for label in down]
+    return found
+
+
+def _remove_containers(home: Path) -> list[_EngineContainer]:
+    """Para e remove o container desta pasta em cada engine onde é nosso; `DockerError` se o docker falhar."""
     name = docker_catalog.CATALOG[0].container
-    docker_cli.run(["stop", "-t", str(DOCKER_STOP_GRACE_S), name], timeout=DOCKER_TIMEOUT_S)
-    result = docker_cli.run(["rm", "-f", name], timeout=DOCKER_TIMEOUT_S)
-    if result.returncode != 0:
-        raise docker_cli.DockerError("docker rm: could not remove the container")
-    return state
+    results = _assess_containers(home)
+    for item in results:
+        if item.state != "ours" or item.engine is None:
+            continue
+        with use_engine(item.engine):
+            docker_cli.run(["stop", "-t", str(DOCKER_STOP_GRACE_S), name], timeout=DOCKER_TIMEOUT_S)
+            result = docker_cli.run(["rm", "-f", name], timeout=DOCKER_TIMEOUT_S)
+        if result.returncode != 0:
+            raise docker_cli.DockerError(f"docker rm: could not remove the container ({item.label})")
+    return results
 
 
 def _docker_spec_is_ours(spec_dir: Path) -> bool:
@@ -208,25 +227,26 @@ def _kernel_names(home: Path) -> list[str]:
     return names
 
 
-def _container_line(state: str) -> str:
-    runtime = docker_catalog.CATALOG[0]
+def _container_line(item: _EngineContainer) -> str:
+    name = docker_catalog.CATALOG[0].container
+    prefix = f"Docker container {name} on {item.label}"
     return {
-        "ours": f"Docker container {runtime.container} (stop and remove)",
-        "absent": f"Docker container {runtime.container} (not present)",
-        "foreign": f"Docker container {runtime.container} (not created by Notisbook; left alone)",
-        "other_home": f"Docker container {runtime.container} (belongs to another data folder; left alone)",
-        "unavailable": f"Docker container {runtime.container} (Docker is unavailable; not checked)",
-    }[state]
+        "ours": f"{prefix} (stop and remove)",
+        "absent": f"{prefix} (not present)",
+        "foreign": f"{prefix} (not created by Notisbook; left alone)",
+        "other_home": f"{prefix} (belongs to another data folder; left alone)",
+        "unavailable": f"{prefix} (engine is not running; not checked)",
+    }[item.state]
 
 
-def _print_inventory(home: Path, env: toolenv.ToolEnv, container: str) -> None:
+def _print_inventory(home: Path, env: toolenv.ToolEnv, containers: list[_EngineContainer]) -> None:
     remove = [_Item(f"uv tool 'notisbook' {env.version}" if env.managed else "uv tool 'notisbook' (not installed as a uv tool; skipped)")]
     dist = _dist_dir()
     if dist is not None:
         remove.append(_Item(f"Storage package {dist}", _path_size(dist)))
     remove += [_Item(str(p), _path_size(p)) for p in _remove_paths(home)]
     remove += [_Item(f"Jupyter kernel '{name}'") for name in _kernel_names(home)]
-    remove.append(_Item(_container_line(container)))
+    remove += [_Item(_container_line(item)) for item in containers]
     print("Notisbook will REMOVE:")
     for item in remove:
         print(f"  - {item.label}" + (f" ({_human(item.size)})" if item.size is not None else ""))
@@ -256,20 +276,24 @@ def _confirmed(assume_yes: bool) -> bool:
 def _clean_container(home: Path, failures: list[str]) -> None:
     runtime = docker_catalog.CATALOG[0]
     try:
-        state = _remove_container(home)
+        results = _remove_containers(home)
     except docker_cli.DockerError as exc:
         failures.append(str(exc))
         return
-    if state == "unavailable":
-        print(
-            f"Notisbook: Docker is unavailable; container {runtime.container} was not checked. If it exists and is yours, "
-            f"remove it later with: docker rm -f {runtime.container}",
-            file=sys.stderr,
-        )
-    elif state == "ours":
-        print(f"Removed container {runtime.container}.")
-    if state not in ("ours", "absent"):
+    for item in results:
+        if item.state == "unavailable":
+            print(
+                f"Notisbook: {item.label} is not running; container {runtime.container} was not checked there. If it exists "
+                f"and is yours, remove it later with: docker rm -f {runtime.container}",
+                file=sys.stderr,
+            )
+        elif item.state == "ours":
+            print(f"Removed container {runtime.container} ({item.label}).")
+    checked = [item.state for item in results if item.engine is not None]
+    # Sem engine alcançável nada foi verificado; com alguma, valem só as verificadas (as paradas já foram avisadas).
+    if not checked or any(state not in ("ours", "absent") for state in checked):
         return
+    state = "ours" if "ours" in checked else "absent"
     # Sem container nosso por perto, só o kernelspec que aponta para este ambiente é do app.
     home_spec = docker_kernelspec.kernelspec_dir(home, runtime)
     legacy_spec = spark_kernelspec.legacy_kernels_dir() / runtime.kernel_name
@@ -344,7 +368,7 @@ def run(*, assume_yes: bool) -> int:
     if env.orphaned:
         print("Notisbook: `uv` was not found in PATH, so the tool cannot be removed. Install or expose uv and retry.", file=sys.stderr)
         return 1
-    _print_inventory(home, env, _assess_container(home))
+    _print_inventory(home, env, _assess_containers(home))
     if not _confirmed(assume_yes):
         return 1
     try:
