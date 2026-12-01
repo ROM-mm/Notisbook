@@ -33,8 +33,9 @@ const LINUX_UV = (
 
 const LINUX_JAVA_HOME = <>then set JAVA_HOME to the JDK (Notisbook finds it only through JAVA_HOME on Linux)</>;
 
-function linuxHints(jdk17: string, jdk21: string): Hints {
-  return { uv: LINUX_UV, spark3: cmd(jdk17), spark4: cmd(jdk21), javaHome: LINUX_JAVA_HOME };
+/** No Linux o backend vê um JDK só (JAVA_HOME): o 17 atende Spark 3.x e 4.x, então as duas linhas sugerem o 17. */
+function linuxHints(jdk17: string): Hints {
+  return { uv: LINUX_UV, spark3: cmd(jdk17), spark4: cmd(jdk17), javaHome: LINUX_JAVA_HOME };
 }
 
 /** Mapeamento central família → dicas; família ausente (backend antigo) cai em macOS. */
@@ -45,11 +46,11 @@ const HINTS: Record<Family, Hints> = {
     spark4: cmd("brew install --cask temurin@21"),
     javaHome: null,
   },
-  debian: linuxHints("sudo apt-get install -y openjdk-17-jdk", "sudo apt-get install -y openjdk-21-jdk"),
-  fedora: linuxHints("sudo dnf install -y java-17-openjdk-devel", "sudo dnf install -y java-21-openjdk-devel"),
+  debian: linuxHints("sudo apt-get install -y openjdk-17-jdk"),
+  fedora: linuxHints("sudo dnf install -y java-17-openjdk-devel"),
   generic: {
     uv: LINUX_UV,
-    spark3: <>install JDK 17/21 with your package manager and set JAVA_HOME</>,
+    spark3: <>install JDK 17 with your package manager and set JAVA_HOME</>,
     spark4: <>install JDK 17/21 with your package manager and set JAVA_HOME</>,
     javaHome: null,
   },
