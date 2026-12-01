@@ -9,6 +9,7 @@ from typing import Any
 import psutil
 from fastapi import APIRouter, Depends, Request, WebSocket
 
+from ..platform_support import host_family, host_platform
 from ..security import guard_websocket, require_token, require_trusted_host
 from ..spark.prereqs import check_prereqs
 
@@ -53,7 +54,7 @@ async def health() -> dict[str, str]:
 
 @router.get("/system/prereqs", dependencies=[Depends(require_token)])
 async def prereqs() -> dict[str, Any]:
-    return (await check_prereqs()).as_dict()
+    return {**(await check_prereqs()).as_dict(), "platform": host_platform(), "family": host_family()}
 
 
 @router.get("/system/resources", dependencies=[Depends(require_token), Depends(require_trusted_host)])
