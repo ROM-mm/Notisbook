@@ -289,7 +289,8 @@ warn_path() {
   say ""
   say "$bindir is not in your PATH. Add it to your shell profile, for example:"
   say "  export PATH=\"$bindir:\$PATH\""
-  say "or run: uv tool update-shell"
+  # Absolute path: the user's PATH may lack uv when ensure_uv installed it here.
+  say "or run: $(command -v uv || echo uv) tool update-shell"
 }
 
 warn_brew() {
