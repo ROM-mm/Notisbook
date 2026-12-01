@@ -465,8 +465,15 @@ do_install() {
     runtimes_note="Default runtimes are installed only on the first install; add them in Settings › Runtimes."
   fi
 
-  # Clear only on a terminal and only when nothing failed: the runtime and samples warnings must stay on screen.
-  if [ -t 1 ] && [ "$runtimes_failed" = 0 ] && [ "$samples_failed" = 0 ]; then
+  # Outside the fresh block: runs on install and on update, so the bundled Dockerfile follows the release.
+  integrations_failed=0
+  if ! "$bin" --sync-integrations </dev/null; then
+    integrations_failed=1
+    warn "could not sync the integrations folder; the app still works without it"
+  fi
+
+  # Clear only on a terminal and only when nothing failed: the runtime, samples and integrations warnings must stay on screen.
+  if [ -t 1 ] && [ "$runtimes_failed" = 0 ] && [ "$samples_failed" = 0 ] && [ "$integrations_failed" = 0 ]; then
     # Home + erase display only: the scrollback must survive, so avoid the tool that also erases it.
     printf '\033[H\033[2J'
   fi
