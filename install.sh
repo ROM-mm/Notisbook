@@ -312,9 +312,8 @@ warn_path() {
   say "  export PATH=\"$bindir:\$PATH\""
   say "To make it permanent, add that line to $rc_file."
   case "$path_family" in
-    fedora)
-      say "Fedora's default ~/.bashrc already does this, so a new terminal is enough."
-      ;;
+    # Explicit empty branch: without it fedora would fall into *) and get the update-shell hint.
+    fedora) ;;
     debian)
       # Debian's ~/.profile adds ~/.local/bin only at login, and only if the folder already existed.
       say "On Debian/Ubuntu, new logins also pick it up from ~/.profile (on a desktop, log out and back in)."
