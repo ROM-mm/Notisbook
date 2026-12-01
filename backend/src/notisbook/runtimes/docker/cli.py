@@ -1,7 +1,8 @@
 """Execução do CLI `docker` (argv fixo, sem shell) e checagem de disponibilidade.
 
-O contexto/endpoint do Docker é o do ambiente do operador (DOCKER_HOST, contexto ativo); este módulo
-nunca o altera. O argv completo nunca é logado nem incluído em exceções, pois pode carregar caminhos
+A engine vem do ambiente de cada subprocess: o provedor registrado no boot (`set_env_provider`, ver
+`engine.py`) injeta `DOCKER_HOST` sem `DOCKER_CONTEXT`; sem provedor (processo `launch`) vale o ambiente
+herdado. Este módulo nunca altera o contexto global do operador. O argv completo nunca é logado nem incluído em exceções, pois pode carregar caminhos
 do operador; mensagens citam só o subcomando. A saída exibida ao usuário troca `$HOME` por `~`.
 """
 
@@ -10,7 +11,7 @@ import codecs
 import logging
 import shutil
 import subprocess
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +46,21 @@ def redact_home(text: str) -> str:
     return text
 
 
+_env_provider: Callable[[], Mapping[str, str] | None] | None = None
+
+
+def set_env_provider(provider: Callable[[], Mapping[str, str] | None] | None) -> None:
+    """Registra (ou remove, com None) quem fornece o env dos subprocessos; pode bloquear em sondagem."""
+    global _env_provider
+    _env_provider = provider
+
+
+def _resolve_env(env: Mapping[str, str] | None) -> Mapping[str, str] | None:
+    if env is not None:
+        return env
+    return _env_provider() if _env_provider is not None else None
+
+
 def _binary() -> str:
     binary = docker_binary()
     if binary is None:
@@ -57,6 +73,7 @@ def run(
     *,
     timeout: float = DEFAULT_TIMEOUT_S,
     input_text: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> CliResult:
     """Executa `docker <args>` e devolve o resultado; só sobe DockerError para CLI ausente ou timeout."""
     verb = args[0] if args else ""
@@ -70,6 +87,7 @@ def run(
             errors="replace",
             timeout=timeout,
             check=False,
+            env=_resolve_env(env),
             stdin=None if input_text is not None else subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as exc:
@@ -81,11 +99,13 @@ def run(
     return CliResult(completed.returncode, completed.stdout, completed.stderr)
 
 
-def is_available(timeout: float = AVAILABILITY_TIMEOUT_S) -> bool:
+def is_available(
+    timeout: float = AVAILABILITY_TIMEOUT_S, env: Mapping[str, str] | None = None
+) -> bool:
     """True se o daemon responde; qualquer falha (CLI ausente, Colima parado, timeout) devolve False."""
     try:
         return (
-            run(["info", "--format", "{{.ServerVersion}}"], timeout=timeout).returncode
+            run(["info", "--format", "{{.ServerVersion}}"], timeout=timeout, env=env).returncode
             == 0
         )
     except DockerError as exc:
@@ -98,13 +118,16 @@ async def stream(
     emit: Callable[[str], Awaitable[None]],
     *,
     timeout: float,
+    env: Mapping[str, str] | None = None,
 ) -> int:
     """Executa `docker <args>` enviando cada linha (stdout+stderr, com `$HOME`→`~`) a `emit`; devolve o código de saída."""
     verb = args[0] if args else ""
     try:
+        resolved_env = await asyncio.to_thread(_resolve_env, env)
         process = await asyncio.create_subprocess_exec(
             _binary(),
             *args,
+            env=resolved_env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
