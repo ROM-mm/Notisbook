@@ -208,7 +208,7 @@ sums_check() {
 hint_java() {
   [ "$1" = "macos" ] && return 0
   # The Spark backend finds the JDK only through JAVA_HOME on Linux.
-  [ -x "${JAVA_HOME:-}/bin/java" ] && return 0
+  [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ] && return 0
   say ""
   if command -v java >/dev/null 2>&1; then
     say "Note: the Spark runtime needs a JDK 17 or 21 and finds it only through JAVA_HOME,"
