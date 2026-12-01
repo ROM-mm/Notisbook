@@ -234,7 +234,10 @@ class EngineResolver:
         self.config_error = config_error
         self._environ = environ
         self._clock = clock
-        self._lock = threading.RLock()
+        # `_lock` guarda o cache (só seções curtas, nunca sonda); `_pins_lock` guarda `_pins`.
+        # Ordem de aquisição: `_lock` -> `_pins_lock`; pin/unpin só pegam `_pins_lock`, então não esperam por I/O.
+        self._lock = threading.Lock()
+        self._pins_lock = threading.Lock()
         self._engine: Engine | None = None
         self._resolved_at: float | None = None
         self._pins = 0
@@ -260,12 +263,16 @@ class EngineResolver:
             return self._engine
 
     def pin(self) -> None:
-        with self._lock:
+        with self._pins_lock:
             self._pins += 1
 
     def unpin(self) -> None:
-        with self._lock:
+        with self._pins_lock:
             self._pins = max(0, self._pins - 1)
+
+    def _pin_count(self) -> int:
+        with self._pins_lock:
+            return self._pins
 
     @contextmanager
     def pinned(self) -> Iterator[None]:
@@ -276,7 +283,11 @@ class EngineResolver:
             self.unpin()
 
     def resolve(self, *, force: bool = False) -> Engine | None:
-        """Engine atual (None = indisponível); re-sonda só com TTL vencido e nada fixado, ou se a fixada caiu."""
+        """Engine atual (None = indisponível); re-sonda só com TTL vencido e nada fixado, ou se a fixada caiu.
+
+        As sondas rodam fora de `_lock`; resolves concorrentes seguem "última escrita vence", exceto que um
+        pin tomado durante a sondagem mantém a engine que estava em cache.
+        """
         with self._lock:
             fresh = (
                 self._resolved_at is not None
@@ -284,14 +295,27 @@ class EngineResolver:
             )
             if not force and fresh:
                 return self._engine
-            if not force and self._pins > 0 and self._engine is not None:
-                if _probe_os(self._engine.docker_host, self._env()) is not None:
+            seen = self._engine
+            pinned_at_start = self._pin_count() > 0
+        if not force and pinned_at_start and seen is not None:
+            if _probe_os(seen.docker_host, self._env()) is not None:
+                with self._lock:
                     self._resolved_at = self._clock()
-                    return self._engine
-                logger.warning("Engine Docker fixada indisponível; re-resolvendo")
-            self._engine = self._resolve_uncached()
+                return seen
+            logger.warning("Engine Docker fixada indisponível; re-resolvendo")
+        resolved = self._resolve_uncached()
+        with self._lock:
+            if (
+                not pinned_at_start
+                and self._engine is seen
+                and seen is not None
+                and self._pin_count() > 0
+            ):
+                self._resolved_at = self._clock()
+                return seen
+            self._engine = resolved
             self._resolved_at = self._clock()
-            return self._engine
+            return resolved
 
     def survey(self, deadline: float | None = None) -> EngineSurvey:
         """Classifica as engines conhecidas e sonda cada uma uma só vez. Bloqueante.

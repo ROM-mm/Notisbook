@@ -454,6 +454,11 @@ class DockerRuntimes:
     def engines(self) -> EngineResolver:
         return self._engines
 
+    @property
+    def engine_error(self) -> str | None:
+        """Mensagem de `NOTISBOOK_DOCKER_ENGINE` inválido; None com configuração válida."""
+        return self._engines.config_error
+
     def try_acquire(self, name: str, job_id: str, kind: str) -> bool:
         """Lock por runtime, compartilhado por instalação, recriação, stop, restart e remoção."""
         if name in self._active:
@@ -540,6 +545,7 @@ class DockerRuntimes:
             "dockerfile": await asyncio.to_thread(_dockerfile_info, runtime),
             "available": available,
             "engine": _engine_state(engine),
+            "engine_error": self._engines.config_error,
             "installed_engine": kernelspec.installed_engine(registration),
             "installed": registration is not None,
             "busy": self.is_mutating(runtime.kernel_name),

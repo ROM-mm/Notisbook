@@ -78,7 +78,11 @@ async def _guarded(call: Any, runtime: catalog.DockerRuntime) -> None:
 @router.get("/runtimes")
 async def list_runtimes(service: Service, connections_dir: ConnectionsDir = None) -> dict[str, Any]:
     states = [await service.describe(runtime, connections_dir) for runtime in catalog.CATALOG]
-    return {"available": all(state["available"] for state in states), "runtimes": states}
+    return {
+        "available": all(state["available"] for state in states),
+        "engine_error": service.engine_error,
+        "runtimes": states,
+    }
 
 
 @router.post("/runtimes/{key}/install", status_code=202)
