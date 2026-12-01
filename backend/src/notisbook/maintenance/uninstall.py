@@ -26,10 +26,9 @@ from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_kernelspec
 from ..runtimes.docker.engine import Engine, standalone_resolver, use_engine
 from ..runtimes.docker.service import (
-    HOME_LABEL,
     LEGACY_WAREHOUSE_DIR,
-    ContainerInfo,
     inspect_container,
+    mounted_from,
 )
 from ..runtimes.duckdb import kernelspec as duckdb_kernelspec
 from ..spark import kernelspec as spark_kernelspec
@@ -139,29 +138,6 @@ def _rm(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def _same_path(a: str, b: Path) -> bool:
-    try:
-        left, right = Path(a).resolve(), b.resolve()
-        if left.exists() and right.exists():
-            return os.path.samefile(left, right)
-        return left == right
-    except OSError:
-        return False
-
-
-def _mounted_from(info: ContainerInfo, home: Path) -> bool:
-    """O container foi criado a partir desta pasta de dados.
-
-    Vale a label `notisbook.home` (containers novos, mesmo com a raiz dos notebooks fora da pasta de dados) ou, nos
-    criados antes dela, a montagem exata do `<home>/warehouse` legado.
-    """
-    labeled = info.labels.get(HOME_LABEL)
-    if labeled is not None:
-        return _same_path(labeled, home)
-    legacy = home / LEGACY_WAREHOUSE_DIR
-    return any(_same_path(mount, legacy) for mount in info.mounts)
-
-
 @dataclass(frozen=True)
 class _EngineContainer:
     """Estado do container numa engine; `engine` é None quando a engine não foi verificada (parada)."""
@@ -183,14 +159,14 @@ def _assess_in(engine: Engine, home: Path) -> str:
         return "absent"
     if not info.owned_by(runtime):
         return "foreign"
-    return "ours" if _mounted_from(info, home) else "other_home"
+    return "ours" if mounted_from(info, home) else "other_home"
 
 
 def _assess_containers(home: Path) -> list[_EngineContainer]:
     """Avalia o container em cada engine alcançável e lista as engines paradas como não verificadas."""
-    engines, down = standalone_resolver().survey()
-    found = [_EngineContainer(engine.label, _assess_in(engine, home), engine) for engine in engines]
-    found += [_EngineContainer(label, "unavailable") for label in down]
+    survey = standalone_resolver().survey()
+    found = [_EngineContainer(engine.label, _assess_in(engine, home), engine) for engine in survey.reachable]
+    found += [_EngineContainer(label, "unavailable") for label in survey.stopped]
     return found
 
 

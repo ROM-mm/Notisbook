@@ -15,7 +15,7 @@ from .notebooks.store import NotebookStore
 from .notislake.supervisor import NotislakeSupervisor
 from .preferences import protected_paths
 from .runtimes.docker import cli as docker_cli
-from .runtimes.docker.engine import EngineResolver, env_for
+from .runtimes.docker.engine import EngineConfigError, EngineResolver, env_for
 from .runtimes.docker.service import DockerRuntimes
 from .runtimes.duckdb.installer import DuckDBInstaller
 from .spark.catalog import CatalogService
@@ -71,7 +71,11 @@ def create_app(
     )
     app.state.duckdb = DuckDBInstaller(settings.home, app.state.jobs, kernels.has_session, pypi_url=settings.pypi_url)
     app.state.catalog = CatalogService(settings.pypi_url)
-    resolver = EngineResolver()
+    try:
+        resolver = EngineResolver()
+    except EngineConfigError as exc:
+        logger.warning("Engine Docker desativada (o resto do app sobe): %s", exc)
+        resolver = EngineResolver(config_error=str(exc))
     app.state.docker_engine = resolver
     docker_cli.set_env_provider(lambda: env_for(resolver.resolve()))
     engine = resolver.resolve()

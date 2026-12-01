@@ -153,6 +153,29 @@ class ContainerInfo:
         return self.labels.get(OWNER_LABEL) == OWNER_VALUE and self.labels.get(RUNTIME_LABEL) == runtime.key
 
 
+def _same_path(a: str, b: Path) -> bool:
+    try:
+        left, right = Path(a).resolve(), b.resolve()
+        if left.exists() and right.exists():
+            return os.path.samefile(left, right)
+        return left == right
+    except OSError:
+        return False
+
+
+def mounted_from(info: ContainerInfo, home: Path) -> bool:
+    """O container foi criado a partir desta pasta de dados.
+
+    Vale a label `notisbook.home` (containers novos, mesmo com a raiz dos notebooks fora da pasta de dados) ou, nos
+    criados antes dela, a montagem exata do `<home>/warehouse` legado.
+    """
+    labeled = info.labels.get(HOME_LABEL)
+    if labeled is not None:
+        return _same_path(labeled, home)
+    legacy = home / LEGACY_WAREHOUSE_DIR
+    return any(_same_path(mount, legacy) for mount in info.mounts)
+
+
 def missing_hosts(info: ContainerInfo, engine: Engine) -> list[str]:
     """Aliases `--add-host` que a engine exige e o container não tem (criado antes do alias ou em outra engine)."""
     return [entry for entry in engine.extra_hosts if entry not in info.extra_hosts]
@@ -639,7 +662,7 @@ class DockerRuntimes:
         await self._emit(job, "docker", "Verificando o Docker")
         engine = await asyncio.to_thread(self._engines.resolve)
         if engine is None:
-            raise InstallError(DOCKER_DOWN_MESSAGE)
+            raise InstallError(self._engines.config_error or DOCKER_DOWN_MESSAGE)
         if engine.id == "other":
             raise InstallError(ENGINE_UNSUPPORTED_MESSAGE)
         result = await asyncio.to_thread(self._server_version, engine)
@@ -790,10 +813,12 @@ class DockerRuntimes:
         kind: str,
         action: Callable[[ContainerInfo | None], None],
         engine: Engine | None = None,
+        home_only: bool = False,
     ) -> None:
         """Roda `action` (bloqueante, em thread) sob o lock do runtime; exige Docker e container do app.
 
         Sem `engine`, age na engine selecionada; o encerramento do app passa cada engine alcançável.
+        Com `home_only`, container de outra pasta de dados é tratado como alheio (`ContainerForeign`).
         """
         name = runtime.kernel_name
         if self._has_active_session(name):
@@ -813,17 +838,21 @@ class DockerRuntimes:
                 info = await asyncio.to_thread(inspect_container, runtime)
                 if info is not None and not info.owned_by(runtime):
                     raise ContainerForeign(runtime.container)
+                if home_only and info is not None and not mounted_from(info, self._home):
+                    raise ContainerForeign(runtime.container)
                 await asyncio.to_thread(action, info)
         finally:
             self.release(name)
 
-    async def stop(self, runtime: catalog.DockerRuntime, engine: Engine | None = None) -> None:
+    async def stop(
+        self, runtime: catalog.DockerRuntime, engine: Engine | None = None, *, home_only: bool = False
+    ) -> None:
         def act(info: ContainerInfo | None) -> None:
             if info is None:
                 raise ContainerMissing(runtime.container)
             self._docker_must(["stop", "-t", "10", runtime.container], STOP_TIMEOUT_S, "parar")
 
-        await self._control(runtime, "stop", act, engine)
+        await self._control(runtime, "stop", act, engine, home_only)
 
     async def restart(self, runtime: catalog.DockerRuntime) -> None:
         def act(info: ContainerInfo | None) -> None:

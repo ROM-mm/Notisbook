@@ -42,7 +42,7 @@ from .onboarding import run_onboarding, saved_or_default_root
 from .runtimes.docker import catalog as docker_catalog
 from .runtimes.docker import cli as docker_cli
 from .runtimes.docker.engine import standalone_resolver, use_engine
-from .runtimes.docker.service import inspect_container
+from .runtimes.docker.service import inspect_container, mounted_from
 
 # Prazo para a aba/WebSockets abertos soltarem o servidor: sem ele o 1º Ctrl+C espera sem limite e o 2º
 # (saída forçada) pula o lifespan, onde os containers são parados.
@@ -204,7 +204,8 @@ def _resolve_root(cli_root: Path | None, home: Path) -> tuple[Path, str, bool]:
 def _stop_owned_containers() -> None:
     """Fallback síncrono pós-servidor: para (nunca remove) containers do catálogo com label de dono e ainda rodando.
 
-    Percorre toda engine alcançável (Docker Desktop e Colima) e pula as paradas com aviso. Idempotente: o
+    Percorre toda engine alcançável (Docker Desktop e Colima) e pula as paradas com aviso (as não instaladas, sem
+    aviso). Só toca o container desta pasta de dados (label `notisbook.home`). Idempotente: o
     lifespan normalmente já parou tudo. SIGINT é ignorado aqui (prazo total limitado) para um Ctrl+C a mais
     não abortar o `docker stop`.
     """
@@ -214,12 +215,12 @@ def _stop_owned_containers() -> None:
         if docker_cli.docker_binary() is None:
             print("Notisbook: Docker indisponível; containers dos runtimes não foram verificados.", file=sys.stderr)
             return
-        engines, down = standalone_resolver().survey()
-        for label in down:
+        survey = standalone_resolver().survey(deadline)
+        for label in survey.stopped:
             print(f"Notisbook: {label} não está em execução; containers dos runtimes nele não foram verificados.", file=sys.stderr)
-        for engine in engines:
+        for engine in survey.reachable:
             with use_engine(engine):
-                if not _stop_owned_in_engine(engine.label, deadline):
+                if not _stop_owned_in_engine(engine.label, deadline, default_home()):
                     return
     except (docker_cli.DockerError, OSError) as exc:
         print(f"Notisbook: containers dos runtimes não foram parados ({exc}).", file=sys.stderr)
@@ -227,15 +228,15 @@ def _stop_owned_containers() -> None:
         signal.signal(signal.SIGINT, previous)
 
 
-def _stop_owned_in_engine(label: str, deadline: float) -> bool:
-    """Para os containers de dono na engine ativa no contexto; False se o prazo total esgotou."""
+def _stop_owned_in_engine(label: str, deadline: float, home: Path) -> bool:
+    """Para os containers de dono e desta pasta de dados na engine do contexto; False se o prazo esgotou."""
     for runtime in docker_catalog.CATALOG:
         remaining = deadline - time.monotonic()
         if remaining <= 1:
             print("Notisbook: prazo esgotado; verifique os containers dos runtimes Docker.", file=sys.stderr)
             return False
         info = inspect_container(runtime)
-        if info is None or not info.running or not info.owned_by(runtime):
+        if info is None or not info.running or not info.owned_by(runtime) or not mounted_from(info, home):
             continue
         print(f"Notisbook: parando container {runtime.container} ({label})…", file=sys.stderr, flush=True)
         result = docker_cli.run(

@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -79,9 +79,22 @@ def _desktop_socket(_environ: Mapping[str, str]) -> Path:
     return Path.home() / ".docker" / "run" / "docker.sock"
 
 
+def _colima_base(environ: Mapping[str, str]) -> Path:
+    return Path(environ.get("COLIMA_HOME") or Path.home() / ".colima")
+
+
 def _colima_socket(environ: Mapping[str, str]) -> Path:
-    base = environ.get("COLIMA_HOME") or str(Path.home() / ".colima")
-    return Path(base) / "default" / "docker.sock"
+    return _colima_base(environ) / "default" / "docker.sock"
+
+
+def is_colima_socket(host: str, environ: Mapping[str, str] | None = None) -> bool:
+    """`unix://<COLIMA_HOME ou ~/.colima>/<qualquer perfil>/docker.sock`; perfis nomeados só chegam por DOCKER_HOST/DOCKER_CONTEXT."""
+    prefix = "unix://"
+    if not host.startswith(prefix):
+        return False
+    path = Path(host[len(prefix):])
+    base = _colima_base(os.environ if environ is None else environ)
+    return path.name == "docker.sock" and path.parent.parent == base
 
 
 _DESKTOP = _Candidate(
@@ -154,13 +167,11 @@ class HostNetProbe:
         return "unknown"
 
 
-def _probe_os(docker_host: str, base: Mapping[str, str]) -> str | None:
+def _probe_os(docker_host: str, base: Mapping[str, str], timeout: float = PROBE_TIMEOUT_S) -> str | None:
     """`.OperatingSystem` do daemon em `docker_host`, ou None se não responde no prazo."""
     env = env_for(Engine("other", "", docker_host, (), False, "auto"), base)
     try:
-        result = cli.run(
-            ["info", "--format", "{{.OperatingSystem}}"], timeout=PROBE_TIMEOUT_S, env=env
-        )
+        result = cli.run(["info", "--format", "{{.OperatingSystem}}"], timeout=timeout, env=env)
     except cli.DockerError as exc:
         logger.info("Sonda da engine Docker falhou: %s", exc)
         return None
@@ -184,6 +195,30 @@ def _context_host(name: str, base: Mapping[str, str]) -> str | None:
     return host if result.returncode == 0 and host else None
 
 
+@dataclass(frozen=True)
+class EngineSurvey:
+    """Engines que respondem, as presentes sem resposta (`stopped`) e as sem socket (`absent`, não instaladas)."""
+
+    reachable: list[Engine] = field(default_factory=list)
+    stopped: list[str] = field(default_factory=list)
+    absent: list[str] = field(default_factory=list)
+
+    def __str__(self) -> str:
+        reachable = ", ".join(f"{e.label} ({e.id})" for e in self.reachable) or "-"
+        return (
+            f"reachable: {reachable}; stopped: {', '.join(self.stopped) or '-'}; "
+            f"absent: {', '.join(self.absent) or '-'}"
+        )
+
+
+def _probe_budget(deadline: float | None) -> float | None:
+    """Timeout da próxima sonda dentro do prazo; None quando o prazo já esgotou."""
+    if deadline is None:
+        return PROBE_TIMEOUT_S
+    remaining = deadline - time.monotonic()
+    return min(PROBE_TIMEOUT_S, remaining) if remaining > 0.2 else None
+
+
 class EngineResolver:
     """Resolve a engine com cache de TTL curto e fixação enquanto houver sessão/job usando-a."""
 
@@ -192,15 +227,19 @@ class EngineResolver:
         ttl_s: float = DEFAULT_TTL_S,
         environ: Mapping[str, str] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        config_error: str | None = None,
     ) -> None:
+        """`config_error` (mensagem de um `EngineConfigError` já capturado) desativa a seleção: `resolve()` dá None."""
         self._ttl_s = ttl_s
+        self.config_error = config_error
         self._environ = environ
         self._clock = clock
         self._lock = threading.RLock()
         self._engine: Engine | None = None
         self._resolved_at: float | None = None
         self._pins = 0
-        self._override_id()
+        if config_error is None:
+            self._override_id()
 
     def _env(self) -> Mapping[str, str]:
         return os.environ if self._environ is None else self._environ
@@ -254,65 +293,90 @@ class EngineResolver:
             self._resolved_at = self._clock()
             return self._engine
 
-    def survey(self) -> tuple[list[Engine], list[str]]:
-        """Engines conhecidas que respondem agora e os rótulos das conhecidas que não respondem. Bloqueante.
+    def survey(self, deadline: float | None = None) -> EngineSurvey:
+        """Classifica as engines conhecidas e sonda cada uma uma só vez. Bloqueante.
 
+        `deadline` é um instante de `time.monotonic()`; sem prazo restante a engine com socket vira `stopped`.
         Ignora o override: serve a ações não destrutivas (parar) e ao inventário do uninstall, que olham todas.
         """
-        reachable: list[Engine] = []
-        down: list[str] = []
+        survey = EngineSurvey()
+        probed: dict[str, Engine | None] = {}
         for candidate in _AUTO_CANDIDATES:
-            if (engine := self._from_candidate(candidate, "auto")) is not None:
-                reachable.append(engine)
+            if not candidate.socket(self._env()).exists():
+                survey.absent.append(candidate.label)
+                continue
+            engine = self._from_candidate(candidate, "auto", deadline)
+            probed[candidate.id] = engine
+            if engine is None:
+                survey.stopped.append(candidate.label)
             else:
-                down.append(candidate.label)
-        selected = self.resolve()
-        if selected is not None and selected.id != "other" and all(e.docker_host != selected.docker_host for e in reachable):
-            reachable.append(selected)
-            down = [label for label in down if label != selected.label]
-        return reachable, down
+                survey.reachable.append(engine)
+        selected = self._resolve_uncached(probed, deadline)
+        if selected is not None and selected.id != "other" and all(e.docker_host != selected.docker_host for e in survey.reachable):
+            survey.reachable.append(selected)
+            survey.stopped[:] = [label for label in survey.stopped if label != selected.label]
+            survey.absent[:] = [label for label in survey.absent if label != selected.label]
+        return survey
 
-    def reachable_engines(self) -> list[Engine]:
-        return self.survey()[0]
+    def reachable_engines(self, deadline: float | None = None) -> list[Engine]:
+        return self.survey(deadline).reachable
 
-    def _resolve_uncached(self) -> Engine | None:
+    def _resolve_uncached(
+        self, probed: Mapping[str, Engine | None] | None = None, deadline: float | None = None
+    ) -> Engine | None:
+        """`probed` são resultados `auto` já sondados (por id de candidata), reaproveitados em vez de re-sondar."""
+        if self.config_error is not None:
+            return None
         environ = self._env()
         override = self._override_id()
         if override is not None:
-            return self._from_candidate(_BY_ID[override], "override")
+            if probed is not None and override in probed:
+                found = probed[override]
+                return replace(found, source="override") if found is not None else None
+            return self._from_candidate(_BY_ID[override], "override", deadline)
         host = environ.get("DOCKER_HOST", "").strip()
         if not host and (context := environ.get("DOCKER_CONTEXT", "").strip()):
             host = _context_host(context, environ) or ""
             if not host:
                 return None
         if host:
-            return self._classify_explicit(host)
+            return self._classify_explicit(host, deadline)
         for candidate in _AUTO_CANDIDATES:
-            if (engine := self._from_candidate(candidate, "auto")) is not None:
+            if probed is None:
+                engine = self._from_candidate(candidate, "auto", deadline)
+            else:
+                engine = probed.get(candidate.id)
+            if engine is not None:
                 return engine
         return None
 
-    def _from_candidate(self, candidate: _Candidate, source: EngineSource) -> Engine | None:
+    def _from_candidate(
+        self, candidate: _Candidate, source: EngineSource, deadline: float | None = None
+    ) -> Engine | None:
         sock = candidate.socket(self._env())
         if not sock.exists():
             return None
         host = f"unix://{sock}"
-        os_name = _probe_os(host, self._env())
+        timeout = _probe_budget(deadline)
+        if timeout is None:
+            return None
+        os_name = _probe_os(host, self._env(), timeout)
         if os_name is None or not candidate.confirms(os_name):
             return None
         return Engine(
             candidate.id, candidate.label, host, candidate.extra_hosts, candidate.probe_host_net, source
         )
 
-    def _classify_explicit(self, host: str) -> Engine | None:
+    def _classify_explicit(self, host: str, deadline: float | None = None) -> Engine | None:
         environ = self._env()
-        os_name = _probe_os(host, environ)
+        timeout = _probe_budget(deadline)
+        os_name = None if timeout is None else _probe_os(host, environ, timeout)
         if os_name is None:
             logger.warning("Endpoint Docker explícito não responde")
             return None
         if os_name == DESKTOP_OS_NAME:
             c = _DESKTOP
-        elif host == f"unix://{_COLIMA.socket(environ)}":
+        elif is_colima_socket(host, environ):
             c = _COLIMA
         else:
             return Engine("other", "Outra engine Docker", host, (), False, "env")

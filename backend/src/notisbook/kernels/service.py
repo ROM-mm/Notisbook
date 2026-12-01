@@ -5,6 +5,7 @@ swapped for `jupyter_server` without touching the API or the WS protocol.
 """
 
 import asyncio
+import time
 import contextlib
 import logging
 import os
@@ -933,7 +934,11 @@ class KernelService:
                     log.info("swept %d orphan kernel(s) in container of runtime %s", killed, runtime.key)
 
     async def stop_docker_runtimes(self) -> None:
-        """No encerramento do app: para (sem remover) os containers do app em toda engine alcançável; falhas não travam o shutdown."""
+        """No encerramento do app: para (sem remover) os containers desta pasta de dados em toda engine alcançável.
+
+        Só para o container com a label `notisbook.home` desta pasta (ou a montagem legada): a instância de outra
+        pasta pode ter o dela em outra engine. Falhas não travam o shutdown.
+        """
         task, self._sweep_task = self._sweep_task, None
         if task is not None and not task.done():
             task.cancel()
@@ -942,14 +947,17 @@ class KernelService:
         if docker is None:
             return
         try:
-            engines = await asyncio.wait_for(asyncio.to_thread(docker.engines.reachable_engines), DOCKER_STOP_WAIT)
+            deadline = time.monotonic() + DOCKER_STOP_WAIT
+            engines = await asyncio.wait_for(
+                asyncio.to_thread(docker.engines.reachable_engines, deadline), DOCKER_STOP_WAIT
+            )
         except DOCKER_STOP_SKIPPED as exc:
             log.warning("docker engines were not enumerated at shutdown: %s", type(exc).__name__)
             return
         for engine in engines:
             for runtime in docker_catalog.CATALOG:
                 try:
-                    await asyncio.wait_for(docker.stop(runtime, engine), DOCKER_STOP_WAIT)
+                    await asyncio.wait_for(docker.stop(runtime, engine, home_only=True), DOCKER_STOP_WAIT)
                 except ContainerMissing:  # normal: o container só existe na engine em que foi instalado
                     continue
                 except DOCKER_STOP_SKIPPED as exc:  # Docker fora do ar, timeout: nada a parar
@@ -974,7 +982,7 @@ class KernelService:
             raise DockerRuntimeError(409, ENGINE_UNSUPPORTED_MESSAGE)
         if engine is None or not await asyncio.to_thread(docker_cli.is_available, env=env_for(engine)):
             docker.forget_host_net()
-            raise DockerRuntimeError(503, DOCKER_DOWN_MESSAGE)
+            raise DockerRuntimeError(503, docker.engines.config_error or DOCKER_DOWN_MESSAGE)
         with use_engine(engine):
             installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
             info = await self._inspect_docker(runtime, engine, installed)
