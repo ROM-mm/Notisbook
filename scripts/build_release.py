@@ -34,7 +34,8 @@ SUMS_NAME = "SHA256SUMS"
 # Publicado como asset ao lado da wheel; `notisbook update` o confere contra o SHA256SUMS antes de executá-lo.
 INSTALL_SCRIPT = ROOT / "install.sh"
 GATE_PYTHON = "3.12"
-GATE_PLATFORMS = ("aarch64-apple-darwin",)
+# Piso glibc 2.28 nos alvos Linux (duckdb 2.x exige manylinux_2_27+).
+GATE_PLATFORMS = ("aarch64-apple-darwin", "aarch64-manylinux_2_28", "x86_64-manylinux_2_28")
 PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)")
 
 
