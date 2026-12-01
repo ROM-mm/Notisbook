@@ -1,4 +1,4 @@
-"""Detecção do host suportado: somente Mac Apple silicon (nativo ou sob Rosetta)."""
+"""Detecção do host suportado: Mac Apple silicon (nativo ou sob Rosetta) e Linux glibc arm64/x86_64."""
 
 from __future__ import annotations
 
@@ -19,9 +19,27 @@ def _is_rosetta() -> bool:
     return out.stdout.strip() == "1"
 
 
+SUPPORTED_PLATFORMS = ("darwin-arm64", "linux-arm64", "linux-x86_64")
+_ARCH_ALIASES = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x86_64", "amd64": "x86_64"}
+
+
+def host_platform() -> str | None:
+    """Chave de plataforma do host (`SUPPORTED_PLATFORMS`) ou None se não suportado.
+
+    Darwin: só Apple silicon, e x86_64 traduzido pelo Rosetta conta como arm64. Linux: só glibc
+    (musl/desconhecido → None). Regra única; manifestos e instaladores derivam desta chave.
+    """
+    system = platform.system()
+    arch = _ARCH_ALIASES.get(platform.machine().lower())
+    if arch is None:
+        return None
+    if system == "Darwin":
+        return "darwin-arm64" if arch == "arm64" or _is_rosetta() else None
+    if system == "Linux" and platform.libc_ver()[0] == "glibc":
+        return f"linux-{arch}"
+    return None
+
+
 def is_apple_silicon() -> bool:
     """True em Darwin arm64/aarch64 ou x86_64 traduzido pelo Rosetta."""
-    if platform.system() != "Darwin":
-        return False
-    machine = platform.machine().lower()
-    return machine in ("arm64", "aarch64") or (machine == "x86_64" and _is_rosetta())
+    return host_platform() == "darwin-arm64"
