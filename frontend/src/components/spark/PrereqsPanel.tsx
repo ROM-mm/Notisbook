@@ -31,9 +31,14 @@ const LINUX_UV = (
   </>
 );
 
-const LINUX_JAVA_HOME = <>then set JAVA_HOME to the JDK (Notisbook finds it only through JAVA_HOME on Linux)</>;
+const LINUX_JAVA_HOME = (
+  <>Notisbook finds JDKs in {cmd("/usr/lib/jvm")} automatically; set JAVA_HOME only to force a specific one</>
+);
 
-/** No Linux o backend vê um JDK só (JAVA_HOME): o 17 atende Spark 3.x e 4.x, então as duas linhas sugerem o 17. */
+/**
+ * No Linux o backend descobre JDKs em /usr/lib/jvm (e o `java` do PATH); JAVA_HOME é opcional e, se válido,
+ * tem prioridade. As duas linhas sugerem o 17: atende Spark 3.x e 4.x e existe no Debian 12 (sem openjdk-21-jdk).
+ */
 function linuxHints(jdk17: string): Hints {
   return { uv: LINUX_UV, spark3: cmd(jdk17), spark4: cmd(jdk17), javaHome: LINUX_JAVA_HOME };
 }
@@ -50,8 +55,8 @@ const HINTS: Record<Family, Hints> = {
   fedora: linuxHints("sudo dnf install -y java-17-openjdk-devel"),
   generic: {
     uv: LINUX_UV,
-    spark3: <>install JDK 17 with your package manager and set JAVA_HOME</>,
-    spark4: <>install JDK 17/21 with your package manager and set JAVA_HOME</>,
+    spark3: <>install JDK 17 with your package manager</>,
+    spark4: <>install JDK 17 (or 21) with your package manager</>,
     javaHome: null,
   },
 };
