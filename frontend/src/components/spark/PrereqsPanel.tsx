@@ -59,9 +59,25 @@ function hintsFor(family: Prereqs["family"]): Hints {
   return HINTS[family ?? "macos"] ?? HINTS.macos;
 }
 
+/** Rótulo do sistema do SERVIDOR (vem do backend, nunca do navegador). */
+const FAMILY_LABEL: Record<Family, string> = {
+  macos: "macOS",
+  debian: "Debian/Ubuntu",
+  fedora: "Fedora/RHEL",
+  generic: "Linux",
+};
+
+/** "Debian/Ubuntu · linux-arm64"; `null` sem `family` (backend antigo) → linha Host oculta. */
+function hostLabel(p: Prereqs): string | null {
+  const name = p.family ? FAMILY_LABEL[p.family] : undefined;
+  if (!name) return null;
+  return p.platform ? `${name} · ${p.platform}` : name;
+}
+
 export function PrereqsPanel({ state, onReload }: { state: Loadable<Prereqs>; onReload: () => void }) {
   const p = state.data;
   const hints = hintsFor(p?.family);
+  const host = p ? hostLabel(p) : null;
   return (
     <div className={styles.block} data-testid="spark-prereqs">
       <div className={styles.blockHead}>
@@ -74,6 +90,14 @@ export function PrereqsPanel({ state, onReload }: { state: Loadable<Prereqs>; on
       {p ? (
         <>
           <dl className={styles.facts}>
+            {host ? (
+              <>
+                <dt>Host</dt>
+                <dd>
+                  <span className={styles.mono} data-testid="prereq-host">{host}</span>
+                </dd>
+              </>
+            ) : null}
             <dt>uv</dt>
             <dd>
               {p.uv.found ? (
