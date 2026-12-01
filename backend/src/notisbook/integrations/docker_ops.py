@@ -207,6 +207,8 @@ class DockerOps:
             "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR": "1",
             "KAFKA_LOG_DIRS": DATA_TARGET,
             "KAFKA_METADATA_LOG_DIR": DATA_TARGET,
+            # Tópico só nasce por criação explícita (CLI): um erro de digitação não cria tópico vazio.
+            "KAFKA_AUTO_CREATE_TOPICS_ENABLE": "false",
             "KAFKA_LOG_RETENTION_BYTES": "1073741824",
             "KAFKA_LOG_RETENTION_MS": "-1",
             "KAFKA_LOG_SEGMENT_BYTES": "268435456",
