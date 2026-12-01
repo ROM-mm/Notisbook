@@ -346,9 +346,24 @@ class EngineResolver:
             survey.reachable.append(selected)
             stopped_hosts = [(lb, h) for lb, h in stopped_hosts if h != selected.docker_host]
             absent_hosts = [(lb, h) for lb, h in absent_hosts if h != selected.docker_host]
+        if selected is None:
+            self._add_unanswered_explicit(stopped_hosts, absent_hosts)
         survey.stopped.extend(lb for lb, _ in stopped_hosts)
         survey.absent.extend(lb for lb, _ in absent_hosts)
         return survey
+
+    def _add_unanswered_explicit(
+        self, stopped_hosts: list[tuple[str, str]], absent_hosts: list[tuple[str, str]]
+    ) -> None:
+        """Endpoint explícito (`DOCKER_HOST`) sem resposta entra em stopped/absent, salvo se já listado por endpoint."""
+        if self.config_error is not None or self._override_id() is not None:
+            return
+        host = self._env().get("DOCKER_HOST", "").strip()
+        if not host or any(host == h for _, h in (*stopped_hosts, *absent_hosts)):
+            return
+        label = _COLIMA.label if is_colima_socket(host, self._env()) else "Docker engine (DOCKER_HOST)"
+        socket_missing = host.startswith("unix://") and not Path(host[len("unix://"):]).exists()
+        (absent_hosts if socket_missing else stopped_hosts).append((label, host))
 
     def reachable_engines(self, deadline: float | None = None) -> list[Engine]:
         return self.survey(deadline).reachable
