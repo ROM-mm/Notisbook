@@ -578,8 +578,15 @@ class DockerRuntimes:
             else {"status": info.status, "running": info.running, "owned": info.owned_by(runtime)}
         )
         state["mounts"] = await self._mounts_state(info, connections_dir, engine)
-        if engine.probe_host_net and info is not None and info.running and state["engine"] is not None:
-            # Só com o container rodando (a sonda não cria nada); com cache positivo não executa nada, o negativo sonda a cada GET (≤ ~2 s).
+        if (
+            engine.probe_host_net
+            and info is not None
+            and info.running
+            and info.owned_by(runtime)
+            and mounted_from(info, self._home)
+            and state["engine"] is not None
+        ):
+            # Só container nosso e rodando (a sonda executa código nele); com cache positivo não executa nada, o negativo sonda a cada GET (≤ ~2 s).
             status = await asyncio.to_thread(self.host_net_status, runtime, engine)
             state["engine"]["host_networking"] = status
         return state
