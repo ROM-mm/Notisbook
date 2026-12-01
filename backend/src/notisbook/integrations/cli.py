@@ -1,7 +1,9 @@
-"""CLI das integrações: `notisbook integrations list` e `notisbook integrations <key> deploy|status|enable|disable|remove`.
+"""CLI das integrações: `notisbook integrations list` e `notisbook integrations <key> deploy|status|enable|disable|remove`
+e `notisbook integrations kafka topic list|create|describe|delete|produce`.
 
 `list` e `status` funcionam com o app fechado e não alteram nada. Os demais exigem o app aberto (que informa a
-engine Docker), checam a plataforma antes de qualquer Docker e seguram o lock da integração sem esperar.
+engine Docker), checam a plataforma antes de qualquer Docker e seguram o lock da integração sem esperar
+(em `topic`, só `create`, `delete` e `produce` seguram o lock).
 Exit: 0 ok, 1 falha ou recusa, 130 interrompido.
 """
 
@@ -20,9 +22,19 @@ from . import home as integrations_home
 from .catalog import INTEGRATIONS, Integration, get
 from .docker_ops import DockerOps, IntegrationError
 from .home import ConfigError, MountRejected
+from .kafka_admin import (
+    TOPIC_DEFAULT_PARTITIONS,
+    TOPIC_MAX_PARTITIONS,
+    KafkaAdmin,
+    TopicExistsError,
+    TopicNotFoundError,
+    validate_partitions,
+    validate_topic_name,
+)
 from .lock import LockBusyError, integration_lock
 
 _ACTIONS = ("deploy", "status", "enable", "disable", "remove")
+_TOPIC_ACTIONS = ("list", "create", "describe", "delete", "produce")
 _UNSUPPORTED = "As integrações só são suportadas no macOS Apple silicon nesta versão."
 _ENGINE_UNSUPPORTED = "Engine Docker não suportada: use o Docker Desktop ou o Colima."
 _APP_CLOSED = "O Notisbook não está aberto; abra o Notisbook primeiro e rode o comando de novo."
@@ -39,7 +51,8 @@ def register(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     targets.add_parser("list", help="list the integrations").set_defaults(integration_key=None, action="list")
     for integration in INTEGRATIONS:
         node = targets.add_parser(integration.key, help=f"manage {integration.label}")
-        actions = node.add_subparsers(dest="integration_action", metavar="{" + ",".join(_ACTIONS) + "}", required=True)
+        names = (*_ACTIONS, "topic") if integration.key == "kafka" else _ACTIONS
+        actions = node.add_subparsers(dest="integration_action", metavar="{" + ",".join(names) + "}", required=True)
         helps = {
             "deploy": "build the image and start the container (needs Notisbook open)",
             "status": "show the state (works with Notisbook closed)",
@@ -53,6 +66,32 @@ def register(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
             if action == "remove":
                 parser.add_argument("--delete-data", action="store_true", help="also empty the data folder (asks for confirmation)")
                 parser.add_argument("--yes", action="store_true", help="skip the --delete-data confirmation")
+        if integration.key == "kafka":
+            _register_topic(actions, integration)
+
+
+def _register_topic(actions: "argparse._SubParsersAction[argparse.ArgumentParser]", integration: Integration) -> None:
+    topic = actions.add_parser("topic", help="manage topics and load data (needs Notisbook open)")
+    topic.set_defaults(integration_key=integration.key, action="topic")
+    sub = topic.add_subparsers(dest="topic_action", metavar="{" + ",".join(_TOPIC_ACTIONS) + "}", required=True)
+    sub.add_parser("list", help="list the topics")
+    create = sub.add_parser("create", help="create a topic")
+    create.add_argument("name", help="topic name")
+    create.add_argument("--partitions", type=int, default=TOPIC_DEFAULT_PARTITIONS, help=f"1 to {TOPIC_MAX_PARTITIONS} (default {TOPIC_DEFAULT_PARTITIONS})")
+    create.add_argument("--if-not-exists", action="store_true", help="succeed if the topic already exists")
+    describe = sub.add_parser("describe", help="show partitions and offsets")
+    describe.add_argument("name", help="topic name")
+    delete = sub.add_parser("delete", help="delete a topic and its messages")
+    delete.add_argument("name", help="topic name")
+    delete.add_argument("--yes", action="store_true", help="skip the confirmation")
+    produce = sub.add_parser("produce", help="load JSONL records (one JSON object per line) into a topic")
+    produce.add_argument("name", help="topic name")
+    source = produce.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file", metavar="PATH|-", help="JSONL file, or - for stdin")
+    source.add_argument("--sample", metavar="NAME", help="bundled sample (e.g. orders)")
+    produce.add_argument("--key-field", metavar="FIELD", help="use this top-level field of each record as the message key")
+    produce.add_argument("--create", action="store_true", help="create the topic first if it does not exist")
+    produce.add_argument("--partitions", type=int, default=None, metavar="N", help=f"partitions when creating, 1 to {TOPIC_MAX_PARTITIONS} (needs --create)")
 
 
 def run(args: argparse.Namespace) -> int:
@@ -64,6 +103,8 @@ def run(args: argparse.Namespace) -> int:
         integration = _integration(args.integration_key)
         if args.action == "status":
             return _status(integration, home)
+        if args.action == "topic":
+            return _topic(integration, home, args)
         _require_platform()
         handler = {"deploy": _deploy, "enable": _enable, "disable": _disable, "remove": _remove}[args.action]
         return handler(integration, home, args)
@@ -258,3 +299,80 @@ def _remove(integration: Integration, home: Path, args: argparse.Namespace) -> i
             _empty_dir(data)
     print(f"{integration.label}: container e imagem removidos" + ("; dados apagados." if args.delete_data else "; dados mantidos."))
     return 0
+
+
+def _topic(integration: Integration, home: Path, args: argparse.Namespace) -> int:
+    """Valida os argumentos (sem Docker), checa a plataforma e despacha o subcomando de `topic`."""
+    if args.topic_action != "list":
+        validate_topic_name(args.name)
+    if args.topic_action in ("create", "produce") and args.partitions is not None:
+        validate_partitions(args.partitions)
+    if args.topic_action == "produce" and args.partitions is not None and not args.create:
+        raise CliError("--partitions só vale junto com --create")
+    _require_platform()
+    handler = {
+        "list": _topic_list,
+        "create": _topic_create,
+        "describe": _topic_describe,
+        "delete": _topic_delete,
+        "produce": _topic_produce,
+    }[args.topic_action]
+    return handler(integration, home, args)
+
+
+@contextmanager
+def _open_admin(integration: Integration, home: Path, ops: DockerOps | None = None) -> Iterator[KafkaAdmin]:
+    """Admin com a sonda curta feita; sem `ops` não segura lock (leituras)."""
+    if ops is None:
+        ops = DockerOps(integration, home, _fetch_engine(home))
+        ops.require_available()
+    admin = KafkaAdmin(ops, integrations_home.load_config(integration, home).port)
+    admin.probe()
+    yield admin
+
+
+def _topic_list(integration: Integration, home: Path, _args: argparse.Namespace) -> int:
+    with _open_admin(integration, home) as admin:
+        for name in admin.list_topics():
+            print(name)
+    return 0
+
+
+def _topic_describe(integration: Integration, home: Path, args: argparse.Namespace) -> int:
+    with _open_admin(integration, home) as admin:
+        info = admin.describe(args.name)
+    print(f"Tópico {info.name}")
+    print(f"  partições: {len(info.partitions)}")
+    print(f"  mensagens: {info.messages}")
+    for part in info.partitions:
+        print(f"  partição {part.partition}: offset inicial {part.start}, offset final {part.end}")
+    return 0
+
+
+def _topic_create(integration: Integration, home: Path, args: argparse.Namespace) -> int:
+    with _locked_ops(integration, home) as ops, _open_admin(integration, home, ops) as admin:
+        try:
+            admin.create(args.name, args.partitions)
+        except TopicExistsError:
+            if not args.if_not_exists:
+                raise
+            print(f"Tópico {args.name} já existe; nada a fazer.")
+            return 0
+    print(f"Tópico {args.name} criado com {args.partitions} partição(ões).")
+    return 0
+
+
+def _topic_delete(integration: Integration, home: Path, args: argparse.Namespace) -> int:
+    with _locked_ops(integration, home) as ops, _open_admin(integration, home, ops) as admin:
+        if not admin.topic_exists(args.name):
+            raise TopicNotFoundError(f"o tópico {args.name} não existe")
+        if not args.yes and not _confirm(f"Isto apaga o tópico {args.name} e todas as suas mensagens. Continuar?"):
+            print("Notisbook: cancelado; o tópico foi mantido.", file=sys.stderr)
+            return 1
+        admin.delete(args.name)
+    print(f"Tópico {args.name} apagado.")
+    return 0
+
+
+def _topic_produce(_integration: Integration, _home: Path, _args: argparse.Namespace) -> int:
+    raise CliError("produce ainda não está disponível")

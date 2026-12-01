@@ -16,6 +16,8 @@ TOOL_TIMEOUT_S = 60.0
 _BIN = "/opt/kafka/bin"
 _TOPICS = f"{_BIN}/kafka-topics.sh"
 _OFFSETS = f"{_BIN}/kafka-get-offsets.sh"
+_API_VERSIONS = f"{_BIN}/kafka-broker-api-versions.sh"
+PROBE_TIMEOUT_S = 20.0
 _TOPIC_RE = re.compile(r"[A-Za-z0-9._-]{1,249}")
 _PARTITION_LINE_RE = re.compile(r"Partition:\s*(\d+)")
 _OFFSET_TIME_EARLIEST = "-2"
@@ -87,6 +89,14 @@ class KafkaAdmin:
 
     def _run(self, script: str, args: list[str]) -> cli.CliResult:
         return self._ops.exec_in_container([script, "--bootstrap-server", self._bootstrap, *args], timeout=TOOL_TIMEOUT_S)
+
+    def probe(self) -> None:
+        """Sonda curta: o broker responde? `IntegrationError` se o container não está pronto ou não responde."""
+        result = self._ops.exec_in_container(
+            [_API_VERSIONS, "--bootstrap-server", self._bootstrap], timeout=PROBE_TIMEOUT_S
+        )
+        if result.returncode != 0:
+            raise IntegrationError(f"O broker não respondeu ({_reason(result)}); espere o app terminar de iniciar o Kafka e tente de novo.")
 
     def list_topics(self) -> list[str]:
         """Tópicos do usuário, ordenados; os internos (`__consumer_offsets` etc.) ficam de fora."""
