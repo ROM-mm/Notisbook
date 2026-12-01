@@ -157,7 +157,7 @@ export function DockerInstallDialog({ runtime, recreate, connectionsDir, job, on
       </dl>
 
       {recreate ? <p className={styles.notice}>The current container will be removed and created again with the folders above. The image is kept.</p> : null}
-      {!runtime.available ? <p className={styles.error}>{dockerUnavailableText(runtime.engine, platform)}</p> : <DockerEngineNotices engine={runtime.engine} />}
+      {!runtime.available ? <p className={styles.error}>{dockerUnavailableText(runtime.engine, platform, runtime.engine_error)}</p> : <DockerEngineNotices engine={runtime.engine} />}
       {runtime.mounts?.error ? <p className={styles.error}>{runtime.mounts.error}</p> : null}
 
       <ol className={styles.steps} data-testid="docker-install-steps">
