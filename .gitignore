@@ -6,3 +6,5 @@ brew.md
 .venv/
 guide-build.md
 todo/
+# Documentação gerada localmente (não versionada)
+/docs/
