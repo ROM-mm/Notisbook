@@ -7,6 +7,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-11-30
+
+The README is now in English, and the generated architecture documentation stays local.
+
+### Changed
+
+- **README in English.** `README.md` is now written in English and credits Romerito Morais as the author. It links
+  only to `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md` and `LICENSE`.
+- **Architecture documentation is local only.** The `docs/` folder (architecture, diagrams, ADRs and `swagger.yaml`)
+  is no longer versioned and is listed in `.gitignore`. In an existing clone, pulling this version removes those
+  files from disk; copy the folder beforehand to keep it.
+
 ## [0.17.0] - 2026-11-30
 
 RustFS replaces MinIO as the local storage, with a new storage layout, a Storage panel and `s3://` paths everywhere.
