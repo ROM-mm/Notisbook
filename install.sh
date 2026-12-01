@@ -204,26 +204,38 @@ sums_check() {
   fi
 }
 
+# True when /usr/lib/jvm holds a JDK 17 or 21 (a dir with bin/java and a release file).
+has_system_jdk() {
+  for rel in /usr/lib/jvm/*/release; do
+    [ -f "$rel" ] || continue
+    [ -x "${rel%/release}/bin/java" ] || continue
+    case "$(sed -n 's/^JAVA_VERSION="\([0-9]*\).*/\1/p' "$rel" | head -n 1)" in
+      17|21) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 # Spark needs a JDK; only a hint on Linux, never blocks the install.
 hint_java() {
   [ "$1" = "macos" ] && return 0
-  # The Spark backend finds the JDK only through JAVA_HOME on Linux.
+  # On Linux the Spark backend uses a valid JAVA_HOME, else the JDKs under /usr/lib/jvm.
   [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ] && return 0
+  has_system_jdk && return 0
   say ""
   if command -v java >/dev/null 2>&1; then
-    say "Note: the Spark runtime needs a JDK 17 or 21 and finds it only through JAVA_HOME,"
-    say "  which is unset or does not point to a JDK. A java is in your PATH; to use it, run"
-    say "  (and add to your shell profile; it must be a JDK, not just a JRE):"
+    say "Note: the Spark runtime needs a JDK 17 or 21. The java in your PATH is not a JDK 17/21"
+    say "  under /usr/lib/jvm and JAVA_HOME is unset or invalid. Install a JDK 17 or 21, or point"
+    say "  JAVA_HOME at one (add it to your shell profile; it must be a JDK, not just a JRE):"
     say '  export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"'
     return 0
   fi
-  say "Note: the Spark runtime needs a JDK 17 or 21, and none was found (no java in PATH, JAVA_HOME unset or invalid)."
+  say "Note: the Spark runtime needs a JDK 17 or 21, and none was found (no java in PATH, none in /usr/lib/jvm)."
   case "$1" in
     debian) say "  Install it with: sudo apt-get install -y openjdk-17-jdk" ;;
     fedora) say "  Install it with: sudo dnf install -y java-17-openjdk-devel" ;;
     *) say "  Install a JDK 17 or 21 with your package manager." ;;
   esac
-  say "  Then point JAVA_HOME at it (for example in your shell profile)."
 }
 
 # Prints the file names listed in SHA256SUMS that match the regex, one per line.

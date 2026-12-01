@@ -10,11 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from ..maintenance.toolenv import find_uv
+from ..platform_support import host_platform
 
 MIN_JAVA = 17
 JAVA_HOME_TOOL = Path("/usr/libexec/java_home")
 # Test seam: path of an executable that replaces java_home (e.g. one that finds no JDK).
 JAVA_HOME_TOOL_ENV = "NOTISBOOK_JAVA_HOME_TOOL"
+JVM_ROOT = Path("/usr/lib/jvm")
+# Test seam: directory scanned for JDKs on Linux instead of /usr/lib/jvm.
+JVM_ROOT_ENV = "NOTISBOOK_JVM_ROOT"
 PROBE_TIMEOUT = 15.0
 _JAVA_VERSION = re.compile(r'version "([^"]+)"')
 _MAJOR = re.compile(r"(\d+)(?:\.(\d+))?")
@@ -75,8 +79,12 @@ def java_major(version: str) -> int | None:
 
 
 async def resolve_java_home() -> str | None:
-    """`$JAVA_HOME` wins; otherwise ask macOS for a JDK 17+."""
+    """`$JAVA_HOME` wins; otherwise macOS `java_home` or, on Linux, the newest discovered JDK 17+."""
     configured = os.environ.get("JAVA_HOME")
+    if _is_linux():
+        if configured and os.access(Path(configured) / "bin" / "java", os.X_OK):
+            return configured
+        return next((home for version, home in _linux_jdks() if (java_major(version) or 0) >= MIN_JAVA), None)
     if configured:
         return configured
     tool = _java_home_tool()
@@ -96,8 +104,57 @@ def _tool_usable(tool: Path) -> bool:
     return tool.is_file() and os.access(tool, os.X_OK)
 
 
+def _is_linux() -> bool:
+    return (host_platform() or "").startswith("linux")
+
+
+def _jvm_root() -> Path:
+    override = os.environ.get(JVM_ROOT_ENV)
+    return Path(override) if override else JVM_ROOT
+
+
+def _release_version(home: Path | str) -> str | None:
+    """`JAVA_VERSION` from the JDK's `release` file; None when absent or unreadable."""
+    try:
+        text = (Path(home) / "release").read_text(errors="replace")
+    except OSError:
+        return None
+    match = re.search(r'^JAVA_VERSION="([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def _linux_jdks() -> list[tuple[str, str]]:
+    """JDKs on Linux as `(version, home)`, newest first: `<jvm root>/*` plus the `java` on PATH.
+
+    Aliases (`default-java`, `java-17`) collapse by realpath; dirs without an executable `bin/java`
+    or a readable `release` are skipped.
+    """
+    homes: list[Path] = []
+    try:
+        homes.extend(sorted(_jvm_root().iterdir()))
+    except OSError:
+        pass
+    on_path = shutil.which("java")
+    if on_path:
+        java = Path(on_path).resolve()
+        if java.name == "java" and java.parent.name == "bin":
+            homes.append(java.parent.parent)
+    found: dict[Path, str] = {}
+    for candidate in homes:
+        home = candidate.resolve()
+        if home in found or not os.access(home / "bin" / "java", os.X_OK):
+            continue
+        version = _release_version(home)
+        if version is not None and java_major(version) is not None:
+            found[home] = version
+    ordered = sorted(found.items(), key=lambda item: (java_major(item[1]) or 0, item[1]), reverse=True)
+    return [(version, str(home)) for home, version in ordered]
+
+
 async def list_jdks() -> list[tuple[str, str]]:
-    """JDKs known to `java_home -V` as `(version, home)`; the listing goes to stderr."""
+    """JDKs as `(version, home)`: from the filesystem on Linux, else `java_home -V` (listing on stderr)."""
+    if _is_linux():
+        return _linux_jdks()
     tool = _java_home_tool()
     if not _tool_usable(tool):
         return []
@@ -115,7 +172,9 @@ async def list_jdks() -> list[tuple[str, str]]:
 
 
 async def jdk_home(major: int) -> str | None:
-    """Home of the JDK `java_home -v <major>` picks (exact major), or None."""
+    """Home of the JDK of exactly this major (Linux: discovered; macOS: `java_home -v`), or None."""
+    if _is_linux():
+        return next((home for version, home in _linux_jdks() if java_major(version) == major), None)
     tool = _java_home_tool()
     if not _tool_usable(tool):
         return None
@@ -141,15 +200,12 @@ async def _home_major(home: str) -> int | None:
     java = Path(home) / "bin" / "java"
     if not os.access(java, os.X_OK):
         return None
-    try:
-        text = (Path(home) / "release").read_text(errors="replace")
-    except OSError:
-        text = ""
-    match = re.search(r'^JAVA_VERSION="([^"]+)"', text, re.MULTILINE)
-    if match is None:
+    version = _release_version(home)
+    if version is None:
         result = await _capture([str(java), "-version"], merge_stderr=True)
         match = _JAVA_VERSION.search(result[1]) if result is not None else None
-    return java_major(match.group(1)) if match else None
+        version = match.group(1) if match else None
+    return java_major(version) if version else None
 
 
 _brew_prefix_cache: tuple[Path | None] | None = None
@@ -192,14 +248,15 @@ async def brew_jdk_home(major: int) -> str | None:
 async def jdk_for_spark(version: str) -> str | None:
     """JAVA_HOME for a Spark version, or None when no compatible JDK is installed.
 
-    Order: `$JAVA_HOME` if it points to an accepted major, then per major `java_home -v`, then the Homebrew keg.
+    Order: `$JAVA_HOME` if it points to an accepted major, then per major the discovered JDK
+    (`java_home -v` on macOS, `<jvm root>` on Linux), then the Homebrew keg (macOS only).
     """
     candidates = jdk_candidates(version)
     configured = os.environ.get("JAVA_HOME")
     if configured and await _home_major(configured) in candidates:
         return configured
     for major in candidates:
-        home = await jdk_home(major) or await brew_jdk_home(major)
+        home = await jdk_home(major) or (None if _is_linux() else await brew_jdk_home(major))
         if home is not None:
             return home
     return None
