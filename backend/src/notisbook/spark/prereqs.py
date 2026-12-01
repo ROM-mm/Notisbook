@@ -141,8 +141,11 @@ def _linux_jdks() -> list[tuple[str, str]]:
             homes.append(java.parent.parent)
     found: dict[Path, str] = {}
     for candidate in homes:
-        home = candidate.resolve()
-        if home in found or not os.access(home / "bin" / "java", os.X_OK):
+        try:
+            home = candidate.resolve()
+            if home in found or not os.access(home / "bin" / "java", os.X_OK):
+                continue
+        except (OSError, RuntimeError):  # RuntimeError: loop de symlink no resolve() não estrito (3.12)
             continue
         version = _release_version(home)
         if version is not None and java_major(version) is not None:
