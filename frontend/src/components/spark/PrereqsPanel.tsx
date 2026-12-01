@@ -1,4 +1,5 @@
 /** Prerequisites da instalação: uv, Java/JDKs e compatibilidade por linha do Spark. */
+import type { ReactNode } from "react";
 import type { Prereqs } from "../../api/types";
 import type { Loadable } from "./useSparkData";
 import styles from "./Spark.module.css";
@@ -11,8 +12,56 @@ function Badge({ ok, label, testId }: { ok: boolean; label: string; testId: stri
   );
 }
 
+type Family = NonNullable<Prereqs["family"]>;
+
+/** Dicas de instalação de uma família de SO (o que mostrar quando o pré-requisito falta). */
+interface Hints {
+  uv: ReactNode;
+  spark3: ReactNode;
+  spark4: ReactNode;
+  /** Linha extra abaixo das dicas de JDK (só no Linux com comando de pacote). */
+  javaHome: ReactNode | null;
+}
+
+const cmd = (text: string) => <code className={styles.code}>{text}</code>;
+
+const LINUX_UV = (
+  <>
+    not found — add {cmd("~/.local/bin")} to PATH (installed by install.sh) or see https://docs.astral.sh/uv/
+  </>
+);
+
+const LINUX_JAVA_HOME = <>then set JAVA_HOME to the JDK (Notisbook finds it only through JAVA_HOME on Linux)</>;
+
+function linuxHints(jdk17: string, jdk21: string): Hints {
+  return { uv: LINUX_UV, spark3: cmd(jdk17), spark4: cmd(jdk21), javaHome: LINUX_JAVA_HOME };
+}
+
+/** Mapeamento central família → dicas; família ausente (backend antigo) cai em macOS. */
+const HINTS: Record<Family, Hints> = {
+  macos: {
+    uv: <>not found — install with {cmd("brew install uv")}</>,
+    spark3: cmd("brew install --cask temurin@17"),
+    spark4: cmd("brew install --cask temurin@21"),
+    javaHome: null,
+  },
+  debian: linuxHints("sudo apt-get install -y openjdk-17-jdk", "sudo apt-get install -y openjdk-21-jdk"),
+  fedora: linuxHints("sudo dnf install -y java-17-openjdk-devel", "sudo dnf install -y java-21-openjdk-devel"),
+  generic: {
+    uv: LINUX_UV,
+    spark3: <>install JDK 17/21 with your package manager and set JAVA_HOME</>,
+    spark4: <>install JDK 17/21 with your package manager and set JAVA_HOME</>,
+    javaHome: null,
+  },
+};
+
+function hintsFor(family: Prereqs["family"]): Hints {
+  return HINTS[family ?? "macos"] ?? HINTS.macos;
+}
+
 export function PrereqsPanel({ state, onReload }: { state: Loadable<Prereqs>; onReload: () => void }) {
   const p = state.data;
+  const hints = hintsFor(p?.family);
   return (
     <div className={styles.block} data-testid="spark-prereqs">
       <div className={styles.blockHead}>
@@ -30,9 +79,7 @@ export function PrereqsPanel({ state, onReload }: { state: Loadable<Prereqs>; on
               {p.uv.found ? (
                 <span className={styles.mono}>{p.uv.version ?? "encontrado"}</span>
               ) : (
-                <span className={styles.bad}>
-                  not found — install with <code className={styles.code}>brew install uv</code>
-                </span>
+                <span className={styles.bad}>{hints.uv}</span>
               )}
             </dd>
             <dt>Java</dt>
@@ -62,14 +109,15 @@ export function PrereqsPanel({ state, onReload }: { state: Loadable<Prereqs>; on
           </div>
           {!p.java.spark3_ok ? (
             <p className={styles.hint}>
-              Spark 3.x needs JDK 17: <code className={styles.code}>brew install --cask temurin@17</code>
+              Spark 3.x needs JDK 17: {hints.spark3}
             </p>
           ) : null}
           {!p.java.spark4_ok ? (
             <p className={styles.hint}>
-              Spark 4.x uses JDK 21 (or 17): <code className={styles.code}>brew install --cask temurin@21</code>
+              Spark 4.x uses JDK 21 (or 17): {hints.spark4}
             </p>
           ) : null}
+          {hints.javaHome && (!p.java.spark3_ok || !p.java.spark4_ok) ? <p className={styles.hint}>{hints.javaHome}</p> : null}
         </>
       ) : null}
     </div>

@@ -56,9 +56,11 @@ interface Props {
   /** Inicia o job; lança em erro 422/409/404. */
   onStart: () => Promise<void>;
   onClose: () => void;
+  /** Plataforma do backend (`GET /api/system/prereqs`); fora de `darwin*` o Glue não é suportado. */
+  platform?: string | null;
 }
 
-export function DockerInstallDialog({ runtime, recreate, connectionsDir, job, onStart, onClose }: Props) {
+export function DockerInstallDialog({ runtime, recreate, connectionsDir, job, onStart, onClose, platform }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -153,7 +155,13 @@ export function DockerInstallDialog({ runtime, recreate, connectionsDir, job, on
       </dl>
 
       {recreate ? <p className={styles.notice}>The current container will be removed and created again with the folders above. The image is kept.</p> : null}
-      {!runtime.available ? <p className={styles.error}>Docker is not available. Start Docker (Colima or Docker Desktop) and try again.</p> : null}
+      {!runtime.available ? (
+        <p className={styles.error}>
+          {platform && !platform.startsWith("darwin")
+            ? "Glue runtime is only supported on macOS in this version."
+            : "Docker is not available. Start Docker (Colima or Docker Desktop) and try again."}
+        </p>
+      ) : null}
       {runtime.mounts?.error ? <p className={styles.error}>{runtime.mounts.error}</p> : null}
 
       <ol className={styles.steps} data-testid="docker-install-steps">
