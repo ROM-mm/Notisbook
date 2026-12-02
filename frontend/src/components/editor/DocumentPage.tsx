@@ -155,10 +155,21 @@ export function DocumentPage({ entry }: { entry: DocumentEntry }) {
     body = <DocumentEditor entry={entry} language={language} readonly={readonly} name={name} />;
   } else if (status === "error") {
     const reason = loadErrorStatus === 404 ? "The file was not found." : (loadError ?? "Could not open the file.");
+    // Recarregar só a partir do erro: em `ready` descartaria a edição em curso.
     body = (
-      <p className={`${styles.message} ${styles.messageError}`} role="alert">
-        {reason}
-      </p>
+      <div className={styles.message}>
+        <p className={styles.messageError} role="alert">
+          {reason}
+        </p>
+        <p className={styles.errorActions}>
+          <button type="button" className="btn" onClick={() => useWorkspace.getState().reload(entry.path)}>
+            Try again
+          </button>
+          <button type="button" className="btn btn-ghost" onClick={() => useWorkspace.getState().closeTab(entry.path)}>
+            Close tab
+          </button>
+        </p>
+      </div>
     );
   } else {
     body = (

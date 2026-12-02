@@ -112,5 +112,14 @@
 }
 
 .messageError {
+  margin: 0;
   color: var(--color-danger-text);
+}
+
+/* "Try again" / "Close tab" do erro de abertura: mesmo arranjo do notebook (Notebook.module.css). */
+.errorActions {
+  composes: neo from "../../styles/dialog.module.css";
+  display: flex;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
 }
