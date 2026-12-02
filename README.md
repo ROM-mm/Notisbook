@@ -118,6 +118,114 @@ spark.sql("CREATE TABLE bronze.sales (id INT, amount DOUBLE) USING delta")
 spark.read.parquet("s3://notislake/landing/sales/")
 ```
 
+## CLI Reference
+
+Run `notisbook <command> --help` for the full help of any command. Options marked "exits" do their job and exit without starting the server.
+
+| Command | What it does |
+|---|---|
+| `notisbook` | Start the server on `127.0.0.1` and open the UI in the browser |
+| `--port PORT` | Serve on another port |
+| `--root ROOT` | Pin the notebooks folder for this run |
+| `--no-browser` | Do not open the browser |
+| `--version` | Print the installed version |
+| `--check-storage` | Install the bundled storage into a temporary home, verify it (exits) |
+| `--stop-running` | Stop the running Notisbook registered in the data folder, whatever its version (exits) |
+| `--install-default-runtimes` | Install the default Spark and DuckDB runtimes (exits) |
+| `--runtimes-summary` | List the managed Spark and DuckDB runtimes (exits) |
+| `--seed-samples [--if-missing]` | Copy the bundled sample notebooks missing from the notebooks folder; with `--if-missing`, do nothing if the folder already exists (exits) |
+| `update [--version X.Y.Z]` | Update to the latest release, or to the given one |
+| `uninstall [--yes]` | Remove Notisbook and keep your data folder; `--yes` skips the confirmation |
+| `integrations list` | List the integrations |
+| `integrations kafka deploy` | Build the Kafka image and start the container (needs Notisbook open) |
+| `integrations kafka status` | Show the broker state (works with Notisbook closed) |
+| `integrations kafka enable` | Start the broker now and at every Notisbook launch |
+| `integrations kafka disable` | Remove the container now and stop starting it |
+| `integrations kafka remove [--delete-data] [--yes]` | Remove container and image, keeping files and data; `--delete-data` also empties the data folder (asks for confirmation unless `--yes`) |
+| `integrations kafka topic list` | List the topics |
+| `integrations kafka topic create NAME [--partitions N] [--if-not-exists]` | Create a topic with 1 to 8 partitions (default 1) |
+| `integrations kafka topic describe NAME` | Show partitions, offsets and message count |
+| `integrations kafka topic delete NAME [--yes]` | Delete a topic and its messages (asks for confirmation unless `--yes`) |
+| `integrations kafka topic produce NAME (--file PATH\|- \| --sample NAME) [--key-field FIELD] [--create] [--partitions N]` | Load JSONL records into a topic |
+
+## Kafka Integration
+
+Notisbook can run a local Apache Kafka broker in Docker, reachable at `127.0.0.1:9092`. Automatic topic creation is disabled: topics are created explicitly with the commands below. The `topic` commands act only on Notisbook's own container.
+
+### Prerequisites
+
+- Docker Desktop or Colima running. If both are running, Notisbook uses Docker Desktop unless started with `NOTISBOOK_DOCKER_ENGINE=colima`.
+- The Notisbook app open (`notisbook`) for `deploy` and every `topic` command.
+- A local Spark runtime installed — or reinstalled, if it was installed before the Kafka connector was added — in **Settings › Runtimes**.
+
+### 1. Start the broker
+
+```bash
+notisbook integrations kafka deploy    # build the image and start the container
+notisbook integrations kafka enable    # optional: also start it at every Notisbook launch
+notisbook integrations kafka status    # check the state
+```
+
+### 2. Manage topics
+
+Topic names accept letters, digits, `.`, `_` and `-` (up to 249 characters).
+
+```bash
+notisbook integrations kafka topic create orders --partitions 3 --if-not-exists
+notisbook integrations kafka topic list
+notisbook integrations kafka topic describe orders   # partitions, offsets and message count
+notisbook integrations kafka topic delete orders     # asks for confirmation; add --yes to skip
+```
+
+### 3. Load data
+
+Load the bundled synthetic sample (200 orders, no personal data), creating the topic if needed:
+
+```bash
+notisbook integrations kafka topic produce orders --sample orders --create
+```
+
+Load your own JSONL (one JSON object per line), from a file or from stdin, using a top-level field as the message key:
+
+```bash
+notisbook integrations kafka topic produce events --file ~/data/events.jsonl --key-field id --create --partitions 3
+cat ~/data/events.jsonl | notisbook integrations kafka topic produce events --file - --key-field id
+```
+
+The whole input is validated before anything is published (limits: 10 MiB of input, 100 000 records, 512 KiB per record). A topic that does not exist is refused unless `--create` is given. At the end the command prints `N/N confirmadas`, counted from the topic offsets.
+
+### 4. Read from a notebook
+
+No configuration is needed: the Kafka connector is already on the classpath. The same code works in the local Spark kernel and in the AWS Glue kernel:
+
+```python
+# Local Spark kernel
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.getOrCreate()
+
+# AWS Glue kernel: use these lines instead of the two above
+# from awsglue.context import GlueContext
+# from pyspark.context import SparkContext
+# spark = GlueContext(SparkContext.getOrCreate()).spark_session
+
+df = (
+    spark.read.format("kafka")
+    .option("kafka.bootstrap.servers", "127.0.0.1:9092")
+    .option("subscribe", "orders")
+    .option("startingOffsets", "earliest")
+    .load()
+)
+df.selectExpr("CAST(key AS STRING)", "CAST(value AS STRING)").show(truncate=False)
+```
+
+### What Changed
+
+- The local Kafka broker no longer creates topics automatically; topics are created explicitly.
+- New `notisbook integrations kafka topic list|create|describe|delete|produce` commands, with validated topic names, 1 to 8 partitions, `create --if-not-exists` and a confirmation on `delete`.
+- `topic produce` loads JSONL from a file, stdin or the bundled `orders` sample, with optional message keys (`--key-field`) and topic creation (`--create`), and reports the records confirmed by the topic offsets.
+- The local Spark runtime installs a pinned Kafka connector (in `spark.jars`) when Spark is installed or reinstalled; Spark versions installed earlier must be reinstalled in **Settings › Runtimes**. `spark.jars.packages` still works.
+- The AWS Glue runtime uses the Kafka connector jars shipped in its image.
+
 ## Where to Find More Details
 
 - [Changelog](CHANGELOG.md)
