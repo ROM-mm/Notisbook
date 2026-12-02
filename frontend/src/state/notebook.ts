@@ -330,7 +330,25 @@ export function switchLanguageSource(source: string, from: CellLanguage, to: Cel
     .join("\n");
 }
 
-const EMPTY_DOC: NotebookDocument = { nbformat: 4, nbformat_minor: MIN_MINOR_WITH_IDS, metadata: {}, cells: [] };
+/**
+ * Texto do erro de save. No 404 o arquivo foi renomeado ou excluído fora desta aba (outra janela):
+ * o backend não recria o caminho antigo, então a edição segue só na memória e a mensagem dele
+ * (o `detail`) explica o motivo.
+ */
+function saveErrorMessage(err: unknown): string {
+  if (!(err instanceof ApiError)) return `Failed to save: ${errorMessage(err)}`;
+  if (err.status === 422) return `Invalid notebook: ${err.message}`;
+  if (err.status === 404) {
+    const reason =
+      typeof err.detail === "string" && err.detail !== ""
+        ? err.message
+        : "Notebook not found (it may have been renamed or deleted)";
+    return `Could not save. ${reason}. Your changes are kept here but are not saved.`;
+  }
+  return `Failed to save: ${err.message}`;
+}
+
+const EMPTY_DOC: NotebookDocument ={ nbformat: 4, nbformat_minor: MIN_MINOR_WITH_IDS, metadata: {}, cells: [] };
 
 const INITIAL = {
   ...EMPTY_DOC,
@@ -431,11 +449,7 @@ export function createNotebookStore(path: string): NotebookStore {
           }));
           return true;
         } catch (err) {
-          const msg =
-            err instanceof ApiError && err.status === 422
-              ? `Invalid notebook: ${err.message}`
-              : `Failed to save: ${errorMessage(err)}`;
-          set({ saving: false, saveError: msg });
+          set({ saving: false, saveError: saveErrorMessage(err) });
           return false;
         }
       },
