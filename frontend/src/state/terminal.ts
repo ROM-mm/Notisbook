@@ -15,6 +15,8 @@
  *   terminal é limpo antes do replay. Desmontar só tira o hospedeiro do DOM:
  *   o socket segue conectado e o scrollback fica intacto.
  * - Esconder o dock (`hide`/`toggle`) só esconde.
+ * - Abrir o dock, criar um terminal ou fechar a sessão ativa com o dock aberto leva o
+ *   teclado para o xterm quando ele montar; remontagens sem ação do usuário não focam.
  * - O runtime em evidência (`kernelName` do store do kernel) define o env:
  *   quando muda, `POST /api/terminals/restart` relança as sessões no env novo
  *   (mesmos ids; o canal recebe `restarted` e o terminal é limpo).
@@ -269,6 +271,14 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
     /** `show()` sem runtime conhecido: abre a 1ª sessão quando o kernel definir o nome. */
     let createWhenKernelKnown = false;
     let syncing = false;
+    /**
+     * O usuário abriu o dock, criou um terminal ou fechou a sessão ativa com o dock aberto:
+     * o teclado deve ir para o xterm da sessão ativa assim que ele estiver no DOM. Fica fora
+     * do estado reativo e só é atendido por um `mount` depois de pedido, porque o dock também
+     * remonta sem ação do usuário (troca de aba, saída do modo foco), e aí não deve roubar o
+     * foco. Sobrevive ao POST de `newTerminal` e à espera pelo kernel (`createWhenKernelKnown`).
+     */
+    let focusRequested = false;
     /** Erro do último `kill` (DELETE falhou): fica no banner até o Dismiss ou outro erro. */
     let killError: TerminalError | null = null;
     /** Limpa o erro exibido, exceto o de um `kill` (o dock pode ter estado escondido). */
@@ -563,16 +573,24 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
       },
 
       show: () => {
+        focusRequested = true;
         set({ visible: true });
         if (get().sessions.length === 0 && !get().creating) void get().newTerminal();
       },
 
-      hide: () => set({ visible: false }),
+      hide: () => {
+        // Quem esconde o dock desistiu do terminal: o pedido não pode reaparecer numa remontagem futura.
+        focusRequested = false;
+        set({ visible: false });
+      },
 
       toggle: () => (get().visible ? get().hide() : get().show()),
 
       newTerminal: async () => {
         if (disposed || get().creating) return;
+        // Só ações do usuário chamam `newTerminal` (botões "+", `show` e a espera pelo kernel
+        // armada por uma delas): a sessão criada recebe o teclado ao montar.
+        focusRequested = true;
         const kernelName = currentKernel();
         if (kernelName === null) {
           // Kernel ainda abrindo: cria assim que o seletor tiver um runtime.
@@ -594,6 +612,8 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
           // Runtime trocado durante o POST: alinha a sessão nova também.
           void syncRuntime();
         } catch (err) {
+          // Nenhuma sessão nova para focar; sem limpar, uma remontagem futura focaria a antiga.
+          focusRequested = false;
           if (!disposed) set({ error: terminalError(err) });
         } finally {
           if (!disposed) set({ creating: false });
@@ -608,7 +628,11 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
         const target = id ?? get().activeId;
         if (!target) return;
         const session = get().sessions.find((t) => t.id === target);
+        const wasActive = get().activeId === target;
         removeSession(target);
+        // A sessão que assume o lugar da ativa, com o dock aberto, continua de onde o usuário
+        // estava digitando. Fechar uma aba que não era a ativa não troca o foco.
+        if (wasActive && get().visible && get().activeId !== null) focusRequested = true;
         if (!session || session.status === "exited") return;
         try {
           await deleteTerminal(target);
@@ -635,6 +659,8 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
         el.appendChild(rt.host);
         let active = true;
         let frame = 0;
+        // Separado do `frame` do refit: o ResizeObserver dispara logo após observar e cancelaria o foco.
+        let focusFrame = 0;
         const refit = () => {
           cancelAnimationFrame(frame);
           frame = requestAnimationFrame(() => {
@@ -649,13 +675,27 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
             fitRuntime(ready);
             const status = get().sessions.find((t) => t.id === id)?.status;
             if (status !== "exited" && status !== "replaced" && status !== "error") connect(id);
+            // Atende o pedido do usuário qualquer que seja o status do canal. Com um POST em
+            // andamento o pedido é da sessão que ainda vai nascer, não desta. O xterm pode já
+            // existir (dock reaberto): o foco vai no próximo quadro, com o dock já visível e
+            // ajustado; só então o pedido é consumido, e uma desmontagem antes disso o preserva.
+            if (focusRequested && !get().creating && get().activeId === id) {
+              focusFrame = requestAnimationFrame(() => {
+                if (!active || !focusRequested) return;
+                focusRequested = false;
+                ready.term?.focus();
+              });
+            }
           })
           .catch((err: unknown) => {
-            if (active) set({ error: { code: null, message: `Could not load the terminal: ${errorMessage(err)}` } });
+            if (!active) return;
+            focusRequested = false;
+            set({ error: { code: null, message: `Could not load the terminal: ${errorMessage(err)}` } });
           });
         return () => {
           active = false;
           cancelAnimationFrame(frame);
+          cancelAnimationFrame(focusFrame);
           observer.disconnect();
           if (rt.host.parentElement === el) el.removeChild(rt.host);
         };
@@ -671,6 +711,7 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
         if (disposed) return;
         disposed = true;
         createWhenKernelKnown = false;
+        focusRequested = false;
         unsubscribeKernel();
         for (const id of [...runtimes.keys()]) dropRuntime(id);
         set({ sessions: [], activeId: null, visible: false, creating: false, restarting: false });
