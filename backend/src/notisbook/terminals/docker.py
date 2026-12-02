@@ -12,9 +12,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..runtimes.docker import catalog
+from ..runtimes.docker import catalog, launch
 from ..runtimes.docker import cli as docker_cli
-from ..runtimes.docker import launch
 from ..runtimes.docker.engine import Engine, EngineResolver, env_for, use_engine
 from ..runtimes.docker.service import ContainerInfo, inspect_container
 from .environment import runtime_for_docker, scrubbed_base_env
@@ -124,7 +123,10 @@ def build_docker_launch(
     O env leva `DOCKER_HOST` da engine (sem `DOCKER_CONTEXT`). A engine fica fixada em `resolver` até
     `release()`, que o chamador deve invocar uma vez ao encerrar a sessão (inclusive se o spawn falhar).
     """
-    argv = launch.terminal_argv(runtime, str(root), rc_path)
+    try:
+        argv = launch.terminal_argv(runtime, str(root), rc_path)
+    except launch.LaunchError as exc:
+        raise TerminalDockerError(DOCKER_UNAVAILABLE, 503, "Não foi possível montar o comando do terminal no container") from exc
     env = env_for(engine, scrubbed_base_env(base_env))
     resolver.pin()
     return DockerLaunch(argv, env, resolver.unpin, threading.Lock())

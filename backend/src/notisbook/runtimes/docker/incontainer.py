@@ -450,16 +450,16 @@ def cmd_run(tag: str, options: dict[str, str]) -> None:
 
 
 def _term_rc(tag: str, label: str) -> str:
-    """rc do `bash --rcfile` do terminal: rc do usuário, registro de PID+starttime do shell e prefixo do prompt."""
+    """rc do `bash --rcfile` do terminal: registra PID+starttime do shell ANTES do rc do usuário, depois prefixa o prompt."""
     pid_file = _pid_path(tag)
     return f"""\
 # Gerado pelo Notisbook (term-prepare): shell do terminal no runtime {label}.
-[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
 __nb_stat=$(cat /proc/$$/stat)
 __nb_stat=${{__nb_stat##*) }}
 read -r -a __nb_fields <<< "$__nb_stat"
 ( umask 077; printf '%s %s\\n' "$$" "${{__nb_fields[19]}}" > {shlex.quote(pid_file + ".tmp")} ) && mv {shlex.quote(pid_file + ".tmp")} {shlex.quote(pid_file)}
 unset __nb_stat __nb_fields
+[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
 PS1={shlex.quote(f"({label}) ")}"$PS1"
 """
 
