@@ -59,7 +59,6 @@ interface LayoutState {
   setTerminalDockHeight: (h: number) => void;
   resetTerminalDockHeight: () => void;
   toggleTerminalDockMaximized: () => void;
-  setTerminalDockMaximized: (maximized: boolean) => void;
 }
 
 export const useLayout = create<LayoutState>()((set) => ({
@@ -96,5 +95,4 @@ export const useLayout = create<LayoutState>()((set) => ({
     }),
   resetTerminalDockHeight: () => set({ terminalDockHeight: DEFAULT_TERMINAL_DOCK_HEIGHT }),
   toggleTerminalDockMaximized: () => set((s) => ({ terminalDockMaximized: !s.terminalDockMaximized })),
-  setTerminalDockMaximized: (maximized) => set((s) => (s.terminalDockMaximized === maximized ? s : { terminalDockMaximized: maximized })),
 }));
