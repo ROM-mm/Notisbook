@@ -1,9 +1,10 @@
 /**
  * Layout raiz em coluna: barra superior única (marca, menus no hover, nomes dos
  * notebooks abertos e controles do kernel) em largura total, abaixo dela uma
- * linha com a lateral esquerda (⌘B), o conteúdo e a lateral direita (⌥⌘B) e,
- * no rodapé, a barra de atalhos (só exibição; os atalhos vivem nos listeners)
- * seguida do uso da máquina (RAM/CPU/Disk).
+ * linha com a lateral esquerda (⌘B), a coluna central (conteúdo e, abaixo, o dock
+ * de terminal do notebook ativo, ⌃`) e a lateral direita (⌥⌘B) e, no rodapé, a
+ * barra de atalhos (só exibição; os atalhos vivem nos listeners) seguida do uso
+ * da máquina (RAM/CPU/Disk).
  *
  * Pontos de extensão:
  * - `entry`: aba ativa (ou null), repassada à barra superior
@@ -21,6 +22,7 @@ import { type NotebookEntry, useWorkspace } from "../../state/workspace";
 import { useCatalog } from "../../state/catalog";
 import { CatalogInfoPanel } from "../data/CatalogInfoPanel";
 import { TableInfoPanel } from "../data/TableInfoPanel";
+import { TerminalDock, toggleTerminalPanel } from "../terminal/TerminalDock";
 import styles from "./AppShell.module.css";
 import { Banner } from "./Banner";
 import { Explorer } from "./Explorer";
@@ -59,13 +61,24 @@ export function AppShell({ entry, children }: { entry: NotebookEntry | null; chi
   const resetRightWidth = useLayout((s) => s.resetRightPanelWidth);
   const infoKind = useCatalog((s) => s.info?.kind ?? null);
   const baseWidth = useRef(0);
+  // Aba ativa lida pelo listener global (registrado uma vez).
+  const entryRef = useRef(entry);
+  entryRef.current = entry;
   const showLeft = !focusMode && leftOpen;
   const showRight = !focusMode && rightOpen;
 
-  // Listener global (também com foco no editor/inputs): Cmd/Ctrl+. (modo foco),
-  // Cmd/Ctrl+B (lateral esquerda) e Alt+Cmd/Ctrl+B (lateral direita).
+  // Listener global (também com foco no editor/inputs e no terminal): Cmd/Ctrl+. (modo foco),
+  // Cmd/Ctrl+B (lateral esquerda), Alt+Cmd/Ctrl+B (lateral direita) e Ctrl+` (dock de
+  // terminal, ⌃` também no macOS; tecla física, independente do layout do teclado).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === "Backquote") {
+        e.preventDefault();
+        e.stopPropagation();
+        const active = entryRef.current;
+        if (!e.repeat && active) toggleTerminalPanel(active);
+        return;
+      }
       const mod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       if (!mod || e.shiftKey) return;
       // Com Alt, e.key de "B" pode vir como "∫" no macOS: nesse caso vale a tecla física.
@@ -101,7 +114,10 @@ export function AppShell({ entry, children }: { entry: NotebookEntry | null; chi
             />
           </>
         ) : null}
-        <main className={styles.content}>{children}</main>
+        <div className={styles.center}>
+          <main className={styles.content}>{children}</main>
+          <TerminalDock entry={entry} />
+        </div>
         {showLeft && infoKind === "table" ? <TableInfoPanel /> : null}
         {showLeft && infoKind === "catalog" ? <CatalogInfoPanel /> : null}
         {showRight ? (

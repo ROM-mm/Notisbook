@@ -51,6 +51,22 @@
   cursor: default;
 }
 
+/* Coluna central: conteúdo em cima e, abaixo, o dock de terminal (TerminalDock). */
+.center {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Dock maximizado: o conteúdo encolhe a zero sem desmontar (mantém a rolagem). */
+.center:has(> [data-maximized]) > .content {
+  flex: 0 0 0;
+  visibility: hidden;
+}
+
 /* Conteúdo */
 .content {
   flex: 1;

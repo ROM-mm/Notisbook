@@ -7,17 +7,21 @@
  * hover, clique do meio fecha; "+" no fim) — a menubar revelada pela marca se
  * sobrepõe a essa lista enquanto visível. No canto direito: estado de salvamento,
  * controles do kernel do notebook ativo (seletor com estado, ▶, ■, ↻, ⋮) e os
- * toggles das laterais esquerda (⌘B) e direita (⌥⌘B) e do modo foco (⌘.).
+ * toggles das laterais esquerda (⌘B) e direita (⌥⌘B), do dock de terminal (⌃`) e do
+ * modo foco (⌘.).
  */
 import { type FocusEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { basename } from "../../lib/paths";
 import { NotebookProvider, useNotebook } from "../../state/notebookContext";
 import { activeNotebookPath, openNotebook, useRouter } from "../../state/router";
+import { selectHasLiveSessions, useTerminal } from "../../state/terminal";
 import { getEntry, type NotebookEntry, useWorkspace } from "../../state/workspace";
 import { KernelToolbar } from "../kernel/KernelToolbar";
+import { toggleTerminalPanel } from "../terminal/TerminalDock";
+import dockStyles from "../terminal/TerminalDock.module.css";
 import styles from "./Banner.module.css";
-import { CloseIcon, FocusIcon, HomeBrandMark, PanelLeftIcon, PanelRightIcon, PlusIcon } from "./icons";
+import { CloseIcon, FocusIcon, HomeBrandMark, PanelLeftIcon, PanelRightIcon, PlusIcon, TerminalIcon } from "./icons";
 import { MenuBar, newNotebook } from "./MenuBar";
 
 function SaveState() {
@@ -50,6 +54,40 @@ function PanelToggle({ side }: { side: "left" | "right" }) {
       onClick={toggle}
     >
       {left ? <PanelLeftIcon size={15} /> : <PanelRightIcon size={15} />}
+    </button>
+  );
+}
+
+/**
+ * Toggle `>_` do dock de terminal (painel inferior) do notebook ativo. Ligado com o
+ * dock visível; desligado com sessão viva, mostra um ponto verde. Sem aba ativa fica
+ * desabilitado (o terminal é por notebook).
+ */
+function TerminalToggle({ entry }: { entry: NotebookEntry | null }) {
+  return entry ? <LiveTerminalButton key={entry.path} entry={entry} /> : <TerminalPanelButton entry={null} open={false} live={false} />;
+}
+
+function LiveTerminalButton({ entry }: { entry: NotebookEntry }) {
+  const focusMode = useWorkspace((s) => s.focusMode);
+  const visible = useTerminal(entry.terminal, (s) => s.visible);
+  const live = useTerminal(entry.terminal, selectHasLiveSessions);
+  return <TerminalPanelButton entry={entry} open={visible && !focusMode} live={live} />;
+}
+
+function TerminalPanelButton({ entry, open, live }: { entry: NotebookEntry | null; open: boolean; live: boolean }) {
+  return (
+    <button
+      type="button"
+      className={`${styles.toggle} ${dockStyles.toggleHost}`}
+      data-testid="toggle-terminal-panel"
+      title="Toggle terminal panel (⌃`)"
+      aria-label="Terminal panel"
+      aria-pressed={open}
+      disabled={!entry}
+      onClick={() => entry && toggleTerminalPanel(entry)}
+    >
+      <TerminalIcon size={15} />
+      {live && !open ? <span className={dockStyles.liveDot} title="Terminal session running" data-testid="terminal-live-dot" /> : null}
     </button>
   );
 }
@@ -222,6 +260,7 @@ export function Banner({ entry }: { entry: NotebookEntry | null }) {
         <span className={styles.toggles}>
           <PanelToggle side="left" />
           <PanelToggle side="right" />
+          <TerminalToggle entry={entry} />
           <FocusToggle />
         </span>
       </div>
