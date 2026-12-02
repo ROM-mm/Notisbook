@@ -22,7 +22,7 @@ import { HomeBrandMark } from "./components/shell/icons";
 import { Placeholder, StatusScreen } from "./components/shell/StatusScreen";
 import { AppearancePage } from "./components/appearance/AppearancePage";
 import { SettingsPage } from "./components/settings/SettingsPage";
-import { joinPath, NOTEBOOK_EXT, notebookTitle } from "./lib/paths";
+import { basename, joinPath, NOTEBOOK_EXT, notebookTitle } from "./lib/paths";
 import { useRecent } from "./state/recent";
 import { useFiles } from "./state/files";
 import { useNotebookTree } from "./state/notebookTree";
@@ -100,6 +100,17 @@ export function App() {
     case "ready":
       return <Workspace route={route} />;
   }
+}
+
+/**
+ * Chave da página do documento: a aba (`id`, estável no rename) e a extensão. Renomear sem trocar a
+ * extensão mantém o editor montado, com o desfazer; trocar a extensão (`.yaml` → `.json`) remonta
+ * com a linguagem nova, e o texto em edição passa pelo store (`bindEditor`) sem se perder.
+ */
+function documentKey(id: string, path: string): string {
+  const name = basename(path).toLowerCase();
+  const dot = name.lastIndexOf(".");
+  return `${id}:${dot > 0 ? name.slice(dot) : ""}`;
 }
 
 /** `null` enquanto carrega; falha de rede vira `[]` (a seção some, a home segue de pé). */
@@ -362,13 +373,13 @@ function Workspace({ route }: { route: Route }) {
   } else if (route.view === "document") {
     content = doc ? (
       <Suspense fallback={<Placeholder title="Notisbook">Opening editor…</Placeholder>}>
-        <DocumentPage key={doc.path} entry={doc} />
+        <DocumentPage key={documentKey(doc.id, doc.path)} entry={doc} />
       </Suspense>
     ) : null;
   } else {
     content = entry ? (
       <Suspense fallback={<Placeholder title="Notisbook">Opening editor…</Placeholder>}>
-        <NotebookPage key={entry.path} entry={entry} />
+        <NotebookPage key={entry.id} entry={entry} />
       </Suspense>
     ) : null;
   }

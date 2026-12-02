@@ -10,13 +10,15 @@
  * - `save`: PUT grava por cima (última escrita vence). Edições feitas durante o PUT continuam
  *   `dirty` em relação ao que foi gravado.
  * - `load`: (re)carrega do disco descartando a edição em memória (confirmar é da UI).
+ * - `setPath`: o arquivo (ou uma pasta acima) foi renomeado; o texto em edição continua e o próximo
+ *   save grava no caminho novo. Durante o rename, `pauseSaves`/`resumeSaves` seguram o PUT.
  *
  * Este módulo não toca `window` nem o DOM.
  */
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { ApiError, errorMessage } from "../api/http";
 import { getTextFile, saveTextFile } from "../api/textFiles";
-import type { LoadStatus } from "./notebook";
+import { createSaveGate, type LoadStatus } from "./notebook";
 
 /** Editor montado, dono do texto em edição enquanto existe. */
 export interface DocumentEditorBinding {
@@ -27,7 +29,7 @@ export interface DocumentEditorBinding {
 }
 
 export interface DocumentState {
-  /** Caminho do documento desta instância (fixo, relativo à raiz). */
+  /** Caminho atual do documento, relativo à raiz; muda no rename (`setPath`). */
   path: string;
   status: LoadStatus;
   loadError: string | null;
@@ -55,6 +57,12 @@ export interface DocumentState {
   markEdited: (dirty: boolean) => void;
   /** PUT do conteúdo atual. Resolve `true` se gravou. */
   save: () => Promise<boolean>;
+  /** Adota o caminho novo após o rename; um carregamento em andamento é refeito nele. */
+  setPath: (path: string) => void;
+  /** Segura saves novos e resolve quando o PUT em voo termina (antes do rename). */
+  pauseSaves: () => Promise<void>;
+  /** Libera os saves que esperavam; eles gravam no caminho que valer agora. */
+  resumeSaves: () => void;
 }
 
 export type DocumentStore = StoreApi<DocumentState>;
@@ -80,6 +88,7 @@ export function createDocumentStore(path: string): DocumentStore {
     let loadToken = 0;
     /** Fora do estado reativo: trocar de editor não deve re-renderizar quem assina o store. */
     let editor: DocumentEditorBinding | null = null;
+    const gate = createSaveGate();
 
     return {
       ...INITIAL,
@@ -91,7 +100,7 @@ export function createDocumentStore(path: string): DocumentStore {
         editor = null;
         set({ ...INITIAL, status: "loading" });
         try {
-          const file = await getTextFile(path);
+          const file = await getTextFile(get().path);
           if (token !== loadToken) return;
           set({
             status: "ready",
@@ -128,12 +137,16 @@ export function createDocumentStore(path: string): DocumentStore {
       },
 
       save: async () => {
+        // Rename em andamento: grava depois dele, já no caminho novo.
+        for (let wait = gate.ready(); wait; wait = gate.ready()) await wait;
         const s = get();
         if (s.status !== "ready" || s.readonly || s.saving) return false;
         const sent = editor ? editor.read() : s.content;
         set({ saving: true, saveError: null });
         try {
-          const file = await saveTextFile(path, sent);
+          const request = saveTextFile(s.path, sent);
+          gate.track(request);
+          const file = await request;
           // O editor pode ter desmontado (troca de aba) ou mudado durante o PUT.
           const dirty = editor ? editor.saved(sent) : get().content !== sent;
           set({
@@ -160,6 +173,17 @@ export function createDocumentStore(path: string): DocumentStore {
           return false;
         }
       },
+
+      setPath: (next) => {
+        if (get().path === next) return;
+        set({ path: next });
+        // O GET em voo foi pedido no caminho antigo, que já não existe: refaz no novo.
+        if (get().status === "loading") void get().load();
+      },
+
+      pauseSaves: () => gate.pause(),
+
+      resumeSaves: () => gate.resume(),
     };
   });
 }

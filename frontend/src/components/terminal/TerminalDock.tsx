@@ -88,17 +88,28 @@ const TrashIcon = ({ size = 14 }: { size?: number }) => (
   </svg>
 );
 
-/** Chave estável do dono: trocar de dono remonta o dock em vez de reaproveitar o do anterior. */
-function ownerKey(store: TerminalStore): string {
-  const { owner } = store.getState();
-  return owner.scope === "root" ? "scope:root" : `notebook:${owner.notebook}`;
+/**
+ * Chave do dock por store (um por aba de notebook, mais o da raiz): trocar de dono remonta o dock em
+ * vez de reaproveitar o do anterior. Não usa o caminho do notebook, que muda no rename e remontaria o
+ * dock (e o xterm) de um terminal que continua o mesmo.
+ */
+const dockKeys = new WeakMap<TerminalStore, string>();
+let dockKeySeq = 0;
+
+function dockKey(store: TerminalStore): string {
+  let key = dockKeys.get(store);
+  if (key === undefined) {
+    key = `dock-${++dockKeySeq}`;
+    dockKeys.set(store, key);
+  }
+  return key;
 }
 
 export function TerminalDock({ terminal }: { terminal: TerminalStore }) {
   const visible = useTerminal(terminal, (s) => s.visible);
   const focusMode = useWorkspace((s) => s.focusMode);
   if (!visible || focusMode) return null;
-  return <Dock key={ownerKey(terminal)} store={terminal} />;
+  return <Dock key={dockKey(terminal)} store={terminal} />;
 }
 
 function Dock({ store }: { store: TerminalStore }) {

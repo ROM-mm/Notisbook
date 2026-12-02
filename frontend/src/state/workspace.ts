@@ -3,7 +3,8 @@
  *
  * Cada aba é um `TabEntry`, união por `kind` com chave = path: `NotebookEntry` (notebook, sessão
  * de kernel e terminais) ou `DocumentEntry` (só o store do documento; abrir não cria kernel nem
- * terminal). Fora das abas há um único `rootTerminal`, o shell da raiz do FILES sem env, para o
+ * terminal). O path muda quando o arquivo ou uma pasta acima é renomeado (`rebaseTabs`); o `id`
+ * da aba não muda, e é ele que a interface usa como identidade (rename não remonta nada). Fora das abas há um único `rootTerminal`, o shell da raiz do FILES sem env, para o
  * terminal existir mesmo sem notebook aberto; `dockTerminal` escolhe qual store o dock mostra. As entradas vivem num mapa path → entry fora do estado reativo; `tabs` (ordem das
  * abas, por path) é reativo. A aba ATIVA é a da rota (`/notebooks/<path>` ou `/edit/<path>`);
  * abrir a rota cria a aba se preciso. Trocar de aba preserva tudo (células, saídas, sessão,
@@ -22,7 +23,7 @@ import type { Sample } from "../api/types";
 import { joinPath, NOTEBOOK_EXT, uniqueName } from "../lib/paths";
 import { createDocumentStore, type DocumentStore } from "./document";
 import { createKernelStore, type KernelStore } from "./kernel";
-import { createNotebookStore, type NotebookStore } from "./notebook";
+import { createNotebookStore, newCellId, type NotebookStore } from "./notebook";
 import { useNotebookTree } from "./notebookTree";
 import { useRecent } from "./recent";
 import { activeTabPath, openDocument, openHome, openNotebook, type Route, useRouter } from "./router";
@@ -35,6 +36,9 @@ import { createTerminalStore, type TerminalStore } from "./terminal";
  */
 export interface NotebookEntry {
   kind: "notebook";
+  /** Identidade estável da aba (chave de componentes); sobrevive ao rename. */
+  id: string;
+  /** Caminho atual; `rebaseTabs` o troca no rename. */
   path: string;
   notebook: NotebookStore;
   kernel: KernelStore;
@@ -50,6 +54,9 @@ export interface NotebookEntry {
  */
 export interface DocumentEntry {
   kind: "document";
+  /** Identidade estável da aba (chave de componentes); sobrevive ao rename. */
+  id: string;
+  /** Caminho atual; `rebaseTabs` o troca no rename. */
   path: string;
   document: DocumentStore;
   /** Estado de view não reativo preservado entre trocas de aba. */
@@ -313,7 +320,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     const notebook = createNotebookStore(path);
     const kernel = createKernelStore(notebook);
     const terminal = createTerminalStore({ scope: "notebook", notebook: path }, kernel);
-    const entry: NotebookEntry = { kind: "notebook", path, notebook, kernel, terminal, view: { scrollTop: 0 } };
+    const entry: NotebookEntry = { kind: "notebook", id: newCellId(), path, notebook, kernel, terminal, view: { scrollTop: 0 } };
     entries.set(path, entry);
     touchNotebookMru(path);
     // Reabrir (ou recarregar a página) reencontra os shells vivos deste notebook.
@@ -326,7 +333,13 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   ensureDocumentTab: (path) => {
     const existing = entries.get(path);
     if (existing) return existing.kind === "document" ? existing : null;
-    const entry: DocumentEntry = { kind: "document", path, document: createDocumentStore(path), view: { scrollTop: 0 } };
+    const entry: DocumentEntry = {
+      kind: "document",
+      id: newCellId(),
+      path,
+      document: createDocumentStore(path),
+      view: { scrollTop: 0 },
+    };
     entries.set(path, entry);
     set((s) => ({ tabs: [...s.tabs, path], homeDismissed: true }));
     // Erro de carregamento (inclusive 404) fica na própria aba, para o usuário ver o motivo.
@@ -434,6 +447,79 @@ function dropTab(path: string, closing: ReadonlySet<string> = new Set()): Promis
 export async function discardTabs(paths: string[]): Promise<void> {
   const closing = new Set(paths);
   await Promise.all(paths.map((p) => dropTab(p, closing)));
+}
+
+/** Caminho de `path` depois de renomear `from` para `to`, ou `null` se `path` não está sob `from`. */
+function movedPath(path: string, from: string, to: string): string | null {
+  if (path === from) return to;
+  return path.startsWith(`${from}/`) ? `${to}${path.slice(from.length)}` : null;
+}
+
+/** Saves das abas seguradas por `beginRename`, liberados por `endRename`. */
+export interface RenameHold {
+  resume: (() => void)[];
+}
+
+/**
+ * Antes do PATCH de rename de `path`: segura os saves das abas sob ele e espera os PUTs em voo
+ * terminarem. Um PUT no caminho antigo que chegasse depois do rename recriaria o arquivo lá.
+ */
+export async function beginRename(path: string): Promise<RenameHold> {
+  const stores = openTabsUnder(path)
+    .map((p) => entries.get(p))
+    .filter((e): e is TabEntry => e !== undefined)
+    .map((e) => (e.kind === "notebook" ? e.notebook.getState() : e.document.getState()));
+  const hold: RenameHold = { resume: stores.map((s) => s.resumeSaves) };
+  await Promise.all(stores.map((s) => s.pauseSaves()));
+  return hold;
+}
+
+/** Libera os saves segurados; os que esperavam gravam no caminho que valer agora (novo, se o rename passou). */
+export function endRename(hold: RenameHold): void {
+  for (const resume of hold.resume) resume();
+}
+
+/**
+ * Leva as abas sob `from` para `to` depois de um rename bem-sucedido, sem fechar nem remontar nada:
+ * re-chaveia as entradas, atualiza `tabs`, o MRU e `lastNotebook`, e passa o caminho novo aos
+ * stores (notebook, kernel, terminal, documento). O backend já re-chaveou kernel e terminais, então
+ * nenhuma sessão é reaberta e a alteração não salva continua no buffer. Por último, se a aba ativa
+ * mudou de caminho, a rota é substituída pela do caminho novo.
+ */
+export function rebaseTabs(from: string, to: string): void {
+  const { tabs, lastNotebook } = useWorkspace.getState();
+  const renamed = new Map<string, string>();
+  for (const p of tabs) {
+    const next = movedPath(p, from, to);
+    if (next !== null) renamed.set(p, next);
+  }
+  if (renamed.size === 0) return;
+  for (const [old, next] of renamed) {
+    const entry = entries.get(old);
+    if (!entry) continue;
+    entries.delete(old);
+    entry.path = next;
+    entries.set(next, entry);
+    if (entry.kind === "notebook") {
+      entry.notebook.getState().setPath(next);
+      entry.kernel.getState().setPath(next);
+      entry.terminal.getState().setPath(next);
+    } else {
+      entry.document.getState().setPath(next);
+    }
+  }
+  notebookMru.forEach((p, i) => {
+    const next = renamed.get(p);
+    if (next !== undefined) notebookMru[i] = next;
+  });
+  useWorkspace.setState({
+    tabs: tabs.map((p) => renamed.get(p) ?? p),
+    lastNotebook: lastNotebook === null ? null : (renamed.get(lastNotebook) ?? lastNotebook),
+  });
+  // Depois do mapa e de `tabs`: a rota nova já encontra a aba (sem criar outra nem fechar a atual).
+  const active = activeTabPath(useRouter.getState().route);
+  const next = active === null ? undefined : renamed.get(active);
+  if (next !== undefined) openTab(next, { replace: true });
 }
 
 /**

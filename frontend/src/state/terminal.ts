@@ -24,6 +24,8 @@
  * - Notebook: o runtime em evidência (`kernelName` do store do kernel) define o env:
  *   quando muda, `POST /api/terminals/restart` relança as sessões no env novo
  *   (mesmos ids; o canal recebe `restarted` e o terminal é limpo). A raiz não tem runtime.
+ * - Rename do notebook (ou de uma pasta acima): o backend mantém os mesmos ids sob o caminho novo;
+ *   `setPath` troca o dono, e nada reconecta.
  * - `dispose()` (fechar a aba): fecha sockets e descarta os xterm; o DELETE das
  *   sessões no backend fica com o workspace (`deleteTerminal` por id, keepalive,
  *   só as sessões não `replaced`: as em uso em outra janela continuam).
@@ -91,6 +93,7 @@ export interface TerminalError {
 }
 
 export interface TerminalState {
+  /** Dono das sessões; o `notebook` muda no rename (`setPath`). */
   owner: TerminalOwner;
   sessions: TerminalSession[];
   activeId: string | null;
@@ -145,6 +148,8 @@ export interface TerminalState {
   dismissError: () => void;
   /** Fecha sockets e descarta os xterm, sem DELETE (o workspace encerra no backend); o store não é mais usado. */
   dispose: () => void;
+  /** Caminho novo do notebook dono após o rename (sessões e sockets seguem os mesmos); no-op na raiz. */
+  setPath: (notebook: string) => void;
 }
 
 export type TerminalStore = StoreApi<TerminalState>;
@@ -297,8 +302,8 @@ export function createTerminalStore(owner: { scope: "root" }, kernel: null): Ter
 export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | null): TerminalStore {
   return createStore<TerminalState>((set, get) => {
     const runtimes = new Map<string, SessionRuntime>();
-    /** Notebook dono; `null` no shell da raiz (nada de runtime a seguir). */
-    const notebook = owner.scope === "notebook" ? owner.notebook : null;
+    /** Notebook dono, atualizado no rename; `null` no shell da raiz (nada de runtime a seguir). */
+    let notebook = owner.scope === "notebook" ? owner.notebook : null;
     let nextIndex = 1;
     let disposed = false;
     /**
@@ -671,7 +676,7 @@ export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | 
       restore: async () => {
         const startedIn = generation;
         try {
-          const infos = await listTerminals(owner);
+          const infos = await listTerminals(get().owner);
           if (disposed || startedIn !== generation) return;
           const known = new Set(get().sessions.map((t) => t.id));
           const restored = infos.filter((i) => !known.has(i.id)).map((i) => fromInfo(i, "detached"));
@@ -742,7 +747,7 @@ export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | 
         for (const id of [...runtimes.keys()]) dropRuntime(id);
         set({ sessions: [], activeId: null, creating: false, restarting: false, error: null });
         try {
-          await deleteOwnerTerminals(owner);
+          await deleteOwnerTerminals(get().owner);
         } catch {
           // Sem viewer, a sessão que sobrar expira pelo TTL ou é encerrada pela troca de raiz.
         }
@@ -843,6 +848,12 @@ export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | 
         unsubscribeKernel();
         for (const id of [...runtimes.keys()]) dropRuntime(id);
         set({ sessions: [], activeId: null, visible: false, creating: false, restarting: false });
+      },
+
+      setPath: (next) => {
+        if (notebook === null || notebook === next) return;
+        notebook = next;
+        set({ owner: { scope: "notebook", notebook: next } });
       },
     };
   });

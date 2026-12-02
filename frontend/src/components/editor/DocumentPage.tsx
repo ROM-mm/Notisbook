@@ -9,6 +9,8 @@
  *   "Cancel" (fecha a aba por `closeTab`, que já pede confirmação com alteração pendente).
  * - ⌘S/Ctrl+S salva enquanto a aba está montada (só a aba ativa monta), como no notebook.
  * - Só leitura (não UTF-8 ou acima de 2 MiB): aviso, editor não editável e Save desabilitado.
+ * - Rename do arquivo: a página segue montada (chave = aba + extensão, em App.tsx) e lê o caminho
+ *   do store; o editor só remonta quando a extensão (e com ela a linguagem) muda.
  * - Highlight e tema são os das células (`notebookEditorTheme`, `--sx-code-*`); fonte de código
  *   ou da interface conforme o tipo de arquivo (`--doc-font` em DocumentPage.module.css).
  */
@@ -18,7 +20,7 @@ import { json } from "@codemirror/lang-json";
 import { SQLDialect, sql } from "@codemirror/lang-sql";
 import { yaml } from "@codemirror/lang-yaml";
 import { bracketMatching, HighlightStyle, indentOnInput, indentUnit, syntaxHighlighting } from "@codemirror/language";
-import { EditorState, type Extension, Prec, type Text } from "@codemirror/state";
+import { Compartment, EditorState, type Extension, Prec, type Text } from "@codemirror/state";
 import { drawSelection, EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
@@ -111,6 +113,10 @@ function lineSeparatorOf(text: string): Extension {
   ];
 }
 
+function contentLabel(name: string): Extension {
+  return EditorView.contentAttributes.of({ "aria-label": `Contents of ${name}` });
+}
+
 const READONLY_NOTICE =
   "Read-only: this file is not valid UTF-8 or is larger than 2 MiB, so it opens without editing. Save is disabled.";
 
@@ -124,9 +130,11 @@ export function DocumentPage({ entry }: { entry: DocumentEntry }) {
   const saving = useStore(store, (s) => s.saving);
   const saveError = useStore(store, (s) => s.saveError);
   const lastSavedAt = useStore(store, (s) => s.lastSavedAt);
+  // Do store, não de `entry.path`: o rename troca o caminho sem remontar a página.
+  const path = useStore(store, (s) => s.path);
 
-  const language = languageOf(entry.path);
-  const name = basename(entry.path);
+  const language = languageOf(path);
+  const name = basename(path);
   const canSave = status === "ready" && !readonly && !saving && dirty;
 
   // ⌘S/Ctrl+S: salva (inclusive com o foco no editor) e nunca abre o "salvar página" do navegador.
@@ -183,7 +191,7 @@ export function DocumentPage({ entry }: { entry: DocumentEntry }) {
   return (
     <div className={styles.page} data-font={language === "text" ? "ui" : "code"} data-testid="document-page">
       <div className={styles.bar}>
-        <span className={styles.name} title={entry.path}>
+        <span className={styles.name} title={path}>
           {name}
         </span>
         <span className={styles.state} aria-live="polite">
@@ -217,7 +225,8 @@ export function DocumentPage({ entry }: { entry: DocumentEntry }) {
  * CodeMirror do documento. Monta com o documento já carregado (`status === "ready"`); um novo
  * `load()` passa por "loading" e remonta, então o conteúdo só precisa ser lido na criação.
  * Enquanto montado é o dono do texto em edição (`bindEditor`). A rolagem fica em
- * `entry.view.scrollTop` entre trocas de aba.
+ * `entry.view.scrollTop` entre trocas de aba. O nome só entra no rótulo acessível, trocado no
+ * lugar quando o arquivo é renomeado: recriar o editor por causa dele perderia o desfazer.
  */
 function DocumentEditor({
   entry,
@@ -231,6 +240,9 @@ function DocumentEditor({
   name: string;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const nameRef = useRef(name);
+  const labelRef = useRef(new Compartment());
 
   useEffect(() => {
     const host = hostRef.current;
@@ -255,7 +267,7 @@ function DocumentEditor({
         notebookEditorTheme,
         documentTheme,
         readonly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
-        EditorView.contentAttributes.of({ "aria-label": `Contents of ${name}` }),
+        labelRef.current.of(contentLabel(nameRef.current)),
         EditorView.updateListener.of((u) => {
           if (u.docChanged) store.getState().markEdited(!u.state.doc.eq(savedDoc));
         }),
@@ -263,6 +275,7 @@ function DocumentEditor({
     });
     let savedDoc = content === original ? state.doc : state.toText(original);
     const view = new EditorView({ parent: host, state });
+    viewRef.current = view;
     const unbind = store.getState().bindEditor({
       // `sliceDoc` junta as linhas com o separador do estado; o `Text` sozinho usaria sempre `\n`.
       read: () => {
@@ -287,9 +300,16 @@ function DocumentEditor({
       cancelAnimationFrame(frame);
       if (restored) entry.view.scrollTop = view.scrollDOM.scrollTop;
       unbind();
+      viewRef.current = null;
       view.destroy();
     };
-  }, [entry, language, readonly, name]);
+  }, [entry, language, readonly]);
+
+  useEffect(() => {
+    if (nameRef.current === name) return;
+    nameRef.current = name;
+    viewRef.current?.dispatch({ effects: labelRef.current.reconfigure(contentLabel(name)) });
+  }, [name]);
 
   return <div ref={hostRef} className={styles.editor} />;
 }

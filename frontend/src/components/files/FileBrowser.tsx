@@ -4,8 +4,9 @@
  * Menu de contexto: em pasta e na área vazia, New folder / New file… / New notebook; em qualquer item, Rename
  * (inline) e Delete. "New file…" aceita só as extensões de texto (`newFileKind`); `.ipynb` cria notebook.
  * Clicar num notebook abre/foca a aba (`/notebooks/<path>`); num arquivo de texto, a aba do editor (`/edit/<path>`).
- * Trocar a raiz fecha todas as abas antes e troca o shell da raiz por um aberto na raiz nova. Renomear um arquivo aberto em aba é bloqueado (a aba — e, no
- * notebook, a sessão do kernel — apontam para o caminho antigo): feche a aba antes. Excluir vale com o item
+ * Trocar a raiz fecha todas as abas antes e troca o shell da raiz por um aberto na raiz nova. Renomear vale com o
+ * item aberto (arquivo, notebook com kernel ou pasta com abas): o backend re-chaveia kernel e terminais e as abas
+ * passam ao caminho novo sem fechar; só um documento aberto não pode virar um formato que o editor não abre. Excluir vale com o item
  * aberto ou não: um diálogo do app confirma uma vez, avisando as abas que fecham (alteração não salva perdida,
  * kernel e terminais encerrados); confirmado, fecha as abas sob o caminho e só então pede o DELETE.
  * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto
@@ -19,9 +20,11 @@ import {
   createTextFile,
   deleteEntry,
   errorMessage,
+  isTextFilePath,
   NEW_FILE_HINT,
   newFileKind,
   renameEntry,
+  TEXT_FILE_EXTENSIONS,
 } from "../../api";
 import { chooseDirectory } from "../../api/files";
 import { putNotebooksRoot, validateNotebooksRoot } from "../../api/notebooksRoot";
@@ -32,14 +35,17 @@ import { useRecent } from "../../state/recent";
 import { openDocument, openNotebook } from "../../state/router";
 import { selectHasLiveSessions, type TerminalStore } from "../../state/terminal";
 import {
+  beginRename,
   closeAllTabs,
   createUntitledNotebook,
   discardTabs,
+  endRename,
+  getDocumentEntry,
   getEntry,
   getTab,
-  isOpenUnder,
   isTabDirty,
   openTabsUnder,
+  rebaseTabs,
   reloadSamples,
   rootTerminal,
   useWorkspace,
@@ -62,8 +68,9 @@ const RESIZE_DEBOUNCE_MS = 150;
 const AUTO_REFRESH_MS = 5000;
 
 /**
- * Recusa do backend ao excluir com sessão de kernel viva sob o caminho. Fechar a aba encerra a sessão
- * em segundo plano, então o DELETE logo em seguida pode encontrá-la ainda registrada: repete por um tempo curto.
+ * Recusa do backend com sessão ocupada sob o caminho. No DELETE: fechar a aba encerra a sessão em segundo
+ * plano, então o DELETE logo em seguida pode encontrá-la ainda registrada. No rename (PATCH): kernel ainda
+ * iniciando ou reiniciando, terminal sendo criado ou reiniciado. Nos dois casos é passageiro: repete por um tempo curto.
  */
 const IN_USE_DETAIL = "Path is in use by a running session";
 const IN_USE_RETRIES = 10;
@@ -388,11 +395,42 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     }
   }
 
+  /** PATCH do rename; sessão ocupada no momento (kernel iniciando, restart em curso) → repete no 409 "in use". */
+  async function renameWhenFree(path: string, target: string) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await renameEntry(path, target);
+      } catch (err) {
+        const inUse = err instanceof ApiError && err.status === 409 && err.detail === IN_USE_DETAIL;
+        if (!inUse || attempt >= IN_USE_RETRIES) throw err;
+        await new Promise((resolve) => setTimeout(resolve, IN_USE_RETRY_MS));
+      }
+    }
+  }
+
+  /**
+   * Renomeia, inclusive com o item (ou algo dentro da pasta) aberto em aba. Os saves das abas afetadas
+   * esperam o PATCH (o PUT em voo termina antes; um PUT no caminho antigo depois recriaria o arquivo),
+   * e as abas passam ao caminho novo sem fechar: alteração não salva continua marcada e o próximo
+   * Save grava no caminho novo. Erros sobem ao `NameInput`, que os mostra com o campo aberto.
+   */
   async function handleRename(entry: ContentEntry, rawName: string) {
     const name = entry.type === "notebook" ? withNotebookExt(rawName) : rawName;
     const parent = dirname(entry.path);
     const target = joinPath(parent, name);
-    await renameEntry(entry.path, target);
+    // A aba do editor só abre texto: virar `.csv`, `.ipynb` etc. a deixaria num formato que ela não mostra.
+    if (getDocumentEntry(entry.path) && !isTextFilePath(name)) {
+      throw new Error(
+        `“${entry.name}” is open in the editor, which only edits ${TEXT_FILE_EXTENSIONS.join(", ")} files. Keep one of these extensions or close the tab first.`,
+      );
+    }
+    const hold = await beginRename(entry.path);
+    try {
+      await renameWhenFree(entry.path, target);
+      rebaseTabs(entry.path, target);
+    } finally {
+      endRename(hold);
+    }
     useRecent.getState().rename(entry.path, target);
     reloadSamples();
     const tree = useNotebookTree.getState();
@@ -404,10 +442,6 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
   }
 
   function startRename(entry: ContentEntry) {
-    if (isOpenUnder(entry.path)) {
-      showNotice(`Close the tab for “${entry.name}” (or for files inside it) before renaming.`);
-      return;
-    }
     setDraft({ kind: "rename", path: entry.path });
   }
 

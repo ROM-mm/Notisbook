@@ -197,7 +197,8 @@ function OpenTabs({ entry }: { entry: NotebookEntry | null }) {
     <div className={styles.nbBar}>
       <div className={styles.nbList} role="tablist" aria-label="Open tabs">
         {tabs.map((p) => (
-          <OpenTab key={p} path={p} active={p === active} />
+          // Chave pela aba, não pelo caminho: renomear não remonta a aba (nem tira o foco dela).
+          <OpenTab key={getTab(p)?.id ?? p} path={p} active={p === active} />
         ))}
       </div>
       <button
@@ -297,7 +298,7 @@ export function Banner({ entry, terminal }: { entry: NotebookEntry | null; termi
             <KernelToolbar />
           </NotebookProvider>
         ) : null}
-        {doc ? <DocumentSaveState key={doc.path} entry={doc} /> : null}
+        {doc ? <DocumentSaveState key={doc.id} entry={doc} /> : null}
         <span className={styles.toggles}>
           <PanelToggle side="left" />
           <PanelToggle side="right" />

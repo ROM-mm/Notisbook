@@ -146,8 +146,54 @@ function mergeOutput(outputs: Output[], output: Output): Output[] {
   return [...outputs, output];
 }
 
+/**
+ * Barreira de salvamento de uma aba durante o rename do arquivo (ou de uma pasta acima dele).
+ * Enquanto houver `pause`, saves novos esperam; `pause` só resolve quando o PUT em voo termina.
+ * Um PUT no caminho antigo depois do rename recriaria o arquivo lá, então nenhum pode cruzar o PATCH.
+ */
+export interface SaveGate {
+  /** `null` quando livre (o save segue sem ceder a vez); senão, resolve na próxima liberação. */
+  ready: () => Promise<void> | null;
+  /** Registra o PUT em voo, que `pause` aguarda. */
+  track: (request: Promise<unknown>) => void;
+  pause: () => Promise<void>;
+  resume: () => void;
+}
+
+export function createSaveGate(): SaveGate {
+  let holds = 0;
+  let waiters: (() => void)[] = [];
+  let inflight: Promise<void> | null = null;
+  return {
+    ready: () => (holds > 0 ? new Promise<void>((resolve) => waiters.push(resolve)) : null),
+    track: (request) => {
+      // Só o término importa aqui; o erro é tratado por quem fez o PUT.
+      const settled = request.then(
+        () => undefined,
+        () => undefined,
+      );
+      inflight = settled;
+      void settled.then(() => {
+        if (inflight === settled) inflight = null;
+      });
+    },
+    pause: async () => {
+      holds += 1;
+      while (inflight) await inflight;
+    },
+    resume: () => {
+      if (holds === 0) return;
+      holds -= 1;
+      if (holds > 0) return;
+      const released = waiters;
+      waiters = [];
+      for (const wake of released) wake();
+    },
+  };
+}
+
 export interface NotebookState extends NotebookDocument {
-  /** Caminho do notebook desta instância (fixo). */
+  /** Caminho atual do notebook; muda quando o arquivo (ou uma pasta acima) é renomeado (`setPath`). */
   path: string;
   status: LoadStatus;
   loadError: string | null;
@@ -173,6 +219,12 @@ export interface NotebookState extends NotebookDocument {
   load: () => Promise<void>;
   /** PUT do notebook inteiro. Resolve `true` se salvou. */
   save: () => Promise<boolean>;
+  /** Adota o caminho novo após o rename; um carregamento em andamento é refeito nele. */
+  setPath: (path: string) => void;
+  /** Segura saves novos e resolve quando o PUT em voo termina (antes do rename). */
+  pauseSaves: () => Promise<void>;
+  /** Libera os saves que esperavam; eles gravam no caminho que valer agora. */
+  resumeSaves: () => void;
 
   // Edição
   setSource: (id: string, source: string) => void;
@@ -299,6 +351,29 @@ export function createNotebookStore(path: string): NotebookStore {
   return createStore<NotebookState>((set, get) => {
     /** Descarta respostas de `load` que chegam depois de outro `load`. */
     let loadToken = 0;
+    /**
+     * Último `load` disparado. Um `load` superado resolve junto com ele: quem aguarda o
+     * carregamento (o workspace, para abrir o kernel) vê o resultado final, não o descartado.
+     */
+    let latestLoad: Promise<void> = Promise.resolve();
+    const gate = createSaveGate();
+
+    const runLoad = async (token: number): Promise<void> => {
+      set({ ...INITIAL, status: "loading" });
+      try {
+        const nb = await getNotebook(get().path);
+        if (token !== loadToken) return latestLoad;
+        const doc = fromNotebook(nb);
+        set({ ...doc, status: "ready", activeId: doc.cells[0]?.id ?? null });
+      } catch (err) {
+        if (token !== loadToken) return latestLoad;
+        set({
+          status: "error",
+          loadError: errorMessage(err),
+          loadErrorStatus: err instanceof ApiError ? err.status : null,
+        });
+      }
+    };
 
     /** Aplica uma mudança de conteúdo e marca o notebook como alterado. */
     const mutate = (fn: (s: NotebookState) => Partial<NotebookState> | null) => {
@@ -328,31 +403,22 @@ export function createNotebookStore(path: string): NotebookStore {
       ...INITIAL,
       path,
 
-      load: async () => {
-        const token = ++loadToken;
-        set({ ...INITIAL, status: "loading" });
-        try {
-          const nb = await getNotebook(path);
-          if (token !== loadToken) return;
-          const doc = fromNotebook(nb);
-          set({ ...doc, status: "ready", activeId: doc.cells[0]?.id ?? null });
-        } catch (err) {
-          if (token !== loadToken) return;
-          set({
-            status: "error",
-            loadError: errorMessage(err),
-            loadErrorStatus: err instanceof ApiError ? err.status : null,
-          });
-        }
+      load: () => {
+        latestLoad = runLoad(++loadToken);
+        return latestLoad;
       },
 
       save: async () => {
+        // Rename em andamento: grava depois dele, já no caminho novo.
+        for (let wait = gate.ready(); wait; wait = gate.ready()) await wait;
         const s = get();
         if (s.status !== "ready" || s.saving) return false;
         const startedAt = s.revision;
         set({ saving: true, saveError: null });
         try {
-          await saveNotebook(path, toNotebook(s));
+          const request = saveNotebook(s.path, toNotebook(s));
+          gate.track(request);
+          await request;
           set((cur) => ({
             saving: false,
             lastSavedAt: Date.now(),
@@ -368,6 +434,17 @@ export function createNotebookStore(path: string): NotebookStore {
           return false;
         }
       },
+
+      setPath: (next) => {
+        if (get().path === next) return;
+        set({ path: next });
+        // O GET em voo foi pedido no caminho antigo, que já não existe: refaz no novo.
+        if (get().status === "loading") void get().load();
+      },
+
+      pauseSaves: () => gate.pause(),
+
+      resumeSaves: () => gate.resume(),
 
       setSource: (id, source) => mapCell(id, (c) => (c.source === source ? c : { ...c, source })),
 
