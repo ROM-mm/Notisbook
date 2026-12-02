@@ -216,8 +216,10 @@ class NotebookStore:
         norm = self.clean(rel)
         if norm == ".":
             raise InvalidPath("Cannot rename the root")
-        dest = self.resolve(new_rel)
-        # Origem sem seguir o link (como em `delete`): um symlink é renomeado, não o alvo.
+        new_norm = self.clean(new_rel)
+        # Origem e destino sem seguir o link (como em `delete`): um symlink é renomeado ou
+        # conflita como entrada, e nunca grava no alvo do link.
+        dest = self.resolve(posixpath.dirname(new_norm)) / posixpath.basename(new_norm)
         source = self.resolve(posixpath.dirname(norm)) / posixpath.basename(norm)
         if not os.path.lexists(source):
             raise NotFound(rel)
@@ -225,7 +227,7 @@ class NotebookStore:
         self._require_visible(new_rel)
         self._require_visible_parent(source.parent)
         self._require_visible_parent(dest.parent)
-        if dest.exists():
+        if os.path.lexists(dest):
             raise Conflict("Destination already exists")
         if not dest.parent.is_dir():
             raise NotFound("Destination directory does not exist")
