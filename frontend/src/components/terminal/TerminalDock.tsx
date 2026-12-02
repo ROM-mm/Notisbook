@@ -8,7 +8,7 @@
  * - Alça horizontal (`ResizeHandle`) ajusta a altura comum (`state/layout.ts`);
  *   duplo clique volta ao padrão. Maximizado, o dock ocupa a coluna inteira.
  * - Abas por sessão ("zsh N"; "bash N" no Glue, shell do container), "x" da aba
- *   encerra a sessão; "+" e "New terminal" abrem outra no runtime em evidência.
+ *   encerra a sessão; o "+" ao lado das abas abre outra no runtime em evidência.
  * - Badge só com o diretório inicial (raiz do FILES): o ambiente é o do seletor do
  *   topo, sem segundo indicador.
  * - "Hide panel" (e o toggle `>_` / ⌃`) só esconde: as sessões seguem vivas.
@@ -217,16 +217,6 @@ function Dock({ entry }: { entry: NotebookEntry }) {
             </span>
           ) : null}
           <div className={styles.actions}>
-            <button
-              type="button"
-              className={styles.action}
-              aria-label="New terminal"
-              title="New terminal"
-              disabled={creating}
-              onClick={() => void store.getState().newTerminal()}
-            >
-              <PlusIcon size={14} />
-            </button>
             <button
               type="button"
               className={styles.action}
