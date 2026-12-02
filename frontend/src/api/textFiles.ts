@@ -24,10 +24,22 @@ export interface TextFile {
 /** Extensões que abrem no editor de texto (em minúsculas). */
 export const TEXT_FILE_EXTENSIONS = [".txt", ".sql", ".yaml", ".yml", ".json", ".py"] as const;
 
+/** Extensões aceitas por "New file…", para mensagens: as de texto e `.ipynb` (que cria notebook). */
+export const NEW_FILE_HINT = `${TEXT_FILE_EXTENSIONS.join(", ")} or .ipynb`;
+
 /** O caminho tem uma extensão editável como texto? */
 export function isTextFilePath(path: string): boolean {
   const lower = path.toLowerCase();
   return TEXT_FILE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+/**
+ * O que "New file…" cria a partir do nome: `"text"` (extensão de `TEXT_FILE_EXTENSIONS`),
+ * `"notebook"` (`.ipynb`) ou `null` (extensão recusada — nada é enviado ao backend).
+ */
+export function newFileKind(name: string): "text" | "notebook" | null {
+  if (isTextFilePath(name)) return "text";
+  return name.toLowerCase().endsWith(".ipynb") ? "notebook" : null;
 }
 
 export function getTextFile(path: string, signal?: AbortSignal): Promise<TextFile> {

@@ -1,31 +1,41 @@
 /**
  * Árvore do cartão FILES (ARIA "tree" plana: `aria-level` em vez de grupos aninhados).
  * Mostra pastas, notebooks e os demais arquivos; clicar em pasta expande/recolhe, em notebook abre a
- * aba e em arquivo comum só seleciona (abrir/editar não-notebook está fora do escopo). O ícone de
- * arquivo comum vem do mapeamento único `fileFormatIcon` (genérico quando o formato não tem ícone);
- * a extensão aparece à direita, legível também com o ícone genérico.
- * Foco por roving tabindex. Rename e rascunho de nova pasta usam `NameInput` inline.
+ * aba de notebook, em arquivo de texto editável (`isTextFilePath`: .txt .sql .yaml .yml .json .py) abre
+ * a aba do editor e nos demais (ex.: `.csv`) só seleciona. O ícone de arquivo comum vem do mapeamento
+ * único `fileFormatIcon` (genérico quando o formato não tem ícone); a extensão aparece à direita,
+ * legível também com o ícone genérico.
+ * Menu de contexto: em pasta e na área vazia, New folder / New file… / New notebook; em qualquer item,
+ * Rename / Delete. Foco por roving tabindex. Rename e rascunhos de nova pasta/arquivo usam `NameInput` inline.
  */
 import { type KeyboardEvent, type MouseEvent, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ContentEntry } from "../../api";
+import { type ContentEntry, isTextFilePath, NEW_FILE_HINT } from "../../api";
 import { uniqueName } from "../../lib/paths";
 import { type DirState, useNotebookTree } from "../../state/notebookTree";
-import { activeNotebookPath, openNotebook, useRouter } from "../../state/router";
+import { activeTabPath, openDocument, openNotebook, useRouter } from "../../state/router";
 import { useWorkspace } from "../../state/workspace";
 import { extension } from "../data/fileExtension";
 import { fileFormatIcon } from "../data/fileFormatIcon";
 import { ContextMenu } from "../shell/ContextMenu";
+import type { MenuItem } from "../shell/Menu";
 import { ChevronRightIcon, FileIcon, FolderIcon, NotebookIcon } from "../shell/icons";
 import styles from "./FileBrowser.module.css";
 import treeStyles from "./NotebookTree.module.css";
 import { formatAbsolute, formatRelative, formatSize } from "./format";
 import { NameInput } from "./NameInput";
 
-export type Draft = { kind: "create"; dir: string } | { kind: "rename"; path: string } | null;
+/** O que o rascunho de criação inline cria: pasta ou arquivo ("New file…"). */
+export type CreateEntryKind = "folder" | "file";
+
+export type Draft = { kind: "create"; dir: string; entry: CreateEntryKind } | { kind: "rename"; path: string } | null;
 
 export interface NotebookTreeProps {
   draft: Draft;
-  onCreate: (dir: string, name: string) => Promise<void>;
+  onCreate: (dir: string, entry: CreateEntryKind, name: string) => Promise<void>;
+  /** Abre o rascunho de criação inline em `dir` (menu de contexto: New folder / New file…). */
+  onStartCreate: (dir: string, entry: CreateEntryKind) => void;
+  /** Cria "Untitled N.ipynb" em `dir` e abre a aba (menu de contexto: New notebook). */
+  onNewNotebook: (dir: string) => void;
   onRename: (entry: ContentEntry, name: string) => Promise<void>;
   onCancelDraft: () => void;
   onStartRename: (entry: ContentEntry) => void;
@@ -36,10 +46,11 @@ export interface NotebookTreeProps {
 
 type Row =
   | { kind: "entry"; key: string; entry: ContentEntry; level: number; dir: string }
-  | { kind: "draft"; key: string; level: number; dir: string }
+  | { kind: "draft"; key: string; level: number; dir: string; entry: CreateEntryKind }
   | { kind: "status"; key: string; level: number; text: string };
 
-type RowMenu = { x: number; y: number; entry: ContentEntry; origin: HTMLElement };
+/** Menu de contexto de um item (`entry`) ou da área vazia da árvore (`entry: null`, pasta raiz). */
+type RowMenu = { x: number; y: number; entry: ContentEntry | null; origin: HTMLElement };
 
 const INDENT_PX = 14;
 const BASE_PAD_PX = 8;
@@ -69,7 +80,7 @@ function buildRows(
   out: Row[],
 ): void {
   const state = dirs[dir];
-  if (draft?.kind === "create" && draft.dir === dir) out.push({ kind: "draft", key: `draft:${dir}`, level, dir });
+  if (draft?.kind === "create" && draft.dir === dir) out.push({ kind: "draft", key: `draft:${dir}`, level, dir, entry: draft.entry });
   if (!state) return;
   const visible = state.entries;
   for (const entry of visible) {
@@ -85,14 +96,24 @@ function buildRows(
   }
 }
 
-export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStartRename, onDelete, onContentChange }: NotebookTreeProps) {
+export function NotebookTree({
+  draft,
+  onCreate,
+  onStartCreate,
+  onNewNotebook,
+  onRename,
+  onCancelDraft,
+  onStartRename,
+  onDelete,
+  onContentChange,
+}: NotebookTreeProps) {
   const dirs = useNotebookTree((s) => s.dirs);
   const expanded = useNotebookTree((s) => s.expanded);
   const selected = useNotebookTree((s) => s.selected);
   const { toggle, expand, collapse, select } = useNotebookTree.getState();
   const tabs = useWorkspace((s) => s.tabs);
   const root = useWorkspace((s) => s.root);
-  const activePath = useRouter((s) => activeNotebookPath(s.route));
+  const activePath = useRouter((s) => activeTabPath(s.route));
   const openSet = useMemo(() => new Set(tabs), [tabs]);
   const [focusKey, setFocusKey] = useState<string | null>(null);
   const [menu, setMenu] = useState<RowMenu | null>(null);
@@ -122,7 +143,8 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
     select({ path: entry.path, type: entry.type });
     if (entry.type === "dir") toggle(entry.path);
     else if (entry.type === "notebook") openNotebook(entry.path);
-    // Arquivo comum: só a seleção acima (não navega nem abre).
+    else if (isTextFilePath(entry.path)) openDocument(entry.path);
+    // Demais arquivos (ex.: .csv): só a seleção acima (não navega nem abre).
   }
 
   function openMenuAt(entry: ContentEntry, el: HTMLElement, x: number, y: number) {
@@ -132,6 +154,8 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
 
   function onContextMenu(e: MouseEvent<HTMLDivElement>, entry: ContentEntry) {
     e.preventDefault();
+    // Não sobe até a árvore (que abriria o menu da área vazia por cima deste).
+    e.stopPropagation();
     // Tecla ContextMenu em alguns navegadores gera o evento sem coordenadas.
     if (e.clientX === 0 && e.clientY === 0) {
       const r = e.currentTarget.getBoundingClientRect();
@@ -139,6 +163,35 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
     } else {
       openMenuAt(entry, e.currentTarget, e.clientX, e.clientY);
     }
+  }
+
+  /** Botão direito fora das linhas (área vazia, aviso de pasta vazia): menu de criação na raiz. */
+  function onTreeContextMenu(e: MouseEvent<HTMLDivElement>) {
+    if (e.target instanceof Element && e.target.closest('[role="treeitem"], [data-editing]')) return;
+    e.preventDefault();
+    select(null);
+    setMenu({ x: e.clientX, y: e.clientY, entry: null, origin: e.currentTarget });
+  }
+
+  function menuItems(target: RowMenu): MenuItem[] {
+    const { entry } = target;
+    const items: MenuItem[] = [];
+    if (entry === null || entry.type === "dir") {
+      const dir = entry?.path ?? "";
+      items.push(
+        { label: "New folder", onSelect: () => onStartCreate(dir, "folder") },
+        { label: "New file…", onSelect: () => onStartCreate(dir, "file") },
+        { label: "New notebook", onSelect: () => onNewNotebook(dir) },
+      );
+    }
+    if (entry !== null) {
+      if (items.length > 0) items.push("separator");
+      items.push(
+        { label: "Rename", onSelect: () => onStartRename(entry) },
+        { label: "Delete", danger: true, onSelect: () => onDelete(entry) },
+      );
+    }
+    return items;
   }
 
   function openMenuAtRow(entry: ContentEntry) {
@@ -204,11 +257,14 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
     <>
       <div
         className={styles.tree}
+        // Ocupa a altura do cartão: o botão direito abaixo das linhas também abre o menu da área vazia.
+        style={{ minHeight: "100%" }}
         role="tree"
         aria-label={`Files in ${root?.name ?? "root"}`}
         onClick={(e) => {
           if (e.target === e.currentTarget) select(null);
         }}
+        onContextMenu={onTreeContextMenu}
       >
         {rows.map((row) => {
           if (row.kind === "status") {
@@ -219,18 +275,31 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
             );
           }
           if (row.kind === "draft") {
+            const isFolder = row.entry === "folder";
             return (
               <div key={row.key} role="presentation" className={styles.row} data-editing="" style={indent(row.level)}>
                 <span className={styles.chevron} aria-hidden="true" />
-                <FolderIcon size={14} className={styles.iconDir} />
+                {isFolder ? (
+                  <FolderIcon size={14} className={styles.iconDir} />
+                ) : (
+                  <span className={`${styles.iconFile} ${treeStyles.fileIcon}`} aria-hidden="true">
+                    <FileIcon size={14} />
+                  </span>
+                )}
                 <NameInput
-                  label="New folder name"
-                  initial={uniqueName(
-                    (dirs[row.dir]?.entries ?? []).map((e) => e.name),
-                    "New folder",
-                    "",
-                  )}
-                  onSubmit={(name) => onCreate(row.dir, name)}
+                  key={`create-${row.entry}`}
+                  label={isFolder ? "New folder name" : `New file name (${NEW_FILE_HINT})`}
+                  // Arquivo começa vazio: um nome-modelo com extensão levaria a "x.sql.txt" ao digitar só o stem.
+                  initial={
+                    isFolder
+                      ? uniqueName(
+                          (dirs[row.dir]?.entries ?? []).map((e) => e.name),
+                          "New folder",
+                          "",
+                        )
+                      : ""
+                  }
+                  onSubmit={(name) => onCreate(row.dir, row.entry, name)}
                   onCancel={onCancelDraft}
                 />
               </div>
@@ -292,18 +361,15 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
           );
         })}
         {rootEmpty && draft === null ? (
-          <p className={styles.empty}>Empty folder. Use File → New notebook to get started.</p>
+          <p className={styles.empty}>Empty folder. Right-click to create a folder, file or notebook.</p>
         ) : null}
       </div>
       {menu ? (
         <ContextMenu
           x={menu.x}
           y={menu.y}
-          ariaLabel={`Actions for ${menu.entry.name}`}
-          items={[
-            { label: "Rename", onSelect: () => onStartRename(menu.entry) },
-            { label: "Delete", danger: true, onSelect: () => onDelete(menu.entry) },
-          ]}
+          ariaLabel={menu.entry ? `Actions for ${menu.entry.name}` : `Actions for ${root?.name ?? "root"}`}
+          items={menuItems(menu)}
           onClose={closeMenu}
           returnFocusTo={menu.origin}
         />

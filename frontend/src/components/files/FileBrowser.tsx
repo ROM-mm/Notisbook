@@ -1,26 +1,38 @@
 /**
  * Cartão FILES do Explorer (chave interna `notebooks`): título recolhível (corpo desmontado) e a árvore expansível
- * (`NotebookTree`, estado em `state/notebookTree`). Cria pasta na pasta alvo (`targetDir`), troca a pasta raiz (`+`);
- * renomear (inline) e excluir ficam no menu de contexto de qualquer nível.
- * Clicar num notebook abre/foca a aba (`/notebooks/<path>`). Trocar a raiz fecha todas as abas antes.
- * Renomear um notebook aberto em aba é bloqueado (a aba e a sessão do kernel
- * apontam para o caminho antigo) — feche a aba antes; excluir segue a mesma regra.
+ * (`NotebookTree`, estado em `state/notebookTree`). Cria pasta na pasta alvo (`targetDir`), troca a pasta raiz (`+`).
+ * Menu de contexto: em pasta e na área vazia, New folder / New file… / New notebook; em qualquer item, Rename
+ * (inline) e Delete. "New file…" aceita só as extensões de texto (`newFileKind`); `.ipynb` cria notebook.
+ * Clicar num notebook abre/foca a aba (`/notebooks/<path>`); num arquivo de texto, a aba do editor (`/edit/<path>`).
+ * Trocar a raiz fecha todas as abas antes. Renomear um arquivo aberto em aba é bloqueado (a aba — e, no
+ * notebook, a sessão do kernel — apontam para o caminho antigo): feche a aba antes; excluir segue a mesma regra.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, type ContentEntry, createEntry, deleteEntry, errorMessage, renameEntry } from "../../api";
+import {
+  ApiError,
+  type ContentEntry,
+  createEntry,
+  createTextFile,
+  deleteEntry,
+  errorMessage,
+  NEW_FILE_HINT,
+  newFileKind,
+  renameEntry,
+} from "../../api";
 import { chooseDirectory } from "../../api/files";
 import { putNotebooksRoot, validateNotebooksRoot } from "../../api/notebooksRoot";
 import { dirname, joinPath, NOTEBOOK_EXT } from "../../lib/paths";
 import { useLayout } from "../../state/layout";
 import { selectTargetDir, useNotebookTree } from "../../state/notebookTree";
 import { useRecent } from "../../state/recent";
-import { closeAllTabs, isOpenUnder, reloadSamples, useWorkspace } from "../../state/workspace";
+import { openDocument, openNotebook } from "../../state/router";
+import { closeAllTabs, createUntitledNotebook, isOpenUnder, reloadSamples, useWorkspace } from "../../state/workspace";
 import { FolderIcon, PlusIcon, RefreshIcon } from "../shell/icons";
 import { CardTitle } from "../data/CardTitle";
 import { DirectoryPicker } from "../data/DirectoryPicker";
 import cardStyles from "../data/DataPanel.module.css";
 import styles from "./FileBrowser.module.css";
-import { type Draft, NotebookTree } from "./NotebookTree";
+import { type CreateEntryKind, type Draft, NotebookTree } from "./NotebookTree";
 
 const SESSIONS_RETRIES = 6;
 const SESSIONS_RETRY_MS = 500;
@@ -137,19 +149,44 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     onExpand();
   }
 
-  function startCreate() {
+  function startCreate(dir: string, entry: CreateEntryKind) {
     onExpand();
     const tree = useNotebookTree.getState();
-    setNotice(null);
-    tree.expandTo(targetDir);
-    setDraft({ kind: "create", dir: targetDir });
+    setNotice(entry === "file" ? `Name the file with ${NEW_FILE_HINT}.` : null);
+    tree.expandTo(dir);
+    setDraft({ kind: "create", dir, entry });
   }
 
-  async function handleCreate(dir: string, name: string) {
-    await createEntry(joinPath(dir, name), "directory");
+  /** Erros (extensão recusada, 409, 400…) sobem ao `NameInput`, que os mostra e mantém o campo aberto. */
+  async function handleCreate(dir: string, entry: CreateEntryKind, name: string) {
+    const path = joinPath(dir, name);
+    const tree = useNotebookTree.getState();
+    if (entry === "folder") {
+      await createEntry(path, "directory");
+      setDraft(null);
+      await tree.reload(dir);
+      showNotice(`Folder “${name}” created.`);
+      return;
+    }
+    const kind = newFileKind(name);
+    if (kind === null) throw new Error(`Use one of: ${NEW_FILE_HINT}.`);
+    if (kind === "notebook") await createEntry(path, "notebook");
+    else await createTextFile(path);
     setDraft(null);
-    await useNotebookTree.getState().reload(dir);
-    showNotice(`Folder “${name}” created.`);
+    await tree.reload(dir);
+    tree.select({ path, type: kind === "notebook" ? "notebook" : "file" });
+    showNotice(`“${name}” created.`);
+    if (kind === "notebook") openNotebook(path);
+    else openDocument(path);
+  }
+
+  async function newNotebook(dir: string) {
+    setDraft(null);
+    try {
+      await createUntitledNotebook(dir);
+    } catch (err) {
+      showNotice(errorMessage(err));
+    }
   }
 
   /** PUT da raiz; após fechar abas, o DELETE das sessões pode ainda estar em voo → repete em `sessions_active`. */
@@ -175,7 +212,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     }
     const open = useWorkspace.getState().tabs.length;
     if (open > 0) {
-      if (!window.confirm(`Changing the notebooks folder closes ${open === 1 ? "the open notebook" : `all ${open} open notebooks`}. Continue?`)) return;
+      if (!window.confirm(`Changing the notebooks folder closes ${open === 1 ? "the open tab" : `all ${open} open tabs`}. Continue?`)) return;
       if (!closeAllTabs()) return;
     }
     try {
@@ -229,7 +266,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
 
   function startRename(entry: ContentEntry) {
     if (isOpenUnder(entry.path)) {
-      showNotice(`Close the tab for “${entry.name}” (or for notebooks inside it) before renaming.`);
+      showNotice(`Close the tab for “${entry.name}” (or for files inside it) before renaming.`);
       return;
     }
     setDraft({ kind: "rename", path: entry.path });
@@ -237,7 +274,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
 
   async function handleDelete(entry: ContentEntry) {
     if (isOpenUnder(entry.path)) {
-      showNotice(`Close the tab for “${entry.name}” (or for notebooks inside it) before deleting.`);
+      showNotice(`Close the tab for “${entry.name}” (or for files inside it) before deleting.`);
       return;
     }
     const suffix = entry.type === "dir" ? " and everything in it" : "";
@@ -280,7 +317,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
             title={targetDir ? `New folder in ${targetDir}` : "New folder"}
             aria-label="New folder"
             disabled={rootStatus !== "ready"}
-            onClick={startCreate}
+            onClick={() => startCreate(targetDir, "folder")}
           >
             <FolderIcon size={14} />
           </button>
@@ -324,6 +361,8 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
               draft={draft}
               onContentChange={fitToContent}
               onCreate={handleCreate}
+              onStartCreate={startCreate}
+              onNewNotebook={(dir) => void newNotebook(dir)}
               onRename={handleRename}
               onCancelDraft={() => setDraft(null)}
               onStartRename={startRename}
