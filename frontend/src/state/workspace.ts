@@ -7,12 +7,16 @@
  * estado reativo; `tabs` (ordem das abas) é reativo. A aba ATIVA é a da rota
  * (`/notebooks/<path>`); abrir uma rota de notebook cria a aba se preciso.
  * Trocar de aba preserva tudo (células, saídas, rodapés, sessão, scroll);
- * fechar a aba encerra a sessão do kernel (`DELETE /api/sessions/{id}`).
+ * fechar a aba encerra a sessão do kernel (`DELETE /api/sessions/{id}`) e os
+ * terminais do notebook (`DELETE /api/terminals?notebook=`). Cada aba tem também
+ * seu store de terminais (`createTerminalStore`), restaurado do backend ao abrir;
+ * recarregar a página não encerra terminais (o `pagehide` só fecha kernels).
  */
 import { create } from "zustand";
 import { createEntry, listDir } from "../api/contents";
 import { getRootGeneration, setRootGeneration } from "../api/http";
 import { listKernelspecs } from "../api/kernels";
+import { deleteNotebookTerminals } from "../api/terminals";
 import { getNotebooksRoot, type NotebooksRoot } from "../api/notebooksRoot";
 import { listSamples } from "../api/samples";
 import type { Sample } from "../api/types";
@@ -22,11 +26,14 @@ import { createNotebookStore, type NotebookStore } from "./notebook";
 import { useNotebookTree } from "./notebookTree";
 import { useRecent } from "./recent";
 import { openHome, openNotebook, useRouter } from "./router";
+import { createTerminalStore, type TerminalStore } from "./terminal";
 
 export interface NotebookEntry {
   path: string;
   notebook: NotebookStore;
   kernel: KernelStore;
+  /** Terminais do notebook (dock inferior); o runtime segue o `kernelName` do `kernel`. */
+  terminal: TerminalStore;
   /** Estado de view não reativo preservado entre trocas de aba. */
   view: { scrollTop: number };
 }
@@ -166,8 +173,12 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       return existing;
     }
     const notebook = createNotebookStore(path);
-    const entry: NotebookEntry = { path, notebook, kernel: createKernelStore(notebook), view: { scrollTop: 0 } };
+    const kernel = createKernelStore(notebook);
+    const terminal = createTerminalStore(path, kernel);
+    const entry: NotebookEntry = { path, notebook, kernel, terminal, view: { scrollTop: 0 } };
     entries.set(path, entry);
+    // Reabrir (ou recarregar a página) reencontra os shells vivos deste notebook.
+    void terminal.getState().restore();
     set((s) => ({ tabs: [...s.tabs, path], browsing: false }));
     void start(entry);
     return entry;
@@ -197,6 +208,9 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     }
     entries.delete(path);
     entry.kernel.getState().close();
+    entry.terminal.getState().dispose();
+    // keepalive: o DELETE sobrevive mesmo se a página navegar logo em seguida.
+    void deleteNotebookTerminals(path, { keepalive: true }).catch(() => undefined);
     set({ tabs: rest });
     return true;
   },
