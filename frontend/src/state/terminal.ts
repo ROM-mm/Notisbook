@@ -45,8 +45,6 @@ import {
 import { type CloseInfo, type ConnectionState, JsonSocket } from "../ws/socket";
 import type { KernelStore } from "./kernel";
 
-// ---- tipos públicos ------------------------------------------------------------------------------------------------
-
 /**
  * - `detached`: sessão viva no backend, canal ainda não conectado (dock nunca montou após reload).
  * - `connecting` / `reconnecting` / `open`: estado do canal.
@@ -131,8 +129,6 @@ export const selectHasLiveSessions = (s: TerminalState): boolean => s.sessions.s
 export const selectActiveSession = (s: TerminalState): TerminalSession | null =>
   s.sessions.find((t) => t.id === s.activeId) ?? null;
 
-// ---- mensagens -----------------------------------------------------------------------------------------------------
-
 export const TERMINAL_ERROR_MESSAGES: Record<string, string> = {
   glue_container_stopped:
     "The AWS Glue runtime container is stopped. Open a Glue notebook or start the runtime to use the terminal.",
@@ -170,8 +166,6 @@ const NOTICE_FRAME: Record<string, string> = {
   frame_too_large: "Input too large; it was not sent to the terminal.",
   bad_message: "The terminal rejected a control message.",
 };
-
-// ---- xterm sob demanda ---------------------------------------------------------------------------------------------
 
 interface XtermModules {
   Terminal: typeof import("@xterm/xterm").Terminal;
@@ -237,8 +231,6 @@ function watchTheme(): void {
   new MutationObserver(apply).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-icons", "style", "class"] });
   window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", apply);
 }
-
-// ---- store ---------------------------------------------------------------------------------------------------------
 
 /** Estado não reativo de uma sessão. */
 interface SessionRuntime {
