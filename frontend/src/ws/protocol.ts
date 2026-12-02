@@ -1,4 +1,4 @@
-/** Protocolo WS v1 do canal de sessão (`/api/sessions/{id}/channel`) e do stream de jobs. */
+/** Protocolo WS v1 do canal de sessão (`/api/sessions/{id}/channel`), do stream de jobs e do canal de terminal. */
 import type { Output } from "../api/nbformat";
 import type { JobLogLine, KernelState } from "../api/types";
 import type { CellLanguage } from "../state/notebook";
@@ -87,6 +87,72 @@ export function parseJobEvent(raw: unknown): JobEvent | null {
 /** Códigos de fechamento relevantes. */
 export const CloseCode = {
   Normal: 1000,
-  NotFound: 4404, // sessão/job inexistente
+  TryAgain: 1013, // terminal: viewer lento demais; reconectar refaz o replay
+  NotFound: 4404, // sessão/job/terminal inexistente
   Replaced: 4409, // outra conexão assumiu a sessão
 } as const;
+
+/*
+ * Canal de terminal (`/api/terminals/{id}/channel`): frames BINÁRIOS são dados
+ * (saída do PTY / entrada do teclado, entrada ≤ `TERMINAL_MAX_INPUT_FRAME` bytes);
+ * frames TEXTO são o controle JSON abaixo (sem envelope `v`).
+ */
+
+/** Limite do backend para um frame de entrada (binário ou controle). */
+export const TERMINAL_MAX_INPUT_FRAME = 65536;
+
+/** Cliente → servidor: só `resize`, enviado depois do `attached`. */
+export interface TerminalResizeFrame {
+  type: "resize";
+  rows: number;
+  cols: number;
+}
+export type TerminalClientFrame = TerminalResizeFrame;
+
+/** Primeiro frame de toda conexão; em seguida vem o replay binário do ring buffer. */
+export interface TerminalAttachedFrame {
+  type: "attached";
+  id: string;
+  notebook: string;
+  kernel_name: string;
+  /** Rótulo do runtime, ex.: `spark-4.1.4`. */
+  runtime: string;
+  cwd: string;
+}
+/** O shell foi relançado no runtime novo (mesmo id); o ring foi zerado. */
+export interface TerminalRestartedFrame {
+  type: "restarted";
+  runtime: string;
+}
+/** O shell terminou (`code` null quando encerrado pelo servidor); segue close 1000. */
+export interface TerminalExitFrame {
+  type: "exit";
+  code: number | null;
+}
+export type TerminalErrorCode = "frame_too_large" | "bad_message";
+export interface TerminalErrorFrame {
+  type: "error";
+  code: TerminalErrorCode | (string & {});
+}
+
+export type TerminalServerFrame = TerminalAttachedFrame | TerminalRestartedFrame | TerminalExitFrame | TerminalErrorFrame;
+
+/** Valida o controle JSON do canal de terminal; formatos desconhecidos viram `null`. */
+export function parseTerminalFrame(raw: unknown): TerminalServerFrame | null {
+  if (!raw || typeof raw !== "object") return null;
+  const f = raw as Record<string, unknown>;
+  switch (f.type) {
+    case "attached":
+      return typeof f.id === "string" && typeof f.runtime === "string" && typeof f.cwd === "string"
+        ? (raw as TerminalAttachedFrame)
+        : null;
+    case "restarted":
+      return typeof f.runtime === "string" ? (raw as TerminalRestartedFrame) : null;
+    case "exit":
+      return f.code === null || typeof f.code === "number" ? (raw as TerminalExitFrame) : null;
+    case "error":
+      return typeof f.code === "string" ? (raw as TerminalErrorFrame) : null;
+    default:
+      return null;
+  }
+}

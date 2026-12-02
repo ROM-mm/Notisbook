@@ -1,5 +1,8 @@
 /**
  * WebSocket JSON com reconexão simples (backoff exponencial limitado).
+ * Frames TEXTO são JSON (`send`/`onMessage`); frames BINÁRIOS chegam como
+ * `ArrayBuffer` em `onBinary` e saem por `sendBinary` (canal de terminal). Quem
+ * não registra `onBinary` (kernels, jobs) continua só com JSON.
  * Não reconecta em fechamentos terminais: 1000 (normal), 4404 (sessão/job
  * inexistente, enviado pelo servidor logo após aceitar o handshake) e 4409
  * (substituída por outra conexão).
@@ -26,6 +29,8 @@ export interface CloseInfo {
 export interface JsonSocketHandlers {
   onOpen?: (reconnected: boolean) => void;
   onMessage?: (data: unknown) => void;
+  /** Frame binário do servidor (`binaryType = "arraybuffer"`). */
+  onBinary?: (data: ArrayBuffer) => void;
   onState?: (state: ConnectionState) => void;
   onClose?: (info: CloseInfo) => void;
 }
@@ -81,6 +86,13 @@ export class JsonSocket {
     return true;
   }
 
+  /** Envia um frame binário; devolve false se o socket não estiver aberto. */
+  sendBinary(data: ArrayBuffer | ArrayBufferView<ArrayBuffer>): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(data);
+    return true;
+  }
+
   /** Fecha definitivamente (sem reconexão). */
   close(): void {
     this.stopped = true;
@@ -99,6 +111,7 @@ export class JsonSocket {
   private connect(): void {
     if (this.stopped) return;
     const ws = new WebSocket(wsUrl(this.path));
+    ws.binaryType = "arraybuffer";
     this.ws = ws;
     ws.onopen = () => {
       const reconnected = this.everOpened;
@@ -108,6 +121,10 @@ export class JsonSocket {
       this.handlers.onOpen?.(reconnected);
     };
     ws.onmessage = (ev: MessageEvent) => {
+      if (ev.data instanceof ArrayBuffer) {
+        this.handlers.onBinary?.(ev.data);
+        return;
+      }
       if (typeof ev.data !== "string") return;
       let parsed: unknown;
       try {
