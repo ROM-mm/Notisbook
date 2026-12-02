@@ -734,6 +734,7 @@ dependencies = [
     { name = "psutil" },
     { name = "pygments" },
     { name = "pyiceberg" },
+    { name = "pyyaml" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -749,6 +750,7 @@ requires-dist = [
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pygments", specifier = ">=2.21.0" },
     { name = "pyiceberg", specifier = "==0.12.0" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
 ]
 
