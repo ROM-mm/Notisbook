@@ -25,6 +25,7 @@ DEFAULT_ROWS = 24
 DEFAULT_COLS = 80
 MAX_DIMENSION = 1000
 READ_CHUNK = 65536
+_EXIT_DRAIN_CHUNKS = 16
 TERMINATE_GRACE_S = 2.0
 _PS_TIMEOUT_S = 2.0
 
@@ -168,7 +169,7 @@ class PtyProcess:
     """Processo ligado a um PTY. Criar com `PtyProcess.spawn`.
 
     O filho é líder de sessão e de grupo (`pid == pgid`). Leitura: `on_data(bytes)` por bloco lido e `on_eof()` uma
-    vez quando o PTY fecha. Escrita: `write`. Sempre termine com `terminate()`, que também libera o descritor.
+    vez quando o PTY fecha ou o filho termina (o que vier primeiro). Escrita: `write`. Sempre termine com `terminate()`, que também libera o descritor.
     """
 
     def __init__(
@@ -185,10 +186,12 @@ class PtyProcess:
         self._loop = asyncio.get_running_loop()
         self._closed = False
         self._terminating = False
+        self._ended = False
         self._pending_write: asyncio.Future[None] | None = None
         # Um escritor por vez: com o viewer substituído (4409) o antigo ainda pode estar esperando espaço no PTY.
         self._write_lock = asyncio.Lock()
         self._loop.add_reader(master_fd, self._readable)
+        self._exit_watch = self._loop.create_task(self._watch_exit())
 
     @classmethod
     async def spawn(
@@ -264,7 +267,31 @@ class PtyProcess:
             if self._on_data is not None:
                 self._on_data(data)
             return
+        self._fire_end()
+
+    async def _watch_exit(self) -> None:
+        """Um processo em background que segue segurando o tty impede o EOF; o fim do filho também encerra a sessão."""
+        await self._process.wait()
+        if self._closed:
+            return
+        # Entrega o que o filho escreveu antes de sair; limitado para um órfão que não para de escrever.
+        for _ in range(_EXIT_DRAIN_CHUNKS):
+            try:
+                data = os.read(self._fd, READ_CHUNK)
+            except OSError:
+                break
+            if not data:
+                break
+            if self._on_data is not None:
+                self._on_data(data)
+        self._fire_end()
+
+    def _fire_end(self) -> None:
+        """Sinaliza o fim uma única vez, seja por EOF ou pela saída do filho."""
         self._stop_reader()
+        if self._ended:
+            return
+        self._ended = True
         if self._on_eof is not None:
             self._on_eof()
 
@@ -375,6 +402,7 @@ class PtyProcess:
         self._loop.remove_reader(self._fd)
         self._loop.remove_writer(self._fd)
         self._closed = True
+        self._exit_watch.cancel()
         pending = self._pending_write
         if pending is not None and not pending.done():
             pending.set_exception(PtyClosedError("terminal encerrado"))
