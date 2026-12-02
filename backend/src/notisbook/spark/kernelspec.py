@@ -20,7 +20,7 @@ from typing import Any
 
 from jupyter_core.paths import jupyter_data_dir
 
-from .bundles import S3A_BY_HADOOP, S3aSet, bundle_for, installed_hadoop
+from .bundles import KAFKA_BY_SPARK, S3A_BY_HADOOP, KafkaSet, S3aSet, bundle_for, installed_hadoop, installed_scala
 
 METADATA_KEY = "notisbook"
 ENVS_DIR = "envs"
@@ -44,6 +44,8 @@ class InstalledVersion:
     bundle_status: str = "unsupported"
     # S3A jars status (same values as `bundle_status`); `bundle_status` covers only the Delta/Iceberg/Hudi formats.
     s3a_status: str = "unsupported"
+    # Kafka connector status (same values as `bundle_status`); `missing` for envs installed before the connector existed.
+    kafka_status: str = "unsupported"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -55,6 +57,7 @@ class InstalledVersion:
             "formats": list(self.formats) if self.formats is not None else None,
             "bundle_status": self.bundle_status,
             "s3a_status": self.s3a_status,
+            "kafka_status": self.kafka_status,
         }
 
 
@@ -110,8 +113,13 @@ def jars_dir(env_dir: Path) -> Path:
     return env_dir / "notisbook" / "jars"
 
 
-def write_kernelspec(home: Path, version: str, env_dir: Path, java_home: str, s3a: S3aSet) -> Path:
-    """Create or atomically replace `kernel.json`; the previous file survives any failure."""
+def write_kernelspec(
+    home: Path, version: str, env_dir: Path, java_home: str, s3a: S3aSet, kafka: KafkaSet | None = None
+) -> Path:
+    """Create or atomically replace `kernel.json`; the previous file survives any failure.
+
+    `kafka` is recorded only when the install downloaded the connector; without it the env reports no Kafka record.
+    """
     python = str(env_dir / "bin" / "python")
     env = {
         "JAVA_HOME": java_home,
@@ -125,6 +133,8 @@ def write_kernelspec(home: Path, version: str, env_dir: Path, java_home: str, s3
         "version": version,
         "s3a": {"hadoop": s3a.hadoop, "revision": s3a.revision, "store": STORE_SHARED},
     }
+    if kafka is not None:
+        notisbook["kafka"] = {"spark": kafka.spark, "scala": kafka.scala, "revision": kafka.revision}
     bundle = bundle_for(version)
     if bundle is not None:
         notisbook["bundle"] = {"key": bundle.key, "line": bundle.line, "revision": bundle.revision, "formats": list(bundle.formats)}
@@ -223,6 +233,24 @@ def s3a_plan(env_dir: Path, version: str, ours: dict[str, Any]) -> tuple[str, S3
     return "outdated", None, False
 
 
+def kafka_plan(env_dir: Path, version: str, ours: dict[str, Any]) -> tuple[str, KafkaSet | None]:
+    """Kafka status of a managed env and the connector set it records; the set is None unless `installed`.
+
+    `unsupported`: no entry for the exact version (or its Scala line differs from the env's pyspark).
+    `missing`: entry exists but the env records no connector (installed before it existed; reinstall adds it).
+    `outdated`: the record differs from the current entry. Whether the jars are still in the cache is checked at kernel start.
+    """
+    expected = KAFKA_BY_SPARK.get(version)
+    if expected is None or installed_scala(env_dir) != expected.scala:
+        return "unsupported", None
+    recorded = ours.get("kafka")
+    if not isinstance(recorded, dict):
+        return "missing", None
+    if recorded.get("spark") != expected.spark or recorded.get("scala") != expected.scala or recorded.get("revision") != expected.revision:
+        return "outdated", None
+    return "installed", expected
+
+
 def is_managed_env(base_dir: Path, env_dir: Path) -> bool:
     """True para `base_dir/envs/spark-*`: o ambiente gerenciado (não o legado `.venv-spark*`)."""
     return env_dir.parent == base_dir / ENVS_DIR and env_dir.name.startswith("spark-")
@@ -257,8 +285,9 @@ def _read_owned(base_dir: Path, spec_dir: Path) -> tuple[InstalledVersion, Path]
     formats, status = _bundle_info(version, ours.get("bundle"))
     is_legacy = legacy and not managed
     s3a_status = "unsupported" if is_legacy else s3a_plan(env_dir, version, ours)[0]
+    kafka_status = "unsupported" if is_legacy else kafka_plan(env_dir, version, ours)[0]
     entry = InstalledVersion(
-        version, spec_dir.name, display or display_name(version), is_legacy, env_dir, formats, status, s3a_status
+        version, spec_dir.name, display or display_name(version), is_legacy, env_dir, formats, status, s3a_status, kafka_status
     )
     return entry, python
 

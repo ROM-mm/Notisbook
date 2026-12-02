@@ -28,10 +28,13 @@ from ..maintenance.toolenv import find_uv
 from .bundles import (
     S3A_BY_HADOOP,
     Bundle,
+    KafkaSet,
     S3aSet,
     UnsupportedHome,
     bundle_for,
     installed_hadoop,
+    installed_scala,
+    kafka_for,
     render_spark_defaults,
     write_log4j2,
 )
@@ -78,7 +81,8 @@ SMOKE_TIMEOUT = 300
 # and lists the Iceberg namespaces, which opens the JDBC connection.
 # argv: [1] formats 0|1, [2] SDK probe class, [3] expected Hadoop version, [4] URI of a throwaway SQLite file that
 # already has the Iceberg tables (the catalog is configured not to create them), [5] throwaway local warehouse,
-# so the smoke never writes to the real one or to s3a (works with storage stopped).
+# so the smoke never writes to the real one or to s3a (works with storage stopped). Kafka part (argv[6] == "1", env
+# with the connector): resolves the `kafka` source and the classes of `kafka-clients`/`commons-pool2` without a broker.
 SMOKE_SCRIPT = """
 import sys
 from pyspark.sql import SparkSession
@@ -112,6 +116,12 @@ if formats:
             loader.loadClass(cls)
     spark.sql("SHOW NAMESPACES IN iceberg").collect()
     print("formats-smoke-ok")
+if sys.argv[6] == "1":
+    # Building the batch reader validates the options only; no connection to a broker is made until an action runs.
+    spark.read.format("kafka").option("kafka.bootstrap.servers", "127.0.0.1:1").option("subscribe", "smoke").load().schema
+    for cls in ("org.apache.kafka.common.serialization.ByteArrayDeserializer", "org.apache.commons.pool2.impl.GenericObjectPool"):
+        loader.loadClass(cls)
+    print("kafka-smoke-ok")
 spark.stop()
 """
 
@@ -443,11 +453,12 @@ class SparkInstaller(ManagedInstaller):
             except OSError as exc:
                 raise InstallError(f"log4j2: cannot write {conf_dir(env_dir)}: {exc}") from exc
             s3a = await self._detect_s3a(job, env_dir, version)
-            await self._install_bundle(job, env_dir, version, bundle, s3a, cancel)
-            await self._validate(job, python, version, env_dir, java_home, bundle, s3a)
+            kafka = await self._detect_kafka(job, env_dir, version)
+            await self._install_bundle(job, env_dir, version, bundle, s3a, kafka, cancel)
+            await self._validate(job, python, version, env_dir, java_home, bundle, s3a, kafka)
             await job.emit("kernelspec", f"writing kernelspec {name}", self._progress("kernelspec"))
             previous = {e.env_dir for e in discover(self.base_dir) if e.kernel_name == name}
-            await asyncio.to_thread(write_kernelspec, self.base_dir, version, env_dir, java_home, s3a)
+            await asyncio.to_thread(write_kernelspec, self.base_dir, version, env_dir, java_home, s3a, kafka)
             installed, env_dir = env_dir, None  # switched: the new env must survive from here on
             await self._cleanup(job, version, installed, previous)
             self._jars.unpin(job.id)
@@ -509,25 +520,57 @@ class SparkInstaller(ManagedInstaller):
         await job.emit("install", f"S3: pyspark ships Hadoop {hadoop}, S3 connector set r{s3a.revision}", self._progress("install"))
         return s3a
 
+    async def _detect_kafka(self, job: Job, env_dir: Path, version: str) -> KafkaSet | None:
+        """Kafka connector set for this exact version; None (with a warning in the job) installs without Kafka."""
+        kafka = await asyncio.to_thread(kafka_for, env_dir, version)
+        progress = self._progress("install")
+        if kafka is None:
+            scala = await asyncio.to_thread(installed_scala, env_dir)
+            await job.emit(
+                "install",
+                f"warning: no Kafka connector pinned for Spark {version} (Scala {scala or 'not detected'}); installing without Kafka",
+                progress,
+            )
+            return None
+        await job.emit("install", f"Kafka: connector set r{kafka.revision} for Spark {kafka.spark} (Scala {kafka.scala})", progress)
+        return kafka
+
     async def _install_bundle(
-        self, job: Job, env_dir: Path, version: str, bundle: Bundle | None, s3a: S3aSet, cancel: threading.Event
+        self,
+        job: Job,
+        env_dir: Path,
+        version: str,
+        bundle: Bundle | None,
+        s3a: S3aSet,
+        kafka: KafkaSet | None,
+        cancel: threading.Event,
     ) -> None:
-        """Download the S3A jars (and the bundle's, if any) into the shared cache and write `spark-defaults.conf`."""
+        """Download the S3A, Kafka and bundle jars into the shared cache and write `spark-defaults.conf`.
+
+        A failed download of a jar with a pinned entry (Kafka included) raises InstallError.
+        """
         progress = self._progress("bundle")
         name = kernel_name(version)
-        self._render_defaults(bundle, s3a)  # fails before any download when the home cannot go in the JDBC URL
+        self._render_defaults(bundle, s3a, kafka)  # fails before any download when the home cannot go in the JDBC URL
         if bundle is None:
             await job.emit(
                 "bundle",
                 f"no Delta/Iceberg/Hudi bundle for Spark {version}; installing the S3 connector only, sessions open without the formats",
                 progress,
             )
-        artifacts = [*(bundle.artifacts if bundle else ()), *(bundle.driver_artifacts if bundle else ()), *s3a.artifacts]
+        kafka_artifacts = kafka.artifacts if kafka else ()
+        artifacts = [
+            *(bundle.artifacts if bundle else ()),
+            *(bundle.driver_artifacts if bundle else ()),
+            *s3a.artifacts,
+            *kafka_artifacts,
+        ]
         # Pinned until the job ends: the conf that references these jars is only written after the last download.
         self._jars.pin(job.id, artifacts)
         s3a_names = {a.filename for a in s3a.artifacts}
+        kafka_names = {a.filename for a in kafka_artifacts}
         for artifact in artifacts:
-            tag = " (S3)" if artifact.filename in s3a_names else ""
+            tag = " (S3)" if artifact.filename in s3a_names else " (Kafka)" if artifact.filename in kafka_names else ""
             await job.emit("bundle", f"downloading{tag} {artifact.coordinates}", progress)
             # Shielded and tracked so a cancelled job can still wait for the thread to stop.
             download = asyncio.ensure_future(asyncio.to_thread(self._jars.ensure, artifact, cancel))
@@ -538,21 +581,31 @@ class SparkInstaller(ManagedInstaller):
                 raise InstallError(f"bundle: cannot download {artifact.filename}: {exc}") from exc
             await job.emit("bundle", f"verified sha256{tag} {artifact.sha256} {artifact.filename}", progress)
         conf = conf_dir(env_dir)
-        content = self._render_defaults(bundle, s3a)
+        content = self._render_defaults(bundle, s3a, kafka)
         await asyncio.to_thread(conf.mkdir, parents=True, exist_ok=True)
         await asyncio.to_thread((conf / "spark-defaults.conf").write_text, content, "utf-8")
         await job.emit("bundle", f"S3 connector r{s3a.revision} ready: Hadoop {s3a.hadoop}, jars in {self._jars.root}", progress)
+        if kafka is not None:
+            await job.emit("bundle", f"Kafka connector r{kafka.revision} ready for Spark {kafka.spark}, jars in {self._jars.root}", progress)
         if bundle is not None:
             await job.emit("bundle", f"bundle {bundle.line} r{bundle.revision}: {', '.join(bundle.formats)}", progress)
 
-    def _render_defaults(self, bundle: Bundle | None, s3a: S3aSet) -> str:
+    def _render_defaults(self, bundle: Bundle | None, s3a: S3aSet, kafka: KafkaSet | None) -> str:
         try:
-            return render_spark_defaults(bundle, s3a, self._jars.path, self.base_dir)
+            return render_spark_defaults(bundle, s3a, self._jars.path, self.base_dir, kafka)
         except UnsupportedHome as exc:
             raise InstallError(f"bundle: {exc}") from exc
 
     async def _validate(
-        self, job: Job, python: str, version: str, env_dir: Path, java_home: str, bundle: Bundle | None, s3a: S3aSet
+        self,
+        job: Job,
+        python: str,
+        version: str,
+        env_dir: Path,
+        java_home: str,
+        bundle: Bundle | None,
+        s3a: S3aSet,
+        kafka: KafkaSet | None,
     ) -> None:
         lines = await self._cmd(job, "validate", [python, "-I", "-c", "import pyspark; print(pyspark.__version__)"])
         found = lines[-1] if lines else None
@@ -574,7 +627,7 @@ class SparkInstaller(ManagedInstaller):
                     raise InstallError(f"smoke test could not prepare its catalog: {exc}") from exc
                 uri = f"jdbc:sqlite:{Path(scratch) / 'catalog.db'}"
             warehouse = (Path(scratch) / "warehouse").as_uri()
-            args = [python, "-I", "-c", SMOKE_SCRIPT, "1" if bundle else "0", s3a.sdk_probe_class, s3a.hadoop, uri, warehouse]
+            args = [python, "-I", "-c", SMOKE_SCRIPT, "1" if bundle else "0", s3a.sdk_probe_class, s3a.hadoop, uri, warehouse, "1" if kafka else "0"]
             try:
                 # `wait_for` cancela o `run_command`, cujo `finally` mata o processo.
                 lines = await asyncio.wait_for(self._cmd(job, "validate", args, smoke_env), SMOKE_TIMEOUT)
@@ -589,6 +642,8 @@ class SparkInstaller(ManagedInstaller):
             raise InstallError("S3 connector smoke test did not complete")
         if bundle is not None and "formats-smoke-ok" not in printed:
             raise InstallError("formats smoke test did not complete")
+        if kafka is not None and "kafka-smoke-ok" not in printed:
+            raise InstallError("Kafka connector smoke test did not complete")
 
     async def _cleanup(self, job: Job, version: str, installed: Path, previous: set[Path]) -> None:
         """Remove superseded dirs of this version; failures only warn (the install already succeeded)."""
