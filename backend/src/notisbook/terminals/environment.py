@@ -15,7 +15,7 @@ import shlex
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -49,6 +49,9 @@ _SAFE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,40}")
 _RESERVED_ENV = frozenset({"PATH", "SPARK_HOME", "PYTHONHOME", "VIRTUAL_ENV"})
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_DIR_VERSION = re.compile(r"(?:spark|duckdb)-(\d+(?:\.\d+)*)")
+# `spark-pipelines` (SDP) só existe a partir do Spark 4.1, sem teto.
+SDP_MIN_VERSION = (4, 1)
+_NUMERIC_VERSION = re.compile(r"(\d+)\.(\d+)(?:\.\d+)*")
 
 
 class TerminalEnvError(RuntimeError):
@@ -70,6 +73,22 @@ class TerminalRuntime:
     def label(self) -> str:
         """`spark-4.1.4`, `duckdb-2.0.1` ou `glue-6.0`: o prefixo do prompt, entre parênteses."""
         return f"{self.kind}-{self.version}"
+
+
+def sdp_supported(runtime: TerminalRuntime) -> bool:
+    """Runtime Spark local numa versão com `spark-pipelines` (>= 4.1, comparada numericamente: 4.2 e 5.x incluídos)."""
+    if runtime.kind != "spark" or runtime.env_dir is None:
+        return False
+    match = _NUMERIC_VERSION.fullmatch(runtime.version)
+    return match is not None and (int(match.group(1)), int(match.group(2))) >= SDP_MIN_VERSION
+
+
+@dataclass(frozen=True)
+class ShellExtras:
+    """Acréscimo ao shell do runtime: `install(session)` grava arquivos na pasta de sessão e devolve a pasta de `bin/`
+    que passa à frente do PATH (o shim do `spark-pipelines`)."""
+
+    install: Callable[[Path], Path]
 
 
 def _safe_version(version: object) -> str:
@@ -152,13 +171,18 @@ def _pick_shell(env: Mapping[str, str]) -> tuple[str, str]:
     raise TerminalEnvError("nenhum shell suportado (zsh ou bash) encontrado")
 
 
-def _activation_script(runtime: TerminalRuntime, uv: str | None) -> str:
-    """Script `sh` (serve a zsh e bash) que torna o env do runtime o vencedor; roda depois do rc do usuário."""
+def _activation_script(runtime: TerminalRuntime, uv: str | None, shim_dir: Path | None = None) -> str:
+    """Script `sh` (serve a zsh e bash) que torna o env do runtime o vencedor; roda depois do rc do usuário.
+
+    `shim_dir` (só com `spark-pipelines` dentro) fica à frente do `bin/` do env.
+    """
     env_dir = runtime.env_dir
     if env_dir is None:
         raise TerminalEnvError("runtime sem ambiente local")
     q = shlex.quote
     path_front = [str(env_dir / "bin")]
+    if shim_dir is not None:
+        path_front.insert(0, str(shim_dir))
     if java_home := runtime.kernel_env.get("JAVA_HOME"):
         path_front.append(os.path.join(java_home, "bin"))
     lines = [
@@ -283,9 +307,11 @@ def prepare_local_shell(
     *,
     base_env: Mapping[str, str] | None = None,
     session_parent: Path | None = None,
+    extras: ShellExtras | None = None,
 ) -> LocalShell:
     """Monta o shell de login do usuário (zsh ou bash) com o env de `runtime` ativado depois do rc.
 
+    Com `extras`, a pasta de `bin/` que ele instala fica à frente do PATH do env.
     Levanta `TerminalEnvError` se faltar shell suportado ou o diretório de sessão (modo 700, arquivos 600) não for criado.
     """
     if runtime.env_dir is None:
@@ -300,7 +326,8 @@ def prepare_local_shell(
         raise TerminalEnvError(f"diretório de sessão do terminal indisponível ({type(exc).__name__})") from exc
     try:
         session.chmod(0o700)
-        _write_private(session / "activate.sh", _activation_script(runtime, find_uv()))
+        shim_dir = extras.install(session) if extras is not None else None
+        _write_private(session / "activate.sh", _activation_script(runtime, find_uv(), shim_dir))
         if name == "zsh":
             for filename, content in _zsh_files(session, runtime).items():
                 _write_private(session / filename, content)
@@ -317,6 +344,8 @@ def prepare_local_shell(
     env["VIRTUAL_ENV"] = str(runtime.env_dir)
     env.update(runtime.kernel_env)
     front = [str(runtime.env_dir / "bin")]
+    if shim_dir is not None:
+        front.insert(0, str(shim_dir))
     if java_home := runtime.kernel_env.get("JAVA_HOME"):
         front.append(os.path.join(java_home, "bin"))
     env["PATH"] = os.pathsep.join([*front, env["PATH"]])

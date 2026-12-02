@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 
-from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sessions, spark, system, terminals as terminals_api, text_files
+from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sessions, spark, system, terminal_sdp, terminals as terminals_api, text_files
 from .config import Settings
 from .integrations.service import IntegrationsService
 from .jobs import JobRegistry
@@ -22,6 +22,7 @@ from .runtimes.duckdb.installer import DuckDBInstaller
 from .spark.catalog import CatalogService
 from .spark.installer import SparkInstaller
 from .static import mount_frontend
+from .terminals.sdp_launcher import SdpRuns
 from .terminals.service import TerminalService
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,8 @@ def create_app(
     kernels.bind_docker(app.state.docker)
     app.state.terminals = TerminalService(kernels, resolver)
     kernels.bind_terminals(app.state.terminals)
+    app.state.terminal_sdp = SdpRuns(settings.home, settings.port, notislake)
+    app.state.terminals.bind_sdp(app.state.terminal_sdp)
     kernels.bind_notislake(notislake)
     app.include_router(system.router)
     app.include_router(appearance.router)
@@ -123,6 +126,7 @@ def create_app(
     app.include_router(sessions.ws_router)
     app.include_router(terminals_api.router)
     app.include_router(terminals_api.ws_router)
+    app.include_router(terminal_sdp.router)
     app.include_router(spark.router)
     app.include_router(docker.router)
     app.include_router(duckdb_runtime.router)

@@ -31,6 +31,7 @@ from .environment import (
     TerminalRuntime,
     prepare_local_shell,
     prepare_plain_shell,
+    sdp_supported,
 )
 from .pty import (
     DEFAULT_COLS,
@@ -44,6 +45,7 @@ from .pty import (
 
 if TYPE_CHECKING:
     from ..kernels.service import KernelService
+    from .sdp_launcher import SdpRuns
 
 log = logging.getLogger(__name__)
 
@@ -197,7 +199,11 @@ class TerminalService:
         self._reserved: dict[str, tuple[str, str, bool]] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._shutting_down = False
+        self._sdp: SdpRuns | None = None
 
+    def bind_sdp(self, sdp: SdpRuns) -> None:
+        """Liga o `spark-pipelines` do terminal: terminais Spark >= 4.1 ganham o shim e um token próprio."""
+        self._sdp = sdp
 
     def has_any(self) -> bool:
         """True quando há terminal aberto ou abrindo (conta como sessão para as travas do app)."""
@@ -388,8 +394,16 @@ class TerminalService:
             if runtime is None:
                 shell = await asyncio.to_thread(prepare_plain_shell, session.cwd, base_env=self._base_env)
             else:
+                options: dict[str, Any] = {}
+                if self._sdp is not None and sdp_supported(runtime):
+                    options["extras"] = self._sdp.shell_extras(session.id, runtime)
                 shell = await asyncio.to_thread(
-                    prepare_local_shell, runtime, session.cwd, base_env=self._base_env, session_parent=self._session_parent
+                    prepare_local_shell,
+                    runtime,
+                    session.cwd,
+                    base_env=self._base_env,
+                    session_parent=self._session_parent,
+                    **options,
                 )
         except TerminalEnvError as exc:
             raise TerminalUnavailable(UNAVAILABLE_CODE, 500, "Não foi possível preparar o ambiente do terminal") from exc
@@ -458,6 +472,8 @@ class TerminalService:
             if docker is not None:
                 await self._kill_in_container(session)
         finally:
+            if self._sdp is not None and self._sdp.owns(session.id):
+                await asyncio.to_thread(self._sdp.release, session.id)
             if docker is not None:
                 docker.release()
             if local is not None:

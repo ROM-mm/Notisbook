@@ -1,10 +1,11 @@
 """Token authentication for REST and WebSocket, plus Origin/Host guard for WS.
 
-Two disjoint credentials: the UI token (whole API, `require_token`) and the per-session runtime token of a
-Docker kernel (the runtime routes, `require_runtime_token`, and the SigV4 secret of the Glue endpoint); the UI token
-is never accepted on those and the runtime token never on the UI routes.
+Disjoint credentials: the UI token (whole API, `require_token`), the per-session runtime token of a Docker kernel
+(the runtime routes, `require_runtime_token`, and the SigV4 secret of the Glue endpoint) and the per-session token of
+the terminal `spark-pipelines` shim (`require_sdp_token`); none is accepted where another one is expected.
 """
 
+import ipaddress
 import secrets
 from dataclasses import dataclass, field
 
@@ -97,6 +98,63 @@ async def require_runtime_token(request: Request) -> RuntimeGrant:
     if grant is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Unauthorized")
     return grant
+
+
+@dataclass(frozen=True)
+class SdpGrant:
+    """O que um token do `spark-pipelines` autoriza: preparar e encerrar runs da sessão de terminal `session_id`."""
+
+    session_id: str
+
+
+class SdpTokens:
+    """Tokens do shim `spark-pipelines`, um por sessão de terminal Spark >= 4.1; só vivem na memória do backend.
+
+    Disjuntos dos demais: o token da UI não vale nas rotas do shim e o do shim não vale em nenhuma outra rota.
+    """
+
+    def __init__(self) -> None:
+        self._by_session: dict[str, str] = {}
+
+    def issue(self, session_id: str) -> str:
+        """Gera o token da sessão, invalidando o anterior (restart)."""
+        token = secrets.token_urlsafe(32)
+        self._by_session[session_id] = token
+        return token
+
+    def revoke(self, session_id: str) -> None:
+        self._by_session.pop(session_id, None)
+
+    def has(self, session_id: str) -> bool:
+        return session_id in self._by_session
+
+    def find(self, candidate: str | None) -> SdpGrant | None:
+        """Sessão do token, comparando com todos em tempo constante (sem sair no primeiro acerto)."""
+        found: SdpGrant | None = None
+        for session_id, token in list(self._by_session.items()):
+            if _valid(candidate, token):
+                found = SdpGrant(session_id)
+        return found
+
+
+async def require_sdp_token(request: Request) -> SdpGrant:
+    """FastAPI dependency das rotas do shim: só `Authorization: Bearer <token do shim>`; 401 caso contrário."""
+    tokens: SdpTokens = request.app.state.terminal_sdp.tokens
+    grant = tokens.find(_bearer(request.headers.get("authorization")))
+    if grant is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Unauthorized")
+    return grant
+
+
+async def require_loopback_client(request: Request) -> None:
+    """Recusa (403) quem não chega por loopback: as rotas do shim só atendem processos desta máquina."""
+    host = request.client.host if request.client else ""
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Forbidden client")
 
 
 async def require_runtime_host(request: Request) -> None:
