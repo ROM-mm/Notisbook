@@ -60,7 +60,7 @@ def read_notebook(path: str, store: Store) -> Any:
 @router.put("/{path:path}", dependencies=Guard)
 def save_notebook(path: str, store: Store, notebook: Annotated[dict[str, Any], Body()]) -> dict[str, Any]:
     try:
-        return store.write_notebook(path, notebook).to_dict()
+        return store.write_notebook(path, notebook, must_exist=True).to_dict()
     except StoreError as exc:
         raise http_error(exc) from exc
 

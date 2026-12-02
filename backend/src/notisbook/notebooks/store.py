@@ -189,11 +189,14 @@ class NotebookStore:
         _ensure_cell_ids(nb)
         return nb
 
-    def write_notebook(self, rel: str, raw: Any) -> Entry:
+    def write_notebook(self, rel: str, raw: Any, *, must_exist: bool = False) -> Entry:
+        """Grava o notebook de forma atômica; com `must_exist`, não cria o arquivo (404 se ausente)."""
         target = self.resolve(rel)
         self._require_notebook_name(target)
         if target.is_dir():
             raise InvalidPath("Path is a directory")
+        if must_exist and not target.exists():
+            raise NotFound("Notebook not found (it may have been renamed or deleted)")
         if not target.parent.is_dir():
             raise NotFound("Parent directory does not exist")
         nb = _normalize(raw)
