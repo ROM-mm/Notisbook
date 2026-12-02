@@ -1,14 +1,14 @@
 /**
- * Dock de terminal do notebook ativo, no pé da coluna central do `AppShell`
- * (abaixo do notebook, entre as laterais e acima do rodapé). Numa aba de documento de
- * texto, o `entry` recebido é o do último notebook ativo (`useWorkspace.lastNotebook`,
- * resolvido em `App.tsx`): o documento não tem terminal próprio. Sem notebook aberto,
- * `entry` é null e o dock não aparece (o toggle do Banner fica desabilitado).
+ * Dock de terminal no pé da coluna central do `AppShell` (abaixo do conteúdo, entre as
+ * laterais e acima do rodapé). O `terminal` recebido vem de `dockTerminal` (`App.tsx`): o do
+ * notebook ativo; numa aba de documento, o do último notebook ativo; sem notebook aberto, o
+ * shell da raiz do FILES (sem env). Assim o terminal está sempre disponível.
  *
  * - Alça horizontal (`ResizeHandle`) ajusta a altura comum (`state/layout.ts`);
  *   duplo clique volta ao padrão. Maximizado, o dock ocupa a coluna inteira.
- * - Abas por sessão ("zsh N"; "bash N" no Glue, shell do container), "x" da aba
- *   encerra a sessão; o "+" ao lado das abas abre outra no runtime em evidência.
+ * - Abas por sessão (rótulo = shell lançado, "zsh N"/"bash N"; "bash N" no Glue, shell do
+ *   container), "x" da aba encerra a sessão; o "+" ao lado das abas abre outra no runtime
+ *   em evidência (na raiz, sem env).
  * - Badge só com o diretório inicial (raiz do FILES): o ambiente é o do seletor do
  *   topo, sem segundo indicador.
  * - "Hide panel" (e o toggle `>_` / ⌃`) só esconde: as sessões seguem vivas.
@@ -21,20 +21,21 @@ import {
   selectActiveSession,
   type TerminalSession,
   type TerminalSessionStatus,
+  type TerminalStore,
   useTerminal,
 } from "../../state/terminal";
-import { type NotebookEntry, useWorkspace } from "../../state/workspace";
+import { useWorkspace } from "../../state/workspace";
 import { ChevronRightIcon, CloseIcon, FolderIcon, PlusIcon } from "../shell/icons";
 import { ResizeHandle } from "../shell/ResizeHandle";
 import styles from "./TerminalDock.module.css";
 
 /**
  * Toggle `>_` e atalho ⌃`: no modo foco, abrir o dock sai do foco (como os
- * painéis laterais); fora dele, alterna a visibilidade do dock do notebook.
+ * painéis laterais); fora dele, alterna a visibilidade do dock do dono em evidência.
  */
-export function toggleTerminalPanel(entry: NotebookEntry): void {
+export function toggleTerminalPanel(store: TerminalStore): void {
   const ws = useWorkspace.getState();
-  const terminal = entry.terminal.getState();
+  const terminal = store.getState();
   if (ws.focusMode) {
     ws.toggleFocusMode();
     terminal.show();
@@ -43,9 +44,13 @@ export function toggleTerminalPanel(entry: NotebookEntry): void {
   }
 }
 
-/** Rótulo da aba: shell do container no Glue (bash), shell de login local (zsh) nos demais. */
+/**
+ * Rótulo da aba: o shell que o backend lançou; sem essa informação (Glue, shell do container),
+ * bash no Glue e zsh nos demais.
+ */
 export function sessionLabel(session: TerminalSession): string {
-  return `${session.runtime.startsWith("glue") ? "bash" : "zsh"} ${session.index}`;
+  const shell = session.shell ?? (session.runtime?.startsWith("glue") ? "bash" : "zsh");
+  return `${shell} ${session.index}`;
 }
 
 /** `/Users/<u>/…` e `/home/<u>/…` exibidos como `~/…` (o caminho completo fica no title). */
@@ -83,20 +88,20 @@ const TrashIcon = ({ size = 14 }: { size?: number }) => (
   </svg>
 );
 
-export function TerminalDock({ entry }: { entry: NotebookEntry | null }) {
-  if (!entry) return null;
-  return <NotebookTerminalDock key={entry.path} entry={entry} />;
+/** Chave estável do dono: trocar de dono remonta o dock em vez de reaproveitar o do anterior. */
+function ownerKey(store: TerminalStore): string {
+  const { owner } = store.getState();
+  return owner.scope === "root" ? "scope:root" : `notebook:${owner.notebook}`;
 }
 
-function NotebookTerminalDock({ entry }: { entry: NotebookEntry }) {
-  const visible = useTerminal(entry.terminal, (s) => s.visible);
+export function TerminalDock({ terminal }: { terminal: TerminalStore }) {
+  const visible = useTerminal(terminal, (s) => s.visible);
   const focusMode = useWorkspace((s) => s.focusMode);
   if (!visible || focusMode) return null;
-  return <Dock entry={entry} />;
+  return <Dock key={ownerKey(terminal)} store={terminal} />;
 }
 
-function Dock({ entry }: { entry: NotebookEntry }) {
-  const store = entry.terminal;
+function Dock({ store }: { store: TerminalStore }) {
   const sessions = useTerminal(store, (s) => s.sessions);
   const activeId = useTerminal(store, (s) => s.activeId);
   const active = useTerminal(store, selectActiveSession);

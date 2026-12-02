@@ -9,6 +9,7 @@
  * - "notebook"   → aba do notebook (abre se preciso) com components/kernel/NotebookPage
  * - "document"   → aba do documento de texto (abre se preciso) com components/editor/DocumentPage;
  *                  sem kernel nem terminal próprios: o dock mostra o do último notebook ativo
+ *                  ou, sem notebook aberto, o shell da raiz do FILES (`dockTerminal`)
  * - "settings"   → components/settings/SettingsPage ("Runtimes")
  * - "appearance" → components/appearance/AppearancePage (fontes; ⌘, abre de qualquer tela)
  */
@@ -29,6 +30,7 @@ import { openAppearance, openNotebook, openSettings, type Route, useRouter } fro
 import { useSystemResources } from "./state/systemResources";
 import {
   createUntitledNotebook,
+  dockTerminal,
   getDocumentEntry,
   getEntry,
   markHomeSeen,
@@ -322,7 +324,8 @@ function Workspace({ route }: { route: Route }) {
   const ensureDocumentTab = useWorkspace((s) => s.ensureDocumentTab);
   const tabs = useWorkspace((s) => s.tabs);
   const homeDismissed = useWorkspace((s) => s.homeDismissed);
-  const lastNotebook = useWorkspace((s) => s.lastNotebook);
+  // Assinado para recalcular o dono do dock quando o último notebook ativo muda.
+  useWorkspace((s) => s.lastNotebook);
 
   // A rota define a aba ativa (abre a aba se preciso). `.ipynb` nunca abre como texto.
   useEffect(() => {
@@ -346,8 +349,8 @@ function Workspace({ route }: { route: Route }) {
 
   const entry = route.view === "notebook" && tabs.includes(route.path) ? (getEntry(route.path) ?? null) : null;
   const doc = route.view === "document" && tabs.includes(route.path) ? (getDocumentEntry(route.path) ?? null) : null;
-  // Aba de documento: o chrome usa o terminal do último notebook ativo (null sem notebook aberto).
-  const shellEntry = entry ?? (route.view === "document" && lastNotebook ? (getEntry(lastNotebook) ?? null) : null);
+  // Dock e toggle de terminal: notebook ativo → último notebook ativo → shell da raiz.
+  const terminal = dockTerminal(route);
 
   let content;
   if (route.view === "settings") {
@@ -370,5 +373,9 @@ function Workspace({ route }: { route: Route }) {
     ) : null;
   }
 
-  return <AppShell entry={shellEntry}>{content}</AppShell>;
+  return (
+    <AppShell entry={entry} terminal={terminal}>
+      {content}
+    </AppShell>
+  );
 }

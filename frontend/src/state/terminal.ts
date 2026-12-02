@@ -1,25 +1,29 @@
 /**
- * Terminais de UM notebook (zustand vanilla). Uma instância por aba, criada em
- * `state/workspace.ts` (`entry.terminal`) ao lado dos stores de notebook e kernel.
+ * Terminais de UM dono (zustand vanilla): um notebook ou a raiz do FILES. Uma instância por aba de
+ * notebook, criada em `state/workspace.ts` (`entry.terminal`) ao lado dos stores de notebook e
+ * kernel, e uma única para a raiz (`rootTerminal`), cujo shell não ativa env algum e vive enquanto
+ * a raiz não muda, mesmo com um notebook em evidência no dock.
  *
  * Reativo: sessões (abas do dock), aba ativa, visibilidade do dock, erro do
  * último pedido. Não reativo (por sessão): o `Terminal` do xterm, o FitAddon, o
  * elemento hospedeiro e o socket do canal `/api/terminals/{id}/channel`.
  *
  * Ciclo de vida:
- * - `restore()` (ao criar a aba): lista as sessões vivas do notebook no backend
- *   (recarregar a página reencontra os shells); nada conecta até o dock montar.
+ * - `restore()` (ao criar a aba; na raiz, depois de carregá-la): lista as sessões vivas do dono
+ *   no backend (recarregar a página reencontra os shells); nada conecta até o dock montar.
  * - `mount(id, el)` (dock visível): carrega o xterm sob demanda (import dinâmico),
  *   abre o terminal num hospedeiro persistente e conecta o canal. O servidor
  *   manda `attached` e o replay do ring buffer; em reconexão (queda, 1013) o
  *   terminal é limpo antes do replay. Desmontar só tira o hospedeiro do DOM:
  *   o socket segue conectado e o scrollback fica intacto.
- * - Esconder o dock (`hide`/`toggle`) só esconde.
+ * - Esconder o dock (`hide`/`toggle`) só esconde. A visibilidade é de cada store: o dock mostra
+ *   o do dono em evidência e, quando ele volta, reaparece como estava.
  * - Abrir o dock, criar um terminal ou fechar a sessão ativa com o dock aberto leva o
- *   teclado para o xterm quando ele montar; remontagens sem ação do usuário não focam.
- * - O runtime em evidência (`kernelName` do store do kernel) define o env:
+ *   teclado para o xterm quando ele montar; remontagens sem ação do usuário não focam, nem
+ *   `reveal` (o dock que aparece sozinho não tira o teclado de onde o usuário está).
+ * - Notebook: o runtime em evidência (`kernelName` do store do kernel) define o env:
  *   quando muda, `POST /api/terminals/restart` relança as sessões no env novo
- *   (mesmos ids; o canal recebe `restarted` e o terminal é limpo).
+ *   (mesmos ids; o canal recebe `restarted` e o terminal é limpo). A raiz não tem runtime.
  * - `dispose()` (fechar a aba): fecha sockets e descarta os xterm; o DELETE das
  *   sessões no backend fica com o workspace (`deleteTerminal` por id, keepalive,
  *   só as sessões não `replaced`: as em uso em outra janela continuam).
@@ -33,10 +37,13 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 import { ApiError, encodePath, errorMessage } from "../api/http";
 import {
   createTerminal,
+  deleteOwnerTerminals,
   deleteTerminal,
   listTerminals,
   restartNotebookTerminals,
+  type CreateTerminalParams,
   type TerminalInfo,
+  type TerminalOwner,
 } from "../api/terminals";
 import {
   CloseCode,
@@ -47,6 +54,8 @@ import {
 } from "../ws/protocol";
 import { type CloseInfo, type ConnectionState, JsonSocket } from "../ws/socket";
 import type { KernelStore } from "./kernel";
+
+export type { TerminalOwner } from "../api/terminals";
 
 /**
  * - `detached`: sessão viva no backend, canal ainda não conectado (dock nunca montou após reload).
@@ -61,11 +70,13 @@ export interface TerminalSession {
   id: string;
   /** Número estável da aba no notebook (1, 2, …), para rótulos como "zsh 1". */
   index: number;
-  /** Rótulo do runtime ativado no shell, ex.: `spark-4.1.4`, `glue-6.0`. */
-  runtime: string;
-  kernelName: string;
+  /** Rótulo do runtime ativado no shell, ex.: `spark-4.1.4`, `glue-6.0`; `null` no shell da raiz. */
+  runtime: string | null;
+  kernelName: string | null;
   /** Diretório inicial (raiz do FILES). */
   cwd: string;
+  /** Shell local lançado (`zsh`, `bash`); `null` quando o backend não informa (Glue: shell do container). */
+  shell: string | null;
   status: TerminalSessionStatus;
   /** Código de saída do shell (`null` = encerrado pelo servidor ou ainda vivo). */
   exitCode: number | null;
@@ -80,10 +91,10 @@ export interface TerminalError {
 }
 
 export interface TerminalState {
-  notebook: string;
+  owner: TerminalOwner;
   sessions: TerminalSession[];
   activeId: string | null;
-  /** Dock visível para este notebook (só em memória; recarregar começa escondido). */
+  /** Dock visível para este dono (só em memória; recarregar começa escondido). */
   visible: boolean;
   /** `POST /api/terminals` em andamento. */
   creating: boolean;
@@ -92,15 +103,32 @@ export interface TerminalState {
   /** Último erro de criar/reiniciar/encerrar (banner do dock). */
   error: TerminalError | null;
 
-  /** Lista as sessões vivas do notebook no backend (reload da página). */
+  /** Lista as sessões vivas do dono no backend (reload da página). */
   restore: () => Promise<void>;
   /** Mostra o dock; sem sessões, abre a primeira no runtime em evidência. */
   show: () => void;
+  /**
+   * Mostra o dock sem pedir o teclado e, sem sessão viva, abre uma. Para o dock que aparece
+   * sem ação direta no terminal (o último notebook fechou com o dock aberto).
+   */
+  reveal: () => void;
   /** Esconde o dock (as sessões continuam vivas e conectadas). */
   hide: () => void;
   toggle: () => void;
-  /** Abre outra sessão no runtime em evidência e a ativa. */
+  /** Abre outra sessão no runtime em evidência (na raiz, sem env) e a ativa. */
   newTerminal: () => Promise<void>;
+  /** Desiste do foco pendente: o dock passou a mostrar outro dono e este não pode roubá-lo depois. */
+  cancelFocusRequest: () => void;
+  /**
+   * Congela a abertura de sessões (`reveal`/`newTerminal`/`show` não criam) enquanto a raiz
+   * troca: o shell aberto no meio da troca nasceria na raiz antiga. Guarda se o dock deve
+   * voltar visível em `resume`.
+   */
+  suspend: () => void;
+  /** Libera o que `suspend` bloqueou; com o dock visível (ou pedido durante a suspensão), abre um shell sem pedir foco. */
+  resume: () => void;
+  /** Encerra todas as sessões do dono no backend e descarta as locais; o store segue utilizável. */
+  shutdown: () => Promise<void>;
   setActive: (id: string) => void;
   /** Encerra a sessão (aba "x" / Kill process): fecha o canal, descarta o xterm e faz DELETE. */
   kill: (id?: string) => Promise<void>;
@@ -115,7 +143,7 @@ export interface TerminalState {
   fit: (id?: string) => void;
   focus: (id?: string) => void;
   dismissError: () => void;
-  /** Fecha sockets e descarta os xterm, sem DELETE (o workspace encerra no backend). */
+  /** Fecha sockets e descarta os xterm, sem DELETE (o workspace encerra no backend); o store não é mais usado. */
   dispose: () => void;
 }
 
@@ -145,6 +173,7 @@ export const TERMINAL_ERROR_MESSAGES: Record<string, string> = {
   terminal_unavailable: "Could not start the terminal.",
   terminal_not_found: "The terminal no longer exists on the server.",
   invalid_notebook: "This notebook cannot have a terminal.",
+  path_busy: "This file is being renamed. Try again in a moment.",
   root_changed: "The notebooks folder changed in another window. Reload the page.",
   no_runtime: "No runtime selected for this notebook. Pick one in the runtime selector.",
 };
@@ -259,18 +288,44 @@ function sameRuntime(a: string | null, b: string | null): boolean {
   return a === b || (a === "duckdb" && b.startsWith("duckdb")) || (b === "duckdb" && a.startsWith("duckdb"));
 }
 
-export function createTerminalStore(notebook: string, kernel: KernelStore): TerminalStore {
+/** `shell` do frame `attached` (o mesmo `info` do POST), lido sem depender do tipo do protocolo. */
+function frameShell(frame: object): string | null {
+  const shell = (frame as { shell?: unknown }).shell;
+  return typeof shell === "string" ? shell : null;
+}
+
+/**
+ * Notebook: as sessões seguem o runtime do `kernel`. Raiz: sem kernel, sem env e sem restart;
+ * `newTerminal` cria na hora.
+ */
+export function createTerminalStore(owner: { scope: "notebook"; notebook: string }, kernel: KernelStore): TerminalStore;
+export function createTerminalStore(owner: { scope: "root" }, kernel: null): TerminalStore;
+export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | null): TerminalStore {
   return createStore<TerminalState>((set, get) => {
     const runtimes = new Map<string, SessionRuntime>();
+    /** Notebook dono; `null` no shell da raiz (nada de runtime a seguir). */
+    const notebook = owner.scope === "notebook" ? owner.notebook : null;
     let nextIndex = 1;
     let disposed = false;
+    /**
+     * Sobe a cada `shutdown`: POST/GET que voltam depois dele são de sessões já descartadas
+     * (ex.: da raiz anterior) e não podem reaparecer no dock.
+     */
+    let generation = 0;
     /** Runtime (nome do kernel no front) em que as sessões deste notebook estão. */
     let appliedKernel: string | null = null;
     /** Alvo cujo `restartNotebookTerminals` falhou: não é retentado enquanto o `kernelName` não mudar. */
     let failedTarget: string | null = null;
-    /** `show()` sem runtime conhecido: abre a 1ª sessão quando o kernel definir o nome. */
-    let createWhenKernelKnown = false;
+    /**
+     * Pedido de sessão sem runtime conhecido: abre quando o kernel definir o nome. `focus` diz se
+     * o pedido veio de uma ação no terminal (que leva o teclado) ou de um `reveal` (que não leva).
+     */
+    let createWhenKernelKnown: { focus: boolean } | null = null;
     let syncing = false;
+    /** Abertura de sessões congelada (`suspend`) enquanto a raiz troca. */
+    let suspended = false;
+    /** O dock deve voltar visível no `resume` (estava visível, ou foi pedido durante a suspensão). */
+    let resumeVisible = false;
     /**
      * O usuário abriu o dock, criou um terminal ou fechou a sessão ativa com o dock aberto:
      * o teclado deve ir para o xterm da sessão ativa assim que ele estiver no DOM. Fica fora
@@ -284,7 +339,7 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
     /** Limpa o erro exibido, exceto o de um `kill` (o dock pode ter estado escondido). */
     const clearedError = (s: TerminalState): TerminalError | null => (s.error !== null && s.error === killError ? s.error : null);
 
-    const currentKernel = (): string | null => kernel.getState().kernelName;
+    const currentKernel = (): string | null => kernel?.getState().kernelName ?? null;
 
     const patchSession = (id: string, patch: Partial<TerminalSession>) =>
       set((s) => {
@@ -298,6 +353,7 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
       runtime: info.runtime,
       kernelName: info.kernel_name,
       cwd: info.cwd,
+      shell: info.shell ?? null,
       status,
       exitCode: null,
       notice: null,
@@ -366,7 +422,14 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
           }
           rt.attachedBefore = true;
           rt.attached = true;
-          patchSession(id, { runtime: frame.runtime, kernelName: frame.kernel_name, cwd: frame.cwd, status: "open", notice: null });
+          patchSession(id, {
+            runtime: frame.runtime,
+            kernelName: frame.kernel_name,
+            cwd: frame.cwd,
+            shell: frameShell(frame),
+            status: "open",
+            notice: null,
+          });
           sendResize(rt);
           break;
         case "restarted":
@@ -489,7 +552,7 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
      * Serializado: trocas rápidas convergem para o último `kernelName`.
      */
     const syncRuntime = async () => {
-      if (syncing || disposed) return;
+      if (syncing || disposed || notebook === null) return;
       syncing = true;
       try {
         for (;;) {
@@ -512,7 +575,13 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
             if (disposed) return;
             appliedKernel = target;
             for (const info of result.restarted) {
-              patchSession(info.id, { runtime: info.runtime, kernelName: info.kernel_name, cwd: info.cwd, exitCode: null });
+              patchSession(info.id, {
+                runtime: info.runtime,
+                kernelName: info.kernel_name,
+                cwd: info.cwd,
+                shell: info.shell ?? null,
+                exitCode: null,
+              });
             }
             for (const failure of result.failed) {
               patchSession(failure.id, {
@@ -536,19 +605,68 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
       }
     };
 
-    const unsubscribeKernel = kernel.subscribe((s, prev) => {
-      if (disposed || s.kernelName === prev.kernelName || s.kernelName === null) return;
-      if (createWhenKernelKnown) {
-        // `newTerminal` cria no runtime novo e já alinha as sessões existentes (`syncRuntime`).
-        createWhenKernelKnown = false;
-        void get().newTerminal();
-        return;
+    /**
+     * Abre uma sessão e a ativa. `focus`: veio de uma ação no terminal (botões "+", `show` e a
+     * espera pelo kernel armada por uma delas) e a sessão criada recebe o teclado ao montar; com o
+     * dock escondido (espera pelo kernel disparada depois de `hide`) ou vindo de `reveal`, o foco
+     * fica onde o usuário está digitando.
+     */
+    const createSession = async (focus: boolean) => {
+      if (disposed || suspended || get().creating) return;
+      if (focus && get().visible) focusRequested = true;
+      const active = runtimes.get(get().activeId ?? "");
+      const dims = active?.term ? { rows: active.term.rows, cols: active.term.cols } : {};
+      let params: CreateTerminalParams;
+      let kernelName: string | null = null;
+      if (notebook === null) {
+        params = { scope: "root", ...dims };
+      } else {
+        kernelName = currentKernel();
+        if (kernelName === null) {
+          // Kernel ainda abrindo: cria assim que o seletor tiver um runtime.
+          createWhenKernelKnown = { focus };
+          return;
+        }
+        params = { scope: "notebook", notebook, kernelName, ...dims };
       }
-      void syncRuntime();
-    });
+      const startedIn = generation;
+      set((s) => ({ creating: true, error: clearedError(s) }));
+      try {
+        const info = await createTerminal(params);
+        if (disposed || startedIn !== generation) {
+          void deleteTerminal(info.id, { keepalive: true }).catch(() => undefined);
+          return;
+        }
+        if (kernelName !== null && get().sessions.every((t) => t.status === "exited")) appliedKernel = kernelName;
+        const session = fromInfo(info, "detached");
+        set((s) => ({ sessions: [...s.sessions, session], activeId: session.id, visible: true }));
+        // Runtime trocado durante o POST: alinha a sessão nova também.
+        void syncRuntime();
+      } catch (err) {
+        // Nenhuma sessão nova para focar; sem limpar, uma remontagem futura focaria a antiga.
+        focusRequested = false;
+        if (!disposed && startedIn === generation) set({ error: terminalError(err) });
+      } finally {
+        if (!disposed && startedIn === generation) set({ creating: false });
+      }
+    };
+
+    const unsubscribeKernel = kernel
+      ? kernel.subscribe((s, prev) => {
+          if (disposed || s.kernelName === prev.kernelName || s.kernelName === null) return;
+          if (createWhenKernelKnown) {
+            // Cria no runtime novo e já alinha as sessões existentes (`syncRuntime`).
+            const { focus } = createWhenKernelKnown;
+            createWhenKernelKnown = null;
+            void createSession(focus);
+            return;
+          }
+          void syncRuntime();
+        })
+      : () => undefined;
 
     return {
-      notebook,
+      owner,
       sessions: [],
       activeId: null,
       visible: false,
@@ -557,9 +675,10 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
       error: null,
 
       restore: async () => {
+        const startedIn = generation;
         try {
-          const infos = await listTerminals(notebook);
-          if (disposed) return;
+          const infos = await listTerminals(owner);
+          if (disposed || startedIn !== generation) return;
           const known = new Set(get().sessions.map((t) => t.id));
           const restored = infos.filter((i) => !known.has(i.id)).map((i) => fromInfo(i, "detached"));
           if (restored.length === 0) return;
@@ -578,46 +697,60 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
         if (get().sessions.length === 0 && !get().creating) void get().newTerminal();
       },
 
+      reveal: () => {
+        if (disposed) return;
+        if (suspended) {
+          resumeVisible = true;
+          return;
+        }
+        set({ visible: true });
+        if (!get().creating && !get().sessions.some((t) => t.status !== "exited")) void createSession(false);
+      },
+
       hide: () => {
         // Quem esconde o dock desistiu do terminal: o pedido não pode reaparecer numa remontagem futura.
         focusRequested = false;
+        resumeVisible = false;
         set({ visible: false });
       },
 
       toggle: () => (get().visible ? get().hide() : get().show()),
 
-      newTerminal: async () => {
-        if (disposed || get().creating) return;
-        // Só ações do usuário chamam `newTerminal` (botões "+", `show` e a espera pelo kernel
-        // armada por uma delas): a sessão criada recebe o teclado ao montar. Com o dock escondido
-        // (espera pelo kernel disparada depois de `hide`), o foco fica onde o usuário está digitando.
-        if (get().visible) focusRequested = true;
-        const kernelName = currentKernel();
-        if (kernelName === null) {
-          // Kernel ainda abrindo: cria assim que o seletor tiver um runtime.
-          createWhenKernelKnown = true;
-          return;
-        }
-        const active = runtimes.get(get().activeId ?? "");
-        const dims = active?.term ? { rows: active.term.rows, cols: active.term.cols } : {};
-        set((s) => ({ creating: true, error: clearedError(s) }));
+      newTerminal: () => createSession(true),
+
+      cancelFocusRequest: () => {
+        focusRequested = false;
+      },
+
+      suspend: () => {
+        if (suspended) return;
+        suspended = true;
+        resumeVisible = get().visible;
+        createWhenKernelKnown = null;
+      },
+
+      resume: () => {
+        if (!suspended) return;
+        const reopen = resumeVisible || get().visible;
+        suspended = false;
+        resumeVisible = false;
+        if (reopen) get().reveal();
+      },
+
+      shutdown: async () => {
+        if (disposed) return;
+        generation++;
+        nextIndex = 1;
+        focusRequested = false;
+        createWhenKernelKnown = null;
+        killError = null;
+        // Sockets fechados antes do DELETE: o backend já não vê viewer e a tela não pisca "Exited".
+        for (const id of [...runtimes.keys()]) dropRuntime(id);
+        set({ sessions: [], activeId: null, creating: false, restarting: false, error: null });
         try {
-          const info = await createTerminal({ notebook, kernelName, ...dims });
-          if (disposed) {
-            void deleteTerminal(info.id, { keepalive: true }).catch(() => undefined);
-            return;
-          }
-          if (get().sessions.every((t) => t.status === "exited")) appliedKernel = kernelName;
-          const session = fromInfo(info, "detached");
-          set((s) => ({ sessions: [...s.sessions, session], activeId: session.id, visible: true }));
-          // Runtime trocado durante o POST: alinha a sessão nova também.
-          void syncRuntime();
-        } catch (err) {
-          // Nenhuma sessão nova para focar; sem limpar, uma remontagem futura focaria a antiga.
-          focusRequested = false;
-          if (!disposed) set({ error: terminalError(err) });
-        } finally {
-          if (!disposed) set({ creating: false });
+          await deleteOwnerTerminals(owner);
+        } catch {
+          // Sem viewer, a sessão que sobrar expira pelo TTL ou é encerrada pela troca de raiz.
         }
       },
 
@@ -711,7 +844,7 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
       dispose: () => {
         if (disposed) return;
         disposed = true;
-        createWhenKernelKnown = false;
+        createWhenKernelKnown = null;
         focusRequested = false;
         unsubscribeKernel();
         for (const id of [...runtimes.keys()]) dropRuntime(id);

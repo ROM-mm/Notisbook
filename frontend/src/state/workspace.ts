@@ -3,7 +3,8 @@
  *
  * Cada aba é um `TabEntry`, união por `kind` com chave = path: `NotebookEntry` (notebook, sessão
  * de kernel e terminais) ou `DocumentEntry` (só o store do documento; abrir não cria kernel nem
- * terminal). As entradas vivem num mapa path → entry fora do estado reativo; `tabs` (ordem das
+ * terminal). Fora das abas há um único `rootTerminal`, o shell da raiz do FILES sem env, para o
+ * terminal existir mesmo sem notebook aberto; `dockTerminal` escolhe qual store o dock mostra. As entradas vivem num mapa path → entry fora do estado reativo; `tabs` (ordem das
  * abas, por path) é reativo. A aba ATIVA é a da rota (`/notebooks/<path>` ou `/edit/<path>`);
  * abrir a rota cria a aba se preciso. Trocar de aba preserva tudo (células, saídas, sessão,
  * scroll, edição do documento). Fechar, trocar a raiz e sair da página com alteração não salva
@@ -24,7 +25,7 @@ import { createKernelStore, type KernelStore } from "./kernel";
 import { createNotebookStore, type NotebookStore } from "./notebook";
 import { useNotebookTree } from "./notebookTree";
 import { useRecent } from "./recent";
-import { activeTabPath, openDocument, openHome, openNotebook, useRouter } from "./router";
+import { activeTabPath, openDocument, openHome, openNotebook, type Route, useRouter } from "./router";
 import { createTerminalStore, type TerminalStore } from "./terminal";
 
 /**
@@ -45,7 +46,7 @@ export interface NotebookEntry {
 
 /**
  * Aba de documento de texto: sem kernel e sem terminal próprios; nela o dock de terminal é o do
- * último notebook ativo (`lastNotebook`).
+ * último notebook ativo (`lastNotebook`) ou, sem notebook aberto, o da raiz (`rootTerminal`).
  */
 export interface DocumentEntry {
   kind: "document";
@@ -64,10 +65,31 @@ export const UNSAVED_DOCUMENT_MESSAGE = "This file has unsaved changes. Close an
 const entries = new Map<string, TabEntry>();
 
 /**
+ * Shell da raiz do FILES (sem runtime e sem notebook), um só por janela. Segue vivo enquanto um
+ * notebook está em evidência no dock e reaparece quando o dock volta a ser dele; a troca de raiz
+ * o encerra e abre outro na raiz nova (`FileBrowser`).
+ */
+export const rootTerminal: TerminalStore = createTerminalStore({ scope: "root" }, null);
+
+/**
  * Notebooks abertos, do ativado mais recentemente ao mais antigo; a cabeça é o
  * `lastNotebook` (terminal exibido nas abas de documento).
  */
 const notebookMru: string[] = [];
+
+/**
+ * Terminal que o dock e o toggle `>_` mostram na rota: aba de notebook → o do notebook; aba de
+ * documento, sem abas, Settings ou Appearance → o do último notebook ativo e, sem notebook aberto,
+ * o da raiz. Lê o estado atual; quem renderiza deve assinar `tabs` e `lastNotebook`.
+ */
+export function dockTerminal(route: Route): TerminalStore {
+  if (route.view === "notebook") {
+    const own = getEntry(route.path);
+    if (own) return own.terminal;
+  }
+  const last = useWorkspace.getState().lastNotebook;
+  return (last ? getEntry(last)?.terminal : undefined) ?? rootTerminal;
+}
 
 /** Aba de notebook em `path` (abas de documento ficam de fora). */
 export function getEntry(path: string): NotebookEntry | undefined {
@@ -205,7 +227,7 @@ interface WorkspaceState {
   tabs: string[];
   /**
    * Último notebook ativo ainda aberto (ou null). Nas abas de documento, o dock e o
-   * toggle de terminal usam o terminal dele; sem notebook aberto, o toggle fica desabilitado.
+   * toggle de terminal usam o terminal dele; sem notebook aberto, o da raiz (`rootTerminal`).
    */
   lastNotebook: string | null;
   /** Lateral esquerda (Catalog, Notislake) aberta; começa aberta. */
@@ -256,7 +278,10 @@ interface WorkspaceState {
   /** Deixa a Home e abre o AppShell com as laterais, sem notebook aberto; com `dir`, expande a árvore até ele. */
   startBrowsing: (dir?: string) => void;
   toggleFocusMode: () => void;
-  /** Busca a raiz uma vez; semeia a geração só se ainda desconhecida (não mascara troca feita noutra janela). */
+  /**
+   * Busca a raiz uma vez; semeia a geração só se ainda desconhecida (não mascara troca feita noutra
+   * janela) e então reencontra o shell da raiz vivo (recarregar a página não o perde).
+   */
   loadRoot: () => Promise<void>;
   /** Adota a raiz devolvida pelo PUT. */
   applyRoot: (root: NotebooksRoot) => void;
@@ -287,7 +312,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     }
     const notebook = createNotebookStore(path);
     const kernel = createKernelStore(notebook);
-    const terminal = createTerminalStore(path, kernel);
+    const terminal = createTerminalStore({ scope: "notebook", notebook: path }, kernel);
     const entry: NotebookEntry = { kind: "notebook", path, notebook, kernel, terminal, view: { scrollTop: 0 } };
     entries.set(path, entry);
     touchNotebookMru(path);
@@ -349,6 +374,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     useRecent.getState().setRoot(root.path);
     loadSamples(root.path);
     set({ root });
+    void rootTerminal.getState().restore();
   },
   applyRoot: (root) => {
     useRecent.getState().setRoot(root.path);
@@ -361,7 +387,8 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
 
 /**
  * Fecha a aba sem perguntar nada (alteração não salva é descartada). Notebook: encerra a sessão
- * do kernel e os terminais desta janela. A aba ativa passa para a vizinha fora de `closing` (as
+ * do kernel e os terminais desta janela; se era o último notebook aberto e o dock dele estava
+ * visível, o dock passa ao shell da raiz, sem tirar o teclado de onde o usuário está. A aba ativa passa para a vizinha fora de `closing` (as
  * demais abas que estão sendo fechadas junto), ou para o meio vazio. Resolve quando os DELETEs
  * dos terminais terminam; o do kernel parte de `kernel.close()` e não é aguardável daqui.
  */
@@ -384,6 +411,7 @@ function dropTab(path: string, closing: ReadonlySet<string> = new Set()): Promis
   }
   const mru = notebookMru.indexOf(path);
   if (mru >= 0) notebookMru.splice(mru, 1);
+  const dockWasOpen = entry.terminal.getState().visible;
   entry.kernel.getState().close();
   // Só as sessões desta janela: as `replaced` estão em uso em outra janela e continuam.
   const own = entry.terminal
@@ -392,6 +420,8 @@ function dropTab(path: string, closing: ReadonlySet<string> = new Set()): Promis
     .map((t) => t.id);
   entry.terminal.getState().dispose();
   useWorkspace.setState({ tabs: rest, lastNotebook: notebookMru[0] ?? null });
+  // Quem estava usando o terminal continua com um; o shell do notebook que fechou não volta.
+  if (notebookMru.length === 0 && dockWasOpen) rootTerminal.getState().reveal();
   // keepalive: o DELETE sobrevive mesmo se a página navegar logo em seguida; 404 (já encerrada) é ignorado.
   return Promise.all(own.map((id) => deleteTerminal(id, { keepalive: true }).catch(() => undefined))).then(() => undefined);
 }

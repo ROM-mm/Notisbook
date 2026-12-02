@@ -5,16 +5,16 @@
  * controles do kernel do notebook ativo (seletor com estado, ▶, ■, ↻, ⋮) e os toggles das
  * laterais esquerda (⌘B) e direita (⌥⌘B), do dock de terminal (⌃`) e do modo foco (⌘.).
  *
- * `entry` (do `AppShell`): notebook da aba ativa ou, numa aba de documento, o último
- * notebook ativo — este último só alimenta o toggle de terminal; kernel, Save e menus
- * olham a rota e o ignoram.
+ * `entry` (do `AppShell`): notebook da aba ativa (kernel, Save e menus). `terminal`: o store que
+ * o toggle `>_` alterna — do notebook ativo, do último notebook ativo numa aba de documento ou,
+ * sem notebook aberto, o da raiz do FILES.
  */
 import { type FocusEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { basename } from "../../lib/paths";
 import { NotebookProvider, useNotebook } from "../../state/notebookContext";
 import { activeDocumentPath, activeTabPath, useRouter } from "../../state/router";
-import { selectHasLiveSessions, useTerminal } from "../../state/terminal";
+import { selectHasLiveSessions, type TerminalStore, useTerminal } from "../../state/terminal";
 import {
   type DocumentEntry,
   getDocumentEntry,
@@ -82,23 +82,15 @@ function PanelToggle({ side }: { side: "left" | "right" }) {
 }
 
 /**
- * Toggle `>_` do dock de terminal (painel inferior) do notebook ativo — numa aba de
- * documento, do último notebook ativo. Ligado com o dock visível; desligado com sessão
- * viva, mostra um ponto verde. Sem notebook (nenhum aberto, ou fora de aba) fica
- * desabilitado (o terminal é por notebook).
+ * Toggle `>_` do dock de terminal (painel inferior) do dono em evidência. Ligado com o dock
+ * visível; desligado com sessão viva, mostra um ponto verde. Sempre habilitado: sem notebook
+ * aberto, abre o shell da raiz do FILES.
  */
-function TerminalToggle({ entry }: { entry: NotebookEntry | null }) {
-  return entry ? <LiveTerminalButton key={entry.path} entry={entry} /> : <TerminalPanelButton entry={null} open={false} live={false} />;
-}
-
-function LiveTerminalButton({ entry }: { entry: NotebookEntry }) {
+function TerminalToggle({ terminal }: { terminal: TerminalStore }) {
   const focusMode = useWorkspace((s) => s.focusMode);
-  const visible = useTerminal(entry.terminal, (s) => s.visible);
-  const live = useTerminal(entry.terminal, selectHasLiveSessions);
-  return <TerminalPanelButton entry={entry} open={visible && !focusMode} live={live} />;
-}
-
-function TerminalPanelButton({ entry, open, live }: { entry: NotebookEntry | null; open: boolean; live: boolean }) {
+  const visible = useTerminal(terminal, (s) => s.visible);
+  const live = useTerminal(terminal, selectHasLiveSessions);
+  const open = visible && !focusMode;
   return (
     <button
       type="button"
@@ -107,8 +99,7 @@ function TerminalPanelButton({ entry, open, live }: { entry: NotebookEntry | nul
       title="Toggle terminal panel (⌃`)"
       aria-label="Terminal panel"
       aria-pressed={open}
-      disabled={!entry}
-      onClick={() => entry && toggleTerminalPanel(entry)}
+      onClick={() => toggleTerminalPanel(terminal)}
     >
       <TerminalIcon size={15} />
       {live && !open ? <span className={dockStyles.liveDot} title="Terminal session running" data-testid="terminal-live-dot" /> : null}
@@ -288,12 +279,12 @@ function BrandMenu({ entry, doc }: { entry: NotebookEntry | null; doc: DocumentE
   );
 }
 
-export function Banner({ entry }: { entry: NotebookEntry | null }) {
+export function Banner({ entry, terminal }: { entry: NotebookEntry | null; terminal: TerminalStore }) {
   const docPath = useRouter((s) => activeDocumentPath(s.route));
   // Re-render quando a aba do documento é criada/fechada (o mapa de entradas não é reativo).
   useWorkspace((s) => s.tabs);
   const doc = docPath ? (getDocumentEntry(docPath) ?? null) : null;
-  // Na aba de documento, `entry` é só o dono do terminal: kernel, Save e menus não o usam.
+  // Kernel, Save e menus são do notebook da aba ativa; numa aba de documento não há.
   const notebook = docPath ? null : entry;
   return (
     <header className={styles.banner} aria-label="Notisbook">
@@ -310,7 +301,7 @@ export function Banner({ entry }: { entry: NotebookEntry | null }) {
         <span className={styles.toggles}>
           <PanelToggle side="left" />
           <PanelToggle side="right" />
-          <TerminalToggle entry={entry} />
+          <TerminalToggle terminal={terminal} />
           <FocusToggle />
         </span>
       </div>

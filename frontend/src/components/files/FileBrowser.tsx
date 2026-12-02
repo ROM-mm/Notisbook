@@ -4,12 +4,12 @@
  * Menu de contexto: em pasta e na área vazia, New folder / New file… / New notebook; em qualquer item, Rename
  * (inline) e Delete. "New file…" aceita só as extensões de texto (`newFileKind`); `.ipynb` cria notebook.
  * Clicar num notebook abre/foca a aba (`/notebooks/<path>`); num arquivo de texto, a aba do editor (`/edit/<path>`).
- * Trocar a raiz fecha todas as abas antes. Renomear um arquivo aberto em aba é bloqueado (a aba — e, no
+ * Trocar a raiz fecha todas as abas antes e troca o shell da raiz por um aberto na raiz nova. Renomear um arquivo aberto em aba é bloqueado (a aba — e, no
  * notebook, a sessão do kernel — apontam para o caminho antigo): feche a aba antes. Excluir vale com o item
  * aberto ou não: um diálogo do app confirma uma vez, avisando as abas que fecham (alteração não salva perdida,
  * kernel e terminais encerrados); confirmado, fecha as abas sob o caminho e só então pede o DELETE.
- * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto,
- * a cada `AUTO_REFRESH_MS` — arquivos criados no shell aparecem sem Reload.
+ * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto
+ * (de notebook ou da raiz), a cada `AUTO_REFRESH_MS` — arquivos criados no shell aparecem sem Reload.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -41,6 +41,7 @@ import {
   isTabDirty,
   openTabsUnder,
   reloadSamples,
+  rootTerminal,
   useWorkspace,
 } from "../../state/workspace";
 import dlg from "../../styles/dialog.module.css";
@@ -112,14 +113,15 @@ function withNotebookExt(name: string): string {
 }
 
 /**
- * Há terminal aberto? Alguma aba de notebook com sessão de shell viva (não `exited`) — o dock pode
- * estar escondido, mas o shell segue podendo criar arquivos. Só lê os stores de terminal (assina cada um).
+ * Há terminal aberto? Alguma aba de notebook ou o shell da raiz com sessão viva (não `exited`) — o dock
+ * pode estar escondido, mas o shell segue podendo criar arquivos. Só lê os stores de terminal (assina cada um).
  */
 function useTerminalOpen(): boolean {
   const tabs = useWorkspace((s) => s.tabs);
   const [open, setOpen] = useState(false);
   useEffect(() => {
-    const stores = tabs.map((p) => getEntry(p)?.terminal).filter((t): t is TerminalStore => t !== undefined);
+    const notebooks = tabs.map((p) => getEntry(p)?.terminal).filter((t): t is TerminalStore => t !== undefined);
+    const stores = [rootTerminal, ...notebooks];
     const update = () => setOpen(stores.some((t) => selectHasLiveSessions(t.getState())));
     update();
     const unsubscribe = stores.map((t) => t.subscribe(update));
@@ -324,6 +326,12 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     }
   }
 
+  /**
+   * Troca a raiz. O shell da raiz tem a raiz antiga como diretório e conta como sessão ativa no backend
+   * (com viewer, o PUT recusaria): fica suspenso durante a troca, para nenhum shell nascer na raiz antiga
+   * quando o último notebook fecha, e é encerrado antes do PUT. No fim, com o dock da raiz visível, um
+   * shell novo abre na raiz que valer (a nova, ou a atual se a troca falhar).
+   */
   async function changeRoot(path: string) {
     // Valida antes de fechar abas: uma pasta recusada não custa o trabalho aberto.
     try {
@@ -332,22 +340,31 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
       showNotice(errorMessage(err));
       return;
     }
-    const open = useWorkspace.getState().tabs.length;
-    if (open > 0) {
-      if (!window.confirm(`Changing the notebooks folder closes ${open === 1 ? "the open tab" : `all ${open} open tabs`}. Continue?`)) return;
-      if (!closeAllTabs()) return;
-    }
+    const shell = rootTerminal.getState();
+    shell.suspend();
     try {
-      const next = await putRoot(path, open > 0 ? SESSIONS_RETRIES : 0);
-      setManual(false);
-      applyRoot(next);
-      setDraft(null);
-      const tree = useNotebookTree.getState();
-      tree.reset();
-      setNotice(null);
-      await tree.reload("");
-    } catch (err) {
-      showNotice(errorMessage(err));
+      const open = useWorkspace.getState().tabs.length;
+      if (open > 0) {
+        if (!window.confirm(`Changing the notebooks folder closes ${open === 1 ? "the open tab" : `all ${open} open tabs`}. Continue?`)) return;
+        if (!closeAllTabs()) return;
+      }
+      const hadShell = selectHasLiveSessions(rootTerminal.getState());
+      await shell.shutdown();
+      try {
+        // Sessões recém-encerradas (abas, shell da raiz) podem ainda constar como ativas por um instante.
+        const next = await putRoot(path, open > 0 || hadShell ? SESSIONS_RETRIES : 0);
+        setManual(false);
+        applyRoot(next);
+        setDraft(null);
+        const tree = useNotebookTree.getState();
+        tree.reset();
+        setNotice(null);
+        await tree.reload("");
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    } finally {
+      rootTerminal.getState().resume();
     }
   }
 

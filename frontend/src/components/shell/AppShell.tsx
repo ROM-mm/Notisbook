@@ -2,13 +2,15 @@
  * Layout raiz em coluna: barra superior única (marca, menus no hover, nomes dos
  * notebooks abertos e controles do kernel) em largura total, abaixo dela uma
  * linha com a lateral esquerda (⌘B), a coluna central (conteúdo e, abaixo, o dock
- * de terminal do notebook ativo, ⌃`) e a lateral direita (⌥⌘B) e, no rodapé, a
+ * de terminal, ⌃`) e a lateral direita (⌥⌘B) e, no rodapé, a
  * barra de atalhos (só exibição; os atalhos vivem nos listeners) seguida do uso
  * da máquina (RAM/CPU/Disk).
  *
  * Pontos de extensão:
- * - `entry`: aba ativa (ou null), repassada à barra superior
+ * - `entry`: aba de notebook ativa (ou null), repassada à barra superior
  *   (seletor de ambiente em `components/kernel/KernelSelector.tsx`).
+ * - `terminal`: store que o dock, o toggle `>_` e o ⌃` usam (`dockTerminal` em `state/workspace.ts`):
+ *   sempre existe, então o terminal está disponível mesmo sem notebook aberto.
  * - Table info / Catalog info (`components/data/TableInfoPanel.tsx`,
  *   `components/data/CatalogInfoPanel.tsx`): um painel por vez (`info.kind` do store),
  *   encaixado entre o conteúdo e a lateral direita, visível só com a lateral esquerda aberta.
@@ -18,6 +20,7 @@
  */
 import { useEffect, useRef, type ReactNode } from "react";
 import { DEFAULT_SIDE_PANEL_WIDTH, useLayout } from "../../state/layout";
+import type { TerminalStore } from "../../state/terminal";
 import { type NotebookEntry, useWorkspace } from "../../state/workspace";
 import { useCatalog } from "../../state/catalog";
 import { CatalogInfoPanel } from "../data/CatalogInfoPanel";
@@ -50,7 +53,15 @@ function platformKeys(keys: string): string {
   return other !== undefined && mac.includes("⌘") ? (IS_MAC ? mac : other) : keys;
 }
 
-export function AppShell({ entry, children }: { entry: NotebookEntry | null; children: ReactNode }) {
+export function AppShell({
+  entry,
+  terminal,
+  children,
+}: {
+  entry: NotebookEntry | null;
+  terminal: TerminalStore;
+  children: ReactNode;
+}) {
   const leftOpen = useWorkspace((s) => s.leftOpen);
   const rightOpen = useWorkspace((s) => s.rightOpen);
   const focusMode = useWorkspace((s) => s.focusMode);
@@ -61,9 +72,18 @@ export function AppShell({ entry, children }: { entry: NotebookEntry | null; chi
   const resetRightWidth = useLayout((s) => s.resetRightPanelWidth);
   const infoKind = useCatalog((s) => s.info?.kind ?? null);
   const baseWidth = useRef(0);
-  // Aba ativa lida pelo listener global (registrado uma vez).
-  const entryRef = useRef(entry);
-  entryRef.current = entry;
+  // Terminal em evidência lido pelo listener global (registrado uma vez).
+  const terminalRef = useRef(terminal);
+  terminalRef.current = terminal;
+  // O dock passou a mostrar outro dono: um foco pedido ao anterior (ex.: ⌃` com o POST em voo)
+  // não pode chegar ao teclado quando ele voltar à tela sem ação do usuário.
+  const shownTerminal = useRef(terminal);
+  useEffect(() => {
+    const previous = shownTerminal.current;
+    if (previous === terminal) return;
+    previous.getState().cancelFocusRequest();
+    shownTerminal.current = terminal;
+  }, [terminal]);
   const showLeft = !focusMode && leftOpen;
   const showRight = !focusMode && rightOpen;
 
@@ -75,8 +95,7 @@ export function AppShell({ entry, children }: { entry: NotebookEntry | null; chi
       if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === "Backquote") {
         e.preventDefault();
         e.stopPropagation();
-        const active = entryRef.current;
-        if (!e.repeat && active) toggleTerminalPanel(active);
+        if (!e.repeat) toggleTerminalPanel(terminalRef.current);
         return;
       }
       const mod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
@@ -97,7 +116,7 @@ export function AppShell({ entry, children }: { entry: NotebookEntry | null; chi
   }, []);
   return (
     <div className={styles.shell}>
-      <Banner entry={entry} />
+      <Banner entry={entry} terminal={terminal} />
       <div className={styles.body}>
         {showLeft ? (
           <>
@@ -117,7 +136,7 @@ export function AppShell({ entry, children }: { entry: NotebookEntry | null; chi
         ) : null}
         <div className={styles.center}>
           <main className={styles.content}>{children}</main>
-          <TerminalDock entry={entry} />
+          <TerminalDock terminal={terminal} />
         </div>
         {showLeft && infoKind === "table" ? <TableInfoPanel /> : null}
         {showLeft && infoKind === "catalog" ? <CatalogInfoPanel /> : null}
