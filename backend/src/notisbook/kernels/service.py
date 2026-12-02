@@ -9,6 +9,7 @@ import time
 import contextlib
 import logging
 import os
+import posixpath
 import shutil
 import sys
 import uuid
@@ -25,6 +26,7 @@ from jupyter_core.paths import jupyter_runtime_dir
 from nbformat.v4 import output_from_msg
 
 from ..catalog.store import catalog_db_path
+from ..notebooks.store import StoreError
 from ..config import RUNTIME_HOST, Settings
 from ..notislake import objectstore, settings_store
 from ..notislake.sparkconf import SCOPE_NOTISLAKE, fingerprint, s3a_options, s3a_scope
@@ -225,6 +227,32 @@ class DockerRuntimeError(Exception):
         self.message = message
 
 
+class PathInUse(DockerRuntimeError):
+    """Rename em andamento sob o caminho: nova sessão recusada por ora.
+
+    Herda de `DockerRuntimeError` para que `POST /api/sessions` a devolva como 409 sem um ramo novo.
+    """
+
+    def __init__(self, message: str = "Path is in use by a running session") -> None:
+        super().__init__(409, message)
+
+
+@dataclass(frozen=True)
+class _RenameBarrier:
+    old: str
+    targets: tuple[Path, ...]
+
+
+def _renamed(candidate: str, old: str, new: str) -> str | None:
+    """`new` mais o sufixo quando `candidate` é `old` ou está dentro dele (ambos já limpos); senão None."""
+    cand = posixpath.normpath(candidate)
+    if cand == old:
+        return new
+    if cand.startswith(old + "/"):
+        return new + cand[len(old) :]
+    return None
+
+
 @dataclass
 class _Pending:
     cell_id: str
@@ -297,6 +325,8 @@ class KernelSession:
     blocked: bool = False
     # Caminho absoluto resolvido do notebook no momento da criação (base de has_session_under).
     target: Path | None = None
+    # Pasta de trabalho do kernel; o restart a repassa para que acompanhe o rename da pasta do notebook.
+    cwd: Path | None = None
     # Pasta de extensões do DuckDB (derivada do home injetado no KernelService).
     duckdb_ext_dir: str = ""
     # Snippet that installs the catalog hook (paths derived from the home injected in KernelService).
@@ -687,7 +717,8 @@ class KernelSession:
                 await self._abort_pending()
                 await self._close_channels()
                 self.issue_runtime_token()  # o kernel novo recebe um token novo; o do kernel antigo morre aqui
-                await self.manager.restart_kernel(now=True)
+                restart_args: dict[str, Any] = {} if self.cwd is None else {"cwd": str(self.cwd)}
+                await self.manager.restart_kernel(now=True, **restart_args)
                 self._open_channels()
             except Exception:
                 log.exception("restart failed for session %s", self.session_id)
@@ -748,6 +779,7 @@ class KernelService:
         self._sessions: dict[str, KernelSession] = {}
         self._starting: dict[str, str] = {}  # session_id -> kernel_name while `start` is pending
         self._starting_paths: dict[str, Path | None] = {}  # session_id -> resolved target while `start` is pending
+        self._rename_barriers: list[_RenameBarrier] = []
         self._reservations = 0
         self._docker: DockerRuntimes | None = None
         self._notislake: NotislakeSupervisor | None = None
@@ -1379,6 +1411,10 @@ class KernelService:
         Levanta `ConfigInvalid` (conexão manual inválida) ou `NotislakeUnavailable` (automático sem storage `running`);
         só sessões novas são recusadas. Uma conexão manual válida abre mesmo com o storage local fora.
         """
+        # Recusa antes de qualquer registro: um rename sob o caminho está re-chaveando as sessões.
+        path = posixpath.normpath(path) if path else path
+        if self._barrier_covers(path, target):
+            raise PathInUse
         # Antes de registrar em `_starting`, para `has_session` enxergar o nome real do kernel.
         kernel_name = self.resolve_kernel_name(kernel_name)
         # Sem o metadata do kernelspec (só chega após o await) o DuckDB não é visível; docker e local já se decidem aqui.
@@ -1442,6 +1478,7 @@ class KernelService:
                 kernel_name,
                 manager,
                 target=target,
+                cwd=cwd,
                 duckdb_ext_dir=self._duckdb_ext_dir,
                 # O container nunca toca o catalog.db: no Docker o hook fala com a API do backend (snippet vem do token).
                 catalog_ensure="" if (docker_runtime is not None or local_factory is None) else local_factory(s3a.options, s3a.scope),
@@ -1538,6 +1575,77 @@ class KernelService:
             return os.path.samefile(Path(*opened.parts[: len(wanted.parts)]), wanted)
         except OSError:
             return False
+
+    def _barrier_covers(self, path: str, target: Path | None) -> bool:
+        return any(
+            _renamed(path, b.old, "") is not None
+            or (target is not None and any(self._covers(w, target) for w in b.targets))
+            for b in self._rename_barriers
+        )
+
+    def rename_in_progress(self, path: str) -> bool:
+        """True quando um rename em curso cobre `path` (relativo à raiz); terminais e kernels novos o recusam."""
+        return self._barrier_covers(path, None)
+
+    def _refuse_rename(self, old: str, targets: tuple[Path, ...]) -> None:
+        """Levanta `PathInUse` se algo sob o caminho não pode ser re-chaveado agora. Sem await."""
+        if any(
+            _renamed(old, b.old, "") is not None
+            or _renamed(b.old, old, "") is not None
+            or any(self._covers(w, t) or self._covers(t, w) for w in targets for t in b.targets)
+            for b in self._rename_barriers
+        ):
+            raise PathInUse
+        if any(t is not None and any(self._covers(w, t) for w in targets) for t in self._starting_paths.values()):
+            raise PathInUse
+        if self._terminals is not None and self._terminals.reserved_where(lambda nb: _renamed(nb, old, "") is not None):
+            raise PathInUse
+        for session in self._sessions.values():
+            by_path = _renamed(session.path, old, "") is not None
+            by_target = session.target is not None and any(self._covers(w, session.target) for w in targets)
+            restarting = session.state == "restarting" or session._restarting
+            # Só casar pelo caminho resolvido é um alias (symlink): a sessão não pode ser re-chaveada com segurança.
+            if (restarting and (by_path or by_target)) or (by_target and not by_path):
+                raise PathInUse
+
+    @contextlib.contextmanager
+    def rename_barrier(self, old: str, targets: Iterable[Path]) -> Iterator[None]:
+        """Recusa sessões novas sob `old` enquanto durar o bloco; levanta `PathInUse` se já há algo impedindo.
+
+        Checagem e instalação ficam sem await entre si. O chamador renomeia no disco dentro do bloco e, se der
+        certo, chama `rekey_paths` ainda dentro dele.
+        """
+        barrier = _RenameBarrier(old, tuple(targets))
+        self._refuse_rename(barrier.old, barrier.targets)
+        self._rename_barriers.append(barrier)
+        try:
+            yield
+        finally:
+            self._rename_barriers.remove(barrier)
+
+    def rekey_paths(self, old: str, new: str, resolve: Callable[[str], Path], fallback_cwd: Path) -> int:
+        """Aponta kernels e terminais de `old` (ou de dentro dele) para `new`; devolve quantas sessões mudaram.
+
+        Chamar sem await depois do rename no disco, dentro de `rename_barrier`. O kernel mantém o processo; só
+        `path`, `target` e `cwd` (usado no próximo restart) acompanham o novo caminho.
+        """
+        changed = 0
+        for session in self._sessions.values():
+            renamed = _renamed(session.path, old, new)
+            if renamed is None:
+                continue
+            session.path = renamed
+            changed += 1
+            try:
+                target = resolve(renamed)
+            except StoreError:
+                continue
+            session.target = target
+            cwd = target if target.is_dir() else target.parent
+            session.cwd = cwd if cwd.is_dir() else fallback_cwd
+        if self._terminals is not None:
+            changed += self._terminals.rekey_notebooks(lambda nb: _renamed(nb, old, new))
+        return changed
 
     def has_session(self, kernel_name: str) -> bool:
         """True when a session of this kernel is active or still starting."""

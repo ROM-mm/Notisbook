@@ -257,11 +257,24 @@ class LocalShell:
     argv: list[str]
     env: dict[str, str]
     cwd: Path
-    session_dir: Path
+    session_dir: Path | None
     shell: str
 
     def cleanup(self) -> None:
-        shutil.rmtree(self.session_dir, ignore_errors=True)
+        if self.session_dir is not None:
+            shutil.rmtree(self.session_dir, ignore_errors=True)
+
+
+def prepare_plain_shell(cwd: Path, *, base_env: Mapping[str, str] | None = None) -> LocalShell:
+    """Shell de login do usuário em `cwd`, sem runtime: nada de venv do backend, `SPARK_HOME` ou prefixo no prompt.
+
+    Não cria diretório de sessão nem arquivos de rc temporários; o rc do usuário roda como em qualquer terminal.
+    Levanta `TerminalEnvError` se faltar shell suportado.
+    """
+    env = scrubbed_base_env(base_env)
+    shell, _name = _pick_shell(env)
+    env["SHELL"] = shell
+    return LocalShell(argv=[shell, "-l", "-i"], env=env, cwd=cwd, session_dir=None, shell=shell)
 
 
 def prepare_local_shell(

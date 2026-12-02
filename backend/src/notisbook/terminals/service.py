@@ -1,4 +1,4 @@
-"""`TerminalService`: sessões de terminal por notebook (PTY, ring buffer, viewer único, TTL sem viewer).
+"""`TerminalService`: sessões de terminal por notebook ou da raiz (PTY, ring buffer, viewer único, TTL sem viewer).
 
 Tudo roda no event loop. O conteúdo do terminal (entrada e saída) nunca é registrado em log.
 """
@@ -9,11 +9,12 @@ import asyncio
 import collections
 import contextlib
 import logging
+import os
 import uuid
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..runtimes.docker.engine import Engine, EngineResolver
 from .docker import (
@@ -29,6 +30,7 @@ from .environment import (
     TerminalEnvError,
     TerminalRuntime,
     prepare_local_shell,
+    prepare_plain_shell,
 )
 from .pty import (
     DEFAULT_COLS,
@@ -46,6 +48,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 MAX_TERMINALS_PER_NOTEBOOK = 8
+# A raiz é um dono como um notebook: o limite por dono vale para ela.
+MAX_TERMINALS_ROOT = MAX_TERMINALS_PER_NOTEBOOK
 MAX_TERMINALS_TOTAL = 32
 RING_BUFFER_BYTES = 262144
 DETACHED_TTL_S = 1800
@@ -63,6 +67,10 @@ WS_TRY_AGAIN = 1013
 LIMIT_CODE = "terminal_limit"
 SHUTTING_DOWN_CODE = "terminal_shutting_down"
 UNAVAILABLE_CODE = "terminal_unavailable"
+PATH_BUSY_CODE = "path_busy"
+PATH_BUSY_MESSAGE = "Path is in use by a running session"
+
+TerminalScope = Literal["notebook", "root"]
 
 
 class TerminalNotFound(Exception):
@@ -132,11 +140,14 @@ class TerminalViewer:
 
 @dataclass(eq=False)
 class TerminalSession:
+    """Sessão de terminal; na raiz (`scope="root"`) não há notebook nem runtime."""
+
     id: str
-    notebook: str
-    kernel_name: str
+    notebook: str | None
+    kernel_name: str | None
     cwd: Path
-    runtime: TerminalRuntime
+    runtime: TerminalRuntime | None
+    scope: TerminalScope = "notebook"
     ring: RingBuffer = field(default_factory=lambda: RingBuffer(RING_BUFFER_BYTES))
     pty: PtyProcess | None = None
     viewer: TerminalViewer | None = None
@@ -151,14 +162,18 @@ class TerminalSession:
     ttl: asyncio.TimerHandle | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
-    def info(self) -> dict[str, str]:
-        return {
+    def info(self) -> dict[str, str | None]:
+        info: dict[str, str | None] = {
             "id": self.id,
+            "scope": self.scope,
             "notebook": self.notebook,
-            "kernel_name": self.runtime.kernel_name,
-            "runtime": self.runtime.label,
+            "kernel_name": self.runtime.kernel_name if self.runtime is not None else None,
+            "runtime": self.runtime.label if self.runtime is not None else None,
             "cwd": str(self.cwd),
         }
+        if self.local is not None:
+            info["shell"] = os.path.basename(self.local.shell)
+        return info
 
 
 class TerminalService:
@@ -190,16 +205,39 @@ class TerminalService:
 
     def has_session(self, kernel_name: str) -> bool:
         """True quando um terminal usa o runtime `kernel_name` (já resolvido)."""
-        return any(s.runtime.kernel_name == kernel_name for s in self._sessions.values()) or any(
-            name == kernel_name for _, name, _ in self._reserved.values()
-        )
+        return any(
+            s.runtime is not None and s.runtime.kernel_name == kernel_name for s in self._sessions.values()
+        ) or any(name == kernel_name for _, name, _ in self._reserved.values())
 
-    def list_terminals(self, notebook: str | None = None) -> list[dict[str, str]]:
+    def list_terminals(
+        self, notebook: str | None = None, scope: TerminalScope | None = None
+    ) -> list[dict[str, str | None]]:
+        """Terminais prontos; `scope="root"` lista só o da raiz, `notebook` filtra por notebook."""
         return [
             s.info()
             for s in self._sessions.values()
-            if s.ready and not s.closing and (notebook is None or s.notebook == notebook)
+            if s.ready
+            and not s.closing
+            and (scope is None or s.scope == scope)
+            and (notebook is None or s.notebook == notebook)
         ]
+
+    def reserved_where(self, matches: Callable[[str], bool]) -> bool:
+        """True quando há criação ou restart em andamento para um notebook que satisfaz `matches`."""
+        return any(matches(nb) for nb, _, _ in self._reserved.values())
+
+    def rekey_notebooks(self, renamed: Callable[[str], str | None]) -> int:
+        """Troca o `notebook` das sessões para o que `renamed` devolver (None mantém); devolve quantas mudaram.
+
+        Sem await: roda sob a barreira de rename, em que nenhuma sessão nasce nem reinicia para esses caminhos.
+        """
+        changed = 0
+        for session in self._sessions.values():
+            new = renamed(session.notebook) if session.notebook is not None else None
+            if new is not None and new != session.notebook:
+                session.notebook = new
+                changed += 1
+        return changed
 
     def _live(self, terminal_id: str) -> TerminalSession:
         session = self._sessions.get(terminal_id)
@@ -208,13 +246,27 @@ class TerminalService:
         return session
 
 
+    async def create_root(
+        self, cwd: Path, rows: int = DEFAULT_ROWS, cols: int = DEFAULT_COLS
+    ) -> dict[str, str | None]:
+        """Abre o shell da raiz em `cwd`: sem runtime, sem notebook. Levanta `TerminalLimit` ou `TerminalUnavailable`."""
+        if self._shutting_down:
+            raise TerminalUnavailable(SHUTTING_DOWN_CODE, 503, "O backend está encerrando")
+        # Sem await entre o limite e o registro: não há runtime a resolver, então nem reserva é preciso.
+        self._check_limits(None)
+        session = TerminalSession(uuid.uuid4().hex, None, None, cwd, None, scope="root", rows=rows, cols=cols)
+        self._sessions[session.id] = session
+        return await self._start(session)
+
     async def create(
         self, notebook: str, kernel_name: str, cwd: Path, rows: int = DEFAULT_ROWS, cols: int = DEFAULT_COLS
-    ) -> dict[str, str]:
+    ) -> dict[str, str | None]:
         """Abre um terminal em `cwd` (raiz do FILES). Levanta `TerminalLimit`, `TerminalUnavailable`,
         `TerminalDockerError`, `DockerRuntimeError` e os erros de `KernelService.terminal_runtime`."""
         if self._shutting_down:
             raise TerminalUnavailable(SHUTTING_DOWN_CODE, 503, "O backend está encerrando")
+        # Recusa durante um rename sob o caminho, sem await antes do registro da reserva.
+        self._refuse_if_renaming(notebook)
         # Recusa Docker, limites e reserva sem await entre si (e o chamador faz as recusas de packages antes, também
         # sem await): `has_session` enxerga o runtime desde já, como `_starting` no `KernelService.create`.
         kernel_name = self._kernels.refuse_terminal_if_mutating(kernel_name)
@@ -228,6 +280,9 @@ class TerminalService:
         finally:
             # Sem await entre registrar a sessão e soltar a reserva; qualquer falha também a solta.
             self._reserved.pop(reservation, None)
+        return await self._start(session)
+
+    async def _start(self, session: TerminalSession) -> dict[str, str | None]:
         async with session.lock:
             try:
                 await self._launch(session)
@@ -240,13 +295,21 @@ class TerminalService:
             self._arm_ttl(session)
         return session.info()
 
-    def _check_limits(self, notebook: str) -> None:
+    def _refuse_if_renaming(self, notebook: str) -> None:
+        if self._kernels.rename_in_progress(notebook):
+            raise TerminalUnavailable(PATH_BUSY_CODE, 409, PATH_BUSY_MESSAGE)
+
+    def _check_limits(self, notebook: str | None) -> None:
+        """`notebook=None` é a raiz, que conta como um dono (`notebook` nunca é None numa sessão de notebook)."""
         opening = [nb for nb, _, counts in self._reserved.values() if counts]
         if len(self._sessions) + len(opening) >= MAX_TERMINALS_TOTAL:
             raise TerminalLimit(f"Limite de {MAX_TERMINALS_TOTAL} terminais abertos atingido")
-        in_notebook = sum(1 for s in self._sessions.values() if s.notebook == notebook)
-        in_notebook += sum(1 for nb in opening if nb == notebook)
-        if in_notebook >= MAX_TERMINALS_PER_NOTEBOOK:
+        owned = sum(1 for s in self._sessions.values() if s.notebook == notebook)
+        owned += sum(1 for nb in opening if nb == notebook)
+        if notebook is None:
+            if owned >= MAX_TERMINALS_ROOT:
+                raise TerminalLimit(f"Limite de {MAX_TERMINALS_ROOT} terminais na raiz atingido")
+        elif owned >= MAX_TERMINALS_PER_NOTEBOOK:
             raise TerminalLimit(f"Limite de {MAX_TERMINALS_PER_NOTEBOOK} terminais por notebook atingido")
 
     async def restart(self, notebook: str, kernel_name: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
@@ -257,9 +320,12 @@ class TerminalService:
         """
         if self._shutting_down:
             raise TerminalUnavailable(SHUTTING_DOWN_CODE, 503, "O backend está encerrando")
-        targets = [s for s in self._sessions.values() if s.notebook == notebook and s.ready and not s.closing]
+        targets = [
+            s for s in self._sessions.values() if s.scope == "notebook" and s.notebook == notebook and s.ready and not s.closing
+        ]
         if not targets:
             return [], []
+        self._refuse_if_renaming(notebook)
         # Como no `create`: recusa Docker e reserva sem await antes, para `has_session(<runtime novo>)` valer durante
         # toda a janela de awaits abaixo (o `session.runtime` só muda no `_relaunch`). Não conta nos limites.
         kernel_name = self._kernels.refuse_terminal_if_mutating(kernel_name)
@@ -315,13 +381,16 @@ class TerminalService:
         on_data = self._data_handler(session, generation)
         on_eof = self._eof_handler(session, generation)
         runtime = session.runtime
-        if runtime.kind == "glue":
+        if runtime is not None and runtime.kind == "glue":
             await self._launch_glue(session, on_data, on_eof)
             return
         try:
-            shell = await asyncio.to_thread(
-                prepare_local_shell, runtime, session.cwd, base_env=self._base_env, session_parent=self._session_parent
-            )
+            if runtime is None:
+                shell = await asyncio.to_thread(prepare_plain_shell, session.cwd, base_env=self._base_env)
+            else:
+                shell = await asyncio.to_thread(
+                    prepare_local_shell, runtime, session.cwd, base_env=self._base_env, session_parent=self._session_parent
+                )
         except TerminalEnvError as exc:
             raise TerminalUnavailable(UNAVAILABLE_CODE, 500, "Não foi possível preparar o ambiente do terminal") from exc
         session.local = shell
@@ -333,7 +402,7 @@ class TerminalService:
         self, session: TerminalSession, on_data: Callable[[bytes], None], on_eof: Callable[[], None]
     ) -> None:
         runtime = session.runtime
-        assert runtime.docker is not None
+        assert runtime is not None and runtime.docker is not None
         engine = await self._preflight_glue(runtime, session.cwd)
         session.engine = engine
         try:
@@ -370,7 +439,7 @@ class TerminalService:
             raise TerminalUnavailable(UNAVAILABLE_CODE, 500, "Não foi possível iniciar o terminal") from exc
 
     async def _kill_in_container(self, session: TerminalSession) -> None:
-        runtime, engine = session.runtime.docker, session.engine
+        runtime, engine = session.runtime.docker if session.runtime is not None else None, session.engine
         if runtime is None or engine is None:
             return
         try:
@@ -531,14 +600,20 @@ class TerminalService:
 
     async def delete_notebook(self, notebook: str) -> int:
         """Encerra todos os terminais de `notebook` (inclusive os ainda abrindo); devolve quantos."""
-        targets = [s for s in self._sessions.values() if s.notebook == notebook and not s.closing]
+        targets = [s for s in self._sessions.values() if s.scope == "notebook" and s.notebook == notebook and not s.closing]
+        await asyncio.gather(*(self._remove(s) for s in targets), return_exceptions=True)
+        return len(targets)
+
+    async def delete_root(self) -> int:
+        """Encerra os terminais da raiz (inclusive os ainda abrindo); devolve quantos."""
+        targets = [s for s in self._sessions.values() if s.scope == "root" and not s.closing]
         await asyncio.gather(*(self._remove(s) for s in targets), return_exceptions=True)
         return len(targets)
 
     async def close_detached(self, kernel_names: Collection[str] | None = None) -> int:
         """Encerra os terminais sem viewer (de `kernel_names`, ou todos) e devolve quantos foram encerrados.
 
-        Não toca em sessão ainda abrindo nem nas de um notebook em restart; as já em encerramento são aguardadas,
+        Com `kernel_names` o shell da raiz fica de fora: ele não usa runtime algum. Não toca em sessão ainda abrindo nem nas de um notebook em restart; as já em encerramento são aguardadas,
         para `has_session`/`has_any` não as enxergarem ao retornar. Terminal com viewer permanece.
         """
         restarting = {nb for nb, _, counts in self._reserved.values() if not counts}
@@ -548,7 +623,7 @@ class TerminalService:
             if s.viewer is None
             and s.ready
             and s.notebook not in restarting
-            and (kernel_names is None or s.runtime.kernel_name in kernel_names)
+            and (kernel_names is None or (s.runtime is not None and s.runtime.kernel_name in kernel_names))
         ]
         await asyncio.gather(*(self._remove(s, only_detached=True) for s in targets), return_exceptions=True)
         for session in targets:

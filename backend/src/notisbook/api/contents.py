@@ -6,7 +6,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from ..kernels.service import KernelService
+from ..kernels.service import KernelService, PathInUse
 from ..notebooks.store import NotebookStore, StoreError
 from ..security import require_token
 from .errors import http_error
@@ -75,17 +75,28 @@ def create_item(path: str, store: Store, body: CreateBody | None = None) -> dict
 
 @router.patch("/{path:path}", dependencies=Guard)
 async def rename_item(path: str, body: RenameBody, store: Store, kernels: Kernels) -> dict[str, Any]:
-    # Checagem de sessões no event loop (onde `_sessions` muda); só o I/O vai para a threadpool.
+    """Renomeia e re-chaveia kernels e terminais do caminho (a sessão segue viva com o caminho novo).
+
+    409 com a mensagem de sempre quando algo sob o caminho não pode ser re-chaveado agora; é passageiro.
+    """
+    # Checagens e barreira no event loop (onde `_sessions` muda); só o I/O vai para a threadpool.
     try:
-        blocked = kernels.has_session_under(store.blocking_paths(path))
+        old = store.clean(path)
+        new = store.clean(body.new_path)
+        targets = store.blocking_paths(path)
     except StoreError as exc:
         raise http_error(exc) from exc
-    if blocked:
-        raise HTTPException(409, OPEN_KERNEL_MESSAGE)
     try:
-        return (await run_in_threadpool(store.rename, path, body.new_path)).to_dict()
-    except StoreError as exc:
-        raise http_error(exc) from exc
+        with kernels.rename_barrier(old, targets):
+            try:
+                entry = await run_in_threadpool(store.rename, path, body.new_path)
+            except StoreError as exc:
+                raise http_error(exc) from exc
+            # Sem await entre o rename e o re-chaveamento: ninguém vê o caminho novo com a sessão no antigo.
+            kernels.rekey_paths(old, new, store.resolve, store.root)
+    except PathInUse as exc:
+        raise HTTPException(409, OPEN_KERNEL_MESSAGE) from exc
+    return entry.to_dict()
 
 
 @router.delete("/{path:path}", status_code=204, dependencies=Guard)

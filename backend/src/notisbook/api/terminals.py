@@ -1,4 +1,4 @@
-"""Terminais por notebook: REST (criar, listar, reiniciar, encerrar) e o canal WebSocket de cada sessão.
+"""Terminais por notebook e da raiz do FILES: REST (criar, listar, reiniciar, encerrar) e o canal WebSocket de cada sessão.
 
 Canal: frames BINÁRIOS são dados do terminal (entrada e saída); frames TEXTO são controle JSON.
 """
@@ -19,7 +19,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ..kernels.service import (
     DockerRuntimeError,
@@ -28,6 +28,7 @@ from ..kernels.service import (
     KernelNotFound,
     RuntimeNotInstalled,
 )
+from ..notebooks.store import StoreError
 from ..security import guard_websocket, require_token, require_trusted_host
 from ..terminals.docker import TerminalDockerError
 from ..terminals.pty import DEFAULT_COLS, DEFAULT_ROWS, MAX_DIMENSION, PtyClosedError
@@ -38,6 +39,7 @@ from ..terminals.service import (
     TerminalNotFound,
     TerminalService,
     TerminalUnavailable,
+    TerminalScope,
     TerminalViewer,
     valid_notebook,
 )
@@ -49,15 +51,28 @@ WS_UNKNOWN_TERMINAL = 4404
 
 
 class CreateTerminalBody(BaseModel):
-    notebook: str
-    kernel_name: str
+    """`scope="notebook"` (padrão) exige `notebook` e `kernel_name`; `scope="root"` aceita só `rows`/`cols`."""
+
+    scope: TerminalScope = "notebook"
+    notebook: str | None = None
+    kernel_name: str | None = None
     rows: int = Field(DEFAULT_ROWS, ge=1, le=MAX_DIMENSION)
     cols: int = Field(DEFAULT_COLS, ge=1, le=MAX_DIMENSION)
 
+    @model_validator(mode="after")
+    def _check_scope(self) -> "CreateTerminalBody":
+        given = self.notebook is not None and self.kernel_name is not None
+        if self.scope == "notebook" and not given:
+            raise ValueError("notebook e kernel_name são obrigatórios no escopo notebook")
+        if self.scope == "root" and (self.notebook is not None or self.kernel_name is not None):
+            raise ValueError("o escopo root não aceita notebook nem kernel_name")
+        return self
+
 
 class RestartTerminalsBody(BaseModel):
-    notebook: str
-    kernel_name: str
+    scope: TerminalScope = "notebook"
+    notebook: str | None = None
+    kernel_name: str | None = None
 
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_token), Depends(require_trusted_host)])
@@ -78,6 +93,14 @@ def _detail(code: str, message: str) -> dict[str, str]:
 def _check_notebook(value: str) -> None:
     if not valid_notebook(value):
         raise HTTPException(422, _detail("invalid_notebook", "Notebook inválido"))
+
+
+def _notebook_key(request: Request, value: str) -> str:
+    """Chave do notebook como o rename a usa (caminho limpo); valores que não são caminho ficam como vieram."""
+    try:
+        return request.app.state.store.clean(value)
+    except StoreError:
+        return value
 
 
 def _refuse_mutating(request: Request, kernel_name: str) -> None:
@@ -116,8 +139,13 @@ _SERVICE_ERRORS = (
 
 
 @router.get("/terminals")
-async def list_terminals(terminals: Terminals, notebook: str | None = None) -> list[dict[str, str]]:
-    return terminals.list_terminals(notebook)
+async def list_terminals(
+    request: Request, terminals: Terminals, notebook: str | None = None, scope: TerminalScope | None = None
+) -> list[dict[str, str | None]]:
+    """Sem filtro lista todos; `?scope=root` só o shell da raiz; `?notebook=` só os do notebook."""
+    if scope == "root" and notebook is not None:
+        raise HTTPException(422, _detail("invalid_scope", "O escopo root não aceita notebook"))
+    return terminals.list_terminals(None if notebook is None else _notebook_key(request, notebook), scope)
 
 
 @router.post("/terminals", status_code=201)
@@ -126,24 +154,36 @@ async def create_terminal(
     request: Request,
     terminals: Terminals,
     x_notisbook_root_generation: Annotated[str | None, Header()] = None,
-) -> dict[str, str]:
+) -> dict[str, str | None]:
     check_root_generation(request, x_notisbook_root_generation)
+    root = request.app.state.store.root
+    if body.scope == "root":
+        # O shell da raiz não tem runtime: não há pacotes a proteger.
+        try:
+            return await terminals.create_root(root, body.rows, body.cols)
+        except _SERVICE_ERRORS as exc:
+            raise _http_error(exc) from exc
+    assert body.notebook is not None and body.kernel_name is not None  # garantido pelo validador do corpo
     _check_notebook(body.notebook)
     # Sem await entre esta recusa e a reserva que `create` faz em seguida: nenhuma troca de pacotes passa no intervalo.
     _refuse_mutating(request, body.kernel_name)
     try:
-        return await terminals.create(body.notebook, body.kernel_name, request.app.state.store.root, body.rows, body.cols)
+        return await terminals.create(_notebook_key(request, body.notebook), body.kernel_name, root, body.rows, body.cols)
     except _SERVICE_ERRORS as exc:
         raise _http_error(exc) from exc
 
 
 @router.post("/terminals/restart")
 async def restart_terminals(body: RestartTerminalsBody, request: Request, terminals: Terminals) -> dict[str, Any]:
-    """Reinicia os terminais do notebook no runtime `kernel_name`; os ids permanecem."""
+    """Reinicia os terminais do notebook no runtime `kernel_name`; os ids permanecem. O shell da raiz não reinicia."""
+    if body.scope == "root":
+        raise HTTPException(422, _detail("invalid_scope", "O shell da raiz não tem runtime para reiniciar"))
+    if body.notebook is None or body.kernel_name is None:
+        raise HTTPException(422, _detail("invalid_notebook", "notebook e kernel_name são obrigatórios"))
     _check_notebook(body.notebook)
     _refuse_mutating(request, body.kernel_name)
     try:
-        restarted, failed = await terminals.restart(body.notebook, body.kernel_name)
+        restarted, failed = await terminals.restart(_notebook_key(request, body.notebook), body.kernel_name)
     except _SERVICE_ERRORS as exc:
         raise _http_error(exc) from exc
     return {"restarted": restarted, "failed": failed}
@@ -158,9 +198,19 @@ async def delete_terminal(terminal_id: str, terminals: Terminals) -> None:
 
 
 @router.delete("/terminals", status_code=204)
-async def delete_notebook_terminals(terminals: Terminals, notebook: Annotated[str, Query(min_length=1)]) -> None:
-    """Encerra todos os terminais do notebook; idempotente (sem terminais também é 204)."""
-    await terminals.delete_notebook(notebook)
+async def delete_notebook_terminals(
+    request: Request,
+    terminals: Terminals,
+    notebook: Annotated[str | None, Query(min_length=1)] = None,
+    scope: TerminalScope | None = None,
+) -> None:
+    """Encerra todos os terminais do notebook (`?notebook=`) ou do shell da raiz (`?scope=root`); idempotente."""
+    if scope == "root" and notebook is None:
+        await terminals.delete_root()
+    elif notebook is not None and scope != "root":
+        await terminals.delete_notebook(_notebook_key(request, notebook))
+    else:
+        raise HTTPException(422, _detail("invalid_scope", "Informe notebook ou scope=root"))
 
 
 @ws_router.websocket("/terminals/{terminal_id}/channel")
