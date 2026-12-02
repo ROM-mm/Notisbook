@@ -589,8 +589,9 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
       newTerminal: async () => {
         if (disposed || get().creating) return;
         // Só ações do usuário chamam `newTerminal` (botões "+", `show` e a espera pelo kernel
-        // armada por uma delas): a sessão criada recebe o teclado ao montar.
-        focusRequested = true;
+        // armada por uma delas): a sessão criada recebe o teclado ao montar. Com o dock escondido
+        // (espera pelo kernel disparada depois de `hide`), o foco fica onde o usuário está digitando.
+        if (get().visible) focusRequested = true;
         const kernelName = currentKernel();
         if (kernelName === null) {
           // Kernel ainda abrindo: cria assim que o seletor tiver um runtime.
