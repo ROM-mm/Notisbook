@@ -119,8 +119,13 @@ interface WorkspaceState {
   leftOpen: boolean;
   /** Lateral direita (Notebooks) aberta; começa aberta. */
   rightOpen: boolean;
-  /** "Browse notebooks…" da Home: mostra o AppShell sem notebook aberto. Só em memória. */
-  browsing: boolean;
+  /**
+   * A Home (tela inicial sem chrome) já foi deixada nesta sessão: vira `true` ao abrir a
+   * primeira aba ou ao usar "Browse notebooks…" e nunca volta a `false` (só em memória;
+   * recarregar a página recomeça pela Home). Com `true`, a rota `/` mostra o AppShell com
+   * o meio vazio. Independe das laterais e do modo foco: nenhum toggle traz a Home de volta.
+   */
+  homeDismissed: boolean;
   /** Modo foco: oculta as duas laterais sem alterar `leftOpen`/`rightOpen`. */
   focusMode: boolean;
   /** Raiz dos notebooks (null até carregar; só carrega depois de `bootstrapAuth()`). */
@@ -141,11 +146,11 @@ interface WorkspaceState {
   setLeftOpen: (open: boolean) => void;
   toggleRight: () => void;
   setRightOpen: (open: boolean) => void;
-  /** Fecha a lateral direita SEM encerrar a navegação (`browsing`); usado ao abrir o painel de info do Catalog/Table. */
+  /** Fecha a lateral direita; usado ao abrir o painel de info do Catalog/Table. */
   hideRight: () => void;
   /** Abre as duas laterais e sai do modo foco (entrada num notebook vinda da Home). */
   showPanels: () => void;
-  /** Abre o AppShell com o painel Notebooks, sem notebook aberto; com `dir`, expande a árvore até ele. */
+  /** Deixa a Home e abre o AppShell com as laterais, sem notebook aberto; com `dir`, expande a árvore até ele. */
   startBrowsing: (dir?: string) => void;
   toggleFocusMode: () => void;
   /** Busca a raiz uma vez; semeia a geração só se ainda desconhecida (não mascara troca feita noutra janela). */
@@ -160,7 +165,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   tabs: [],
   leftOpen: true,
   rightOpen: true,
-  browsing: false,
+  homeDismissed: false,
   focusMode: false,
   root: null,
   samples: null,
@@ -180,7 +185,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     entries.set(path, entry);
     // Reabrir (ou recarregar a página) reencontra os shells vivos deste notebook.
     void terminal.getState().restore();
-    set((s) => ({ tabs: [...s.tabs, path], browsing: false }));
+    set((s) => ({ tabs: [...s.tabs, path], homeDismissed: true }));
     void start(entry);
     return entry;
   },
@@ -223,24 +228,15 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
 
   toggleLeft: () => set((s) => (s.focusMode || !s.leftOpen ? { leftOpen: true, focusMode: false } : { leftOpen: false })),
   setLeftOpen: (open) => set(open ? { leftOpen: true, focusMode: false } : { leftOpen: false }),
-  // Fechar o painel direito por `toggleRight`/`setRightOpen(false)` encerra a navegação (`browsing`).
-  // `hideRight` é a exceção intencional e preserva `browsing`: o painel de info do Catalog ocupa a direita sem encerrar o Browse.
-  toggleRight: () =>
-    set((s) =>
-      s.focusMode || !s.rightOpen
-        ? { rightOpen: true, focusMode: false }
-        : { rightOpen: false, browsing: false },
-    ),
-  setRightOpen: (open) =>
-    set(open ? { rightOpen: true, focusMode: false } : { rightOpen: false, browsing: false }),
+  toggleRight: () => set((s) => (s.focusMode || !s.rightOpen ? { rightOpen: true, focusMode: false } : { rightOpen: false })),
+  setRightOpen: (open) => set(open ? { rightOpen: true, focusMode: false } : { rightOpen: false }),
   hideRight: () => set({ rightOpen: false }),
   showPanels: () => set({ leftOpen: true, rightOpen: true, focusMode: false }),
   startBrowsing: (dir) => {
     if (dir) useNotebookTree.getState().expandTo(dir);
-    set({ browsing: true, leftOpen: true, rightOpen: true, focusMode: false });
+    set({ homeDismissed: true, leftOpen: true, rightOpen: true, focusMode: false });
   },
-  // Ligar o foco encerra o Browse: sem abas, o centro ficaria vazio com as laterais ocultas.
-  toggleFocusMode: () => set((s) => (s.focusMode ? { focusMode: false } : { focusMode: true, browsing: false })),
+  toggleFocusMode: () => set((s) => ({ focusMode: !s.focusMode })),
   loadRoot: async () => {
     if (get().root) return;
     const root = await getNotebooksRoot();

@@ -3,9 +3,9 @@
  * (`AppShell`: header, abas, painel lateral, conteúdo).
  *
  * Conteúdo por rota (`state/router.ts`):
- * - "files"    → sem abas e fora de `browsing`: início limpo (marca, Get started sem runtime,
- *                Examples, ações, Your notebooks), SEM `AppShell`; `/tree/<dir>` idem. Com abas abertas: `AppShell`
- *                com o início no centro. `browsing` sem abas: `AppShell` com painel Notebooks e centro vazio
+ * - "files"    → só na entrada da sessão (`homeDismissed` falso): início limpo (marca, Get started sem
+ *                runtime, Examples, ações, Your notebooks), SEM `AppShell`; `/tree/<dir>` idem. Depois de
+ *                abrir uma aba ou usar Browse, a Home não volta: `AppShell` com as laterais e o meio vazio
  * - "notebook" → aba do notebook (abre se preciso) com components/kernel/NotebookPage
  * - "settings" → components/settings/SettingsPage ("Runtimes")
  * - "appearance" → components/appearance/AppearancePage (fontes; ⌘, abre de qualquer tela)
@@ -121,9 +121,7 @@ function useKernelspecs(): { specs: Loaded<Kernelspec>; specsFailed: boolean } {
   return { specs, specsFailed };
 }
 
-/** `embedded`: dentro do `<main>` do AppShell (evita `<main>` aninhado). */
-function Home({ dir, embedded = false }: { dir: string; embedded?: boolean }) {
-  const Root = embedded ? "div" : "main";
+function Home({ dir }: { dir: string }) {
   const recent = useRecent((s) => s.paths);
   const recentRoot = useRecent((s) => s.root);
   const samplePaths = useRecent((s) => s.samplePaths);
@@ -153,7 +151,7 @@ function Home({ dir, embedded = false }: { dir: string; embedded?: boolean }) {
   };
 
   return (
-    <Root className={shellStyles.home}>
+    <main className={shellStyles.home}>
       <div className={shellStyles.homeBrand}>
         <HomeBrandMark size={112} />
         <div className={shellStyles.homeBrandText}>
@@ -297,14 +295,14 @@ function Home({ dir, embedded = false }: { dir: string; embedded?: boolean }) {
         Browse notebooks…
       </button>
       {error ? <p role="alert">{error}</p> : null}
-    </Root>
+    </main>
   );
 }
 
 function Workspace({ route }: { route: Route }) {
   const ensureTab = useWorkspace((s) => s.ensureTab);
   const tabs = useWorkspace((s) => s.tabs);
-  const browsing = useWorkspace((s) => s.browsing);
+  const homeDismissed = useWorkspace((s) => s.homeDismissed);
 
   // A rota define a aba ativa (abre a aba se preciso).
   useEffect(() => {
@@ -317,13 +315,8 @@ function Workspace({ route }: { route: Route }) {
     if (initial.view === "files" && initial.dir) useNotebookTree.getState().expandTo(initial.dir);
   }, []);
 
-  // `browsing` só vale na rota `files`; ao sair dela, não pode ficar preso.
-  useEffect(() => {
-    if (route.view !== "files" && browsing) useWorkspace.setState({ browsing: false });
-  }, [route.view, browsing]);
-
-  // Início limpo (sem AppShell) só sem abas e fora da navegação.
-  if (route.view === "files" && tabs.length === 0 && !browsing) return <Home dir={route.dir} />;
+  // Home (sem AppShell) só na entrada da sessão; depois, `/` é o AppShell com o meio vazio.
+  if (route.view === "files" && !homeDismissed) return <Home dir={route.dir} />;
 
   const entry = route.view === "notebook" && tabs.includes(route.path) ? (getEntry(route.path) ?? null) : null;
 
@@ -333,7 +326,7 @@ function Workspace({ route }: { route: Route }) {
   } else if (route.view === "appearance") {
     content = <AppearancePage />;
   } else if (route.view === "files") {
-    content = tabs.length > 0 ? <Home dir={route.dir} embedded /> : null;
+    content = null;
   } else {
     content = entry ? (
       <Suspense fallback={<Placeholder title="Notisbook">Opening editor…</Placeholder>}>
