@@ -3,7 +3,6 @@
  *
  * Carregada só por `import()` dinâmico (`lazy` em App.tsx): o CodeMirror e as linguagens
  * YAML/JSON entram num chunk próprio, baixado ao abrir o primeiro documento.
- *
  * - Lê e escreve só pelo store do documento (`entry.document`, state/document.ts).
  * - Barra com "Save" (grava por cima; desabilitado em só leitura, salvando ou sem alteração) e
  *   "Cancel" (fecha a aba por `closeTab`, que já pede confirmação com alteração pendente).
