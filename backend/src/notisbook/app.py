@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 
-from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sessions, spark, system, terminal_sdp, terminals as terminals_api, text_files
+from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sdp as sdp_api, sessions, spark, system, terminal_sdp, terminals as terminals_api, text_files
 from .config import Settings
 from .integrations.service import IntegrationsService
 from .jobs import JobRegistry
@@ -133,6 +133,7 @@ def create_app(
     app.include_router(jobs.router)
     app.include_router(jobs.ws_router)
     app.include_router(notislake_api.router)
+    app.include_router(sdp_api.router)
     app.include_router(lifecycle.router)
     mount_frontend(app, settings.frontend_dist)
 
