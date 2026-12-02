@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 
-from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sessions, spark, system
+from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sessions, spark, system, terminals as terminals_api
 from .config import Settings
 from .integrations.service import IntegrationsService
 from .jobs import JobRegistry
@@ -22,6 +22,7 @@ from .runtimes.duckdb.installer import DuckDBInstaller
 from .spark.catalog import CatalogService
 from .spark.installer import SparkInstaller
 from .static import mount_frontend
+from .terminals.service import TerminalService
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     kernels: KernelService = app.state.kernels
+    terminals: TerminalService = app.state.terminals
     kernels.cleanup_orphans()
     await asyncio.to_thread(kernels.reconcile_kernelspecs)
     kernels.start_docker_sweep()
@@ -43,6 +45,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        # Antes de parar os runtimes Docker: o terminal Glue mata a sessão dentro do container.
+        try:
+            await terminals.shutdown_all()
+        except Exception as exc:  # noqa: BLE001 - o resto do shutdown não pode depender dos terminais
+            logger.warning("terminal shutdown failed (%s)", type(exc).__name__)
         await installer.shutdown()
         await duckdb_installer.shutdown()
         await docker.shutdown()
@@ -96,6 +103,8 @@ def create_app(
     )
     app.state.integrations = IntegrationsService(settings.home, resolver)
     kernels.bind_docker(app.state.docker)
+    app.state.terminals = TerminalService(kernels, resolver)
+    kernels.bind_terminals(app.state.terminals)
     kernels.bind_notislake(notislake)
     app.include_router(system.router)
     app.include_router(appearance.router)
@@ -111,6 +120,8 @@ def create_app(
     app.include_router(iceberg_rest.router)
     app.add_exception_handler(iceberg_rest.IcebergError, iceberg_rest.handle_error)
     app.include_router(sessions.ws_router)
+    app.include_router(terminals_api.router)
+    app.include_router(terminals_api.ws_router)
     app.include_router(spark.router)
     app.include_router(docker.router)
     app.include_router(duckdb_runtime.router)

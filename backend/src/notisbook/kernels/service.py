@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from urllib.parse import urlsplit
 
 from jupyter_client.asynchronous.client import AsyncKernelClient
@@ -104,6 +104,9 @@ from .sql_cell import (
     build_ensure_code,
 )
 from .sql_cell import build_code as build_sql_code
+
+if TYPE_CHECKING:
+    from ..terminals.service import TerminalService
 
 log = logging.getLogger(__name__)
 
@@ -748,6 +751,7 @@ class KernelService:
         self._reservations = 0
         self._docker: DockerRuntimes | None = None
         self._notislake: NotislakeSupervisor | None = None
+        self._terminals: TerminalService | None = None
         self._sweep_task: asyncio.Task[None] | None = None
         self.runtime_tokens = RuntimeTokens()
         self._port = port
@@ -903,6 +907,10 @@ class KernelService:
         """Liga o serviço dos runtimes Docker (criado depois deste, pois recebe `has_session`)."""
         self._docker = docker
         docker.bind_port(self._port)
+
+    def bind_terminals(self, terminals: "TerminalService") -> None:
+        """Liga o serviço de terminais: terminal aberto conta como sessão nas travas `has_session`/`has_any_session`."""
+        self._terminals = terminals
 
     def bind_notislake(self, notislake: NotislakeSupervisor | None) -> None:
         """Liga o supervisor do storage; sem ele (testes, uso embutido) `create` não consulta o estado."""
@@ -1458,7 +1466,7 @@ class KernelService:
 
     def has_any_session(self) -> bool:
         """True when any session is active or still starting."""
-        return bool(self._sessions or self._starting)
+        return bool(self._sessions or self._starting) or (self._terminals is not None and self._terminals.has_any())
 
     def has_busy_session(self) -> bool:
         """True quando algum kernel executa uma célula ou tem uma já enviada e ainda sem resposta."""
@@ -1513,8 +1521,10 @@ class KernelService:
 
     def has_session(self, kernel_name: str) -> bool:
         """True when a session of this kernel is active or still starting."""
-        return kernel_name in self._starting.values() or any(
-            s.kernel_name == kernel_name for s in self._sessions.values()
+        return (
+            kernel_name in self._starting.values()
+            or any(s.kernel_name == kernel_name for s in self._sessions.values())
+            or (self._terminals is not None and self._terminals.has_session(kernel_name))
         )
 
     def get(self, session_id: str) -> KernelSession:
