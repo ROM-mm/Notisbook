@@ -19,7 +19,8 @@
  *   quando muda, `POST /api/terminals/restart` relança as sessões no env novo
  *   (mesmos ids; o canal recebe `restarted` e o terminal é limpo).
  * - `dispose()` (fechar a aba): fecha sockets e descarta os xterm; o DELETE das
- *   sessões no backend fica com o workspace (`deleteNotebookTerminals`, keepalive).
+ *   sessões no backend fica com o workspace (`deleteTerminal` por id, keepalive,
+ *   só as sessões não `replaced`: as em uso em outra janela continuam).
  * - O `pagehide` da página NÃO encerra terminais: o socket cai, o backend
  *   desanexa o viewer e a sessão sobrevive (TTL de 30 min sem viewer).
  */

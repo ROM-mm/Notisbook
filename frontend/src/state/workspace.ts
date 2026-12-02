@@ -8,7 +8,8 @@
  * (`/notebooks/<path>`); abrir uma rota de notebook cria a aba se preciso.
  * Trocar de aba preserva tudo (células, saídas, rodapés, sessão, scroll);
  * fechar a aba encerra a sessão do kernel (`DELETE /api/sessions/{id}`) e os
- * terminais do notebook (`DELETE /api/terminals?notebook=`). Cada aba tem também
+ * terminais desta janela (`DELETE /api/terminals/{id}`; os `replaced`, em uso em
+ * outra janela, continuam). Cada aba tem também
  * seu store de terminais (`createTerminalStore`), restaurado do backend ao abrir;
  * recarregar a página não encerra terminais (o `pagehide` só fecha kernels).
  */
@@ -16,7 +17,7 @@ import { create } from "zustand";
 import { createEntry, listDir } from "../api/contents";
 import { getRootGeneration, setRootGeneration } from "../api/http";
 import { listKernelspecs } from "../api/kernels";
-import { deleteNotebookTerminals } from "../api/terminals";
+import { deleteTerminal } from "../api/terminals";
 import { getNotebooksRoot, type NotebooksRoot } from "../api/notebooksRoot";
 import { listSamples } from "../api/samples";
 import type { Sample } from "../api/types";
@@ -208,9 +209,14 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     }
     entries.delete(path);
     entry.kernel.getState().close();
+    // Só as sessões desta janela: as `replaced` estão em uso em outra janela e continuam.
+    const own = entry.terminal
+      .getState()
+      .sessions.filter((t) => t.status !== "replaced")
+      .map((t) => t.id);
     entry.terminal.getState().dispose();
-    // keepalive: o DELETE sobrevive mesmo se a página navegar logo em seguida.
-    void deleteNotebookTerminals(path, { keepalive: true }).catch(() => undefined);
+    // keepalive: o DELETE sobrevive mesmo se a página navegar logo em seguida; 404 (já encerrada) é ignorado.
+    for (const id of own) void deleteTerminal(id, { keepalive: true }).catch(() => undefined);
     set({ tabs: rest });
     return true;
   },
