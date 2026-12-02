@@ -95,8 +95,7 @@ def parse_jsonl(data: bytes, key_field: str | None = None) -> list[str]:
     Um objeto JSON por linha, UTF-8, até 512 KiB por registro e 100 000 registros; linhas em branco são
     ignoradas. `ProduceInputError` cita o número da linha do primeiro problema.
     """
-    if data.startswith(_BOM):
-        data = data[len(_BOM):]
+    data = data.removeprefix(_BOM)
     lines: list[str] = []
     for number, raw in enumerate(data.split(b"\n"), start=1):
         raw = raw.removesuffix(b"\r")
