@@ -93,10 +93,6 @@ function describeDelete(entry: ContentEntry): PendingDelete {
   return { entry, tabs, dirty, running };
 }
 
-function plural(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`;
-}
-
 /** Lista de nomes para o texto do diálogo ("a.sql", "a.sql and b.py", "a.sql, b.py and c.yaml"). */
 function NameList({ paths }: { paths: string[] }) {
   return (
@@ -263,7 +259,8 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     return () => window.removeEventListener("keydown", onKey);
   }, [hasSelection, draft]);
 
-  // Feedback só existe no corpo, desmontado quando recolhido: expande antes de exibi-lo.
+  // Avisos e erros só existem no corpo, desmontado quando recolhido: expande antes de exibi-los.
+  // Sucesso não gera mensagem (o resultado aparece na árvore); só limpa o aviso anterior.
   function showNotice(message: string) {
     setNotice(message);
     onExpand();
@@ -289,8 +286,8 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     if (entry === "folder") {
       await createEntry(path, "directory");
       setDraft(null);
+      setNotice(null);
       await tree.reload(dir);
-      showNotice(`Folder “${name}” created.`);
       return;
     }
     const kind = newFileKind(name);
@@ -298,9 +295,9 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     if (kind === "notebook") await createEntry(path, "notebook");
     else await createTextFile(path);
     setDraft(null);
+    setNotice(null);
     await tree.reload(dir);
     tree.select({ path, type: kind === "notebook" ? "notebook" : "file" });
-    showNotice(`“${name}” created.`);
     if (kind === "notebook") openNotebook(path);
     else openDocument(path);
   }
@@ -347,7 +344,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
       setDraft(null);
       const tree = useNotebookTree.getState();
       tree.reset();
-      showNotice(`Notebooks folder set to “${next.name}”.`);
+      setNotice(null);
       await tree.reload("");
     } catch (err) {
       showNotice(errorMessage(err));
@@ -384,7 +381,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     const tree = useNotebookTree.getState();
     tree.forget(entry.path);
     setDraft(null);
-    showNotice(`“${entry.name}” renamed to “${name}”.`);
+    setNotice(null);
     await tree.reload(parent);
     tree.select({ path: target, type: entry.type });
   }
@@ -450,8 +447,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     tree.forget(entry.path);
     setDeleting(null);
     setDeleteBusy(false);
-    const closed = tabs.length > 0 ? ` Closed ${plural(tabs.length, "tab", "tabs")}.` : "";
-    showNotice(`“${entry.name}” deleted.${closed}`);
+    setNotice(null);
     await tree.reload(dirname(entry.path));
   }
 
