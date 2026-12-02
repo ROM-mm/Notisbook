@@ -207,7 +207,7 @@ export function FileTree({ root }: { root: string }) {
   function requestRemove(entry: FsEntry) {
     if (hasOpenNotebookUnder(entry.path)) {
       setFeedback({
-        text: `Close the notebook tabs inside “${entry.name}” before deleting it.`,
+        text: `Close the tabs inside “${entry.name}” before deleting it.`,
         error: true,
       });
       return;
