@@ -2,21 +2,34 @@
  * Barra superior única do shell: marca N + "notisbook" (botão que alterna os menus),
  * menus File/Edit/View/Run/Help/About revelados no hover/foco da marca ou do próprio
  * menu, por clique/Enter/Espaço na marca ou com um menu aberto; Esc ou clique fora
- * fecham. Logo depois da marca, à esquerda: notebooks abertos lado a lado
- * (quadradinho verde no ativo = rota, cinza nos demais; não salvo em itálico; × no
- * hover, clique do meio fecha; "+" no fim) — a menubar revelada pela marca se
- * sobrepõe a essa lista enquanto visível. No canto direito: estado de salvamento,
+ * fecham. Logo depois da marca, à esquerda: abas abertas (notebooks e documentos de
+ * texto) lado a lado (quadradinho verde no ativo = rota, cinza nos demais; não salvo em
+ * itálico; × no hover, clique do meio fecha, com confirmação se houver alteração; "+" no
+ * fim cria notebook) — a menubar revelada pela marca se sobrepõe a essa lista enquanto
+ * visível. No canto direito: estado de salvamento (do notebook ou do documento ativo),
  * controles do kernel do notebook ativo (seletor com estado, ▶, ■, ↻, ⋮) e os
  * toggles das laterais esquerda (⌘B) e direita (⌥⌘B), do dock de terminal (⌃`) e do
  * modo foco (⌘.).
+ *
+ * `entry` (do `AppShell`): notebook da aba ativa ou, numa aba de documento, o último
+ * notebook ativo — este último só alimenta o toggle de terminal; kernel, Save e menus
+ * olham a rota e o ignoram.
  */
 import { type FocusEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { basename } from "../../lib/paths";
 import { NotebookProvider, useNotebook } from "../../state/notebookContext";
-import { activeNotebookPath, openNotebook, useRouter } from "../../state/router";
+import { activeDocumentPath, activeTabPath, useRouter } from "../../state/router";
 import { selectHasLiveSessions, useTerminal } from "../../state/terminal";
-import { getEntry, type NotebookEntry, useWorkspace } from "../../state/workspace";
+import {
+  type DocumentEntry,
+  getDocumentEntry,
+  getTab,
+  type NotebookEntry,
+  openTab,
+  type TabKind,
+  useWorkspace,
+} from "../../state/workspace";
 import { KernelToolbar } from "../kernel/KernelToolbar";
 import { toggleTerminalPanel } from "../terminal/TerminalDock";
 import dockStyles from "../terminal/TerminalDock.module.css";
@@ -32,6 +45,22 @@ function SaveState() {
   if (!ready) return null;
   if (!saving && !saveError && dirty) return null;
   const text = saving ? "Saving…" : saveError ? "Save failed" : "Saved";
+  return (
+    <span className={saveError ? `${styles.saveText} ${styles.saveError}` : styles.saveText} title={saveError ?? undefined} data-testid="save-state">
+      {text}
+    </span>
+  );
+}
+
+function DocumentSaveState({ entry }: { entry: DocumentEntry }) {
+  const status = useStore(entry.document, (s) => s.status);
+  const saving = useStore(entry.document, (s) => s.saving);
+  const saveError = useStore(entry.document, (s) => s.saveError);
+  const dirty = useStore(entry.document, (s) => s.dirty);
+  const readonly = useStore(entry.document, (s) => s.readonly);
+  if (status !== "ready") return null;
+  if (!saving && !saveError && dirty) return null;
+  const text = saving ? "Saving…" : saveError ? "Save failed" : readonly ? "Read-only" : "Saved";
   return (
     <span className={saveError ? `${styles.saveText} ${styles.saveError}` : styles.saveText} title={saveError ?? undefined} data-testid="save-state">
       {text}
@@ -59,8 +88,9 @@ function PanelToggle({ side }: { side: "left" | "right" }) {
 }
 
 /**
- * Toggle `>_` do dock de terminal (painel inferior) do notebook ativo. Ligado com o
- * dock visível; desligado com sessão viva, mostra um ponto verde. Sem aba ativa fica
+ * Toggle `>_` do dock de terminal (painel inferior) do notebook ativo — numa aba de
+ * documento, do último notebook ativo. Ligado com o dock visível; desligado com sessão
+ * viva, mostra um ponto verde. Sem notebook (nenhum aberto, ou fora de aba) fica
  * desabilitado (o terminal é por notebook).
  */
 function TerminalToggle({ entry }: { entry: NotebookEntry | null }) {
@@ -110,14 +140,27 @@ function FocusToggle() {
   );
 }
 
-function OpenNotebook({ path, active }: { path: string; active: boolean }) {
-  const entry = getEntry(path);
+function OpenTab({ path, active }: { path: string; active: boolean }) {
+  const entry = getTab(path);
   if (!entry) return null;
-  return <OpenNotebookInner path={path} active={active} entry={entry} />;
+  return entry.kind === "notebook" ? (
+    <NotebookTab path={path} active={active} entry={entry} />
+  ) : (
+    <DocumentTab path={path} active={active} entry={entry} />
+  );
 }
 
-function OpenNotebookInner({ path, active, entry }: { path: string; active: boolean; entry: NotebookEntry }) {
+function NotebookTab({ path, active, entry }: { path: string; active: boolean; entry: NotebookEntry }) {
   const dirty = useStore(entry.notebook, (s) => s.dirty);
+  return <TabItem path={path} kind="notebook" active={active} dirty={dirty} />;
+}
+
+function DocumentTab({ path, active, entry }: { path: string; active: boolean; entry: DocumentEntry }) {
+  const dirty = useStore(entry.document, (s) => s.dirty);
+  return <TabItem path={path} kind="document" active={active} dirty={dirty} />;
+}
+
+function TabItem({ path, kind, active, dirty }: { path: string; kind: TabKind; active: boolean; dirty: boolean }) {
   const closeTab = useWorkspace((s) => s.closeTab);
   const name = basename(path);
   return (
@@ -126,6 +169,7 @@ function OpenNotebookInner({ path, active, entry }: { path: string; active: bool
       data-active={active || undefined}
       data-dirty={dirty || undefined}
       data-testid="notebook-tab"
+      data-kind={kind}
       data-path={path}
       title={dirty ? `${path} · Unsaved changes` : path}
     >
@@ -134,7 +178,7 @@ function OpenNotebookInner({ path, active, entry }: { path: string; active: bool
         role="tab"
         aria-selected={active}
         className={styles.nbMain}
-        onClick={() => openNotebook(path)}
+        onClick={() => openTab(path)}
         onAuxClick={(e) => e.button === 1 && closeTab(path)}
       >
         <span className={styles.nbMark} aria-hidden="true" />
@@ -155,16 +199,16 @@ function OpenNotebookInner({ path, active, entry }: { path: string; active: bool
   );
 }
 
-/** Notebooks abertos à esquerda da barra, logo após a marca; o "+" cria um notebook. */
-function OpenNotebooks({ entry }: { entry: NotebookEntry | null }) {
+/** Abas abertas (notebooks e documentos) à esquerda da barra, logo após a marca; o "+" cria um notebook. */
+function OpenTabs({ entry }: { entry: NotebookEntry | null }) {
   const tabs = useWorkspace((s) => s.tabs);
-  const active = useRouter((s) => activeNotebookPath(s.route));
+  const active = useRouter((s) => activeTabPath(s.route));
   if (tabs.length === 0) return null;
   return (
     <div className={styles.nbBar}>
-      <div className={styles.nbList} role="tablist" aria-label="Open notebooks">
+      <div className={styles.nbList} role="tablist" aria-label="Open tabs">
         {tabs.map((p) => (
-          <OpenNotebook key={p} path={p} active={p === active} />
+          <OpenTab key={p} path={p} active={p === active} />
         ))}
       </div>
       <button
@@ -189,7 +233,7 @@ function OpenNotebooks({ entry }: { entry: NotebookEntry | null }) {
  */
 type BrandMenuState = "auto" | "open" | "closed";
 
-function BrandMenu({ entry }: { entry: NotebookEntry | null }) {
+function BrandMenu({ entry, doc }: { entry: NotebookEntry | null; doc: DocumentEntry | null }) {
   const [state, setState] = useState<BrandMenuState>("auto");
   const areaRef = useRef<HTMLDivElement>(null);
   const brandRef = useRef<HTMLButtonElement>(null);
@@ -240,23 +284,30 @@ function BrandMenu({ entry }: { entry: NotebookEntry | null }) {
         <HomeBrandMark size={18} />
         <span className={styles.wordmark}>notisbook</span>
       </button>
-      <MenuBar entry={entry} id={menubarId} />
+      <MenuBar entry={entry} doc={doc} id={menubarId} />
     </div>
   );
 }
 
 export function Banner({ entry }: { entry: NotebookEntry | null }) {
+  const docPath = useRouter((s) => activeDocumentPath(s.route));
+  // Re-render quando a aba do documento é criada/fechada (o mapa de entradas não é reativo).
+  useWorkspace((s) => s.tabs);
+  const doc = docPath ? (getDocumentEntry(docPath) ?? null) : null;
+  // Na aba de documento, `entry` é só o dono do terminal: kernel, Save e menus não o usam.
+  const notebook = docPath ? null : entry;
   return (
     <header className={styles.banner} aria-label="Notisbook">
-      <BrandMenu entry={entry} />
-      <OpenNotebooks entry={entry} />
+      <BrandMenu entry={notebook} doc={doc} />
+      <OpenTabs entry={notebook} />
       <div className={styles.actions}>
-        {entry ? (
-          <NotebookProvider entry={entry}>
+        {notebook ? (
+          <NotebookProvider entry={notebook}>
             <SaveState />
             <KernelToolbar />
           </NotebookProvider>
         ) : null}
+        {doc ? <DocumentSaveState key={doc.path} entry={doc} /> : null}
         <span className={styles.toggles}>
           <PanelToggle side="left" />
           <PanelToggle side="right" />

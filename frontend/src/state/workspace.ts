@@ -1,17 +1,20 @@
 /**
- * Workspace: notebooks abertos em abas, laterais e diálogos.
+ * Workspace: abas abertas (notebooks e documentos de texto), laterais e diálogos.
  *
- * Modelo multi-notebook: cada aba é um `NotebookEntry` com seu próprio store
- * de notebook (`createNotebookStore`) e sua própria sessão de kernel
- * (`createKernelStore`). As entradas vivem num mapa path → entry fora do
- * estado reativo; `tabs` (ordem das abas) é reativo. A aba ATIVA é a da rota
- * (`/notebooks/<path>`); abrir uma rota de notebook cria a aba se preciso.
- * Trocar de aba preserva tudo (células, saídas, rodapés, sessão, scroll);
- * fechar a aba encerra a sessão do kernel (`DELETE /api/sessions/{id}`) e os
- * terminais desta janela (`DELETE /api/terminals/{id}`; os `replaced`, em uso em
- * outra janela, continuam). Cada aba tem também
- * seu store de terminais (`createTerminalStore`), restaurado do backend ao abrir;
- * recarregar a página não encerra terminais (o `pagehide` só fecha kernels).
+ * Cada aba é um `TabEntry`, união por `kind` com chave = path:
+ * - `NotebookEntry` (`kind: "notebook"`): store do notebook (`createNotebookStore`), sessão de
+ *   kernel (`createKernelStore`) e store de terminais (`createTerminalStore`, restaurado do
+ *   backend ao abrir). Fechar encerra a sessão do kernel (`DELETE /api/sessions/{id}`) e os
+ *   terminais desta janela (`DELETE /api/terminals/{id}`; os `replaced`, em uso em outra
+ *   janela, continuam); recarregar a página não encerra terminais (o `pagehide` só fecha kernels).
+ * - `DocumentEntry` (`kind: "document"`): só o store do documento (`createDocumentStore`);
+ *   abrir NÃO cria sessão de kernel nem terminal. Em aba de documento o dock de terminal é o do
+ *   último notebook ativo (`lastNotebook`).
+ * As entradas vivem num mapa path → entry fora do estado reativo; `tabs` (ordem das abas,
+ * por path) é reativo. A aba ATIVA é a da rota (`/notebooks/<path>` ou `/edit/<path>`); abrir
+ * a rota cria a aba se preciso. Trocar de aba preserva tudo (células, saídas, sessão, scroll,
+ * edição do documento). Fechar, trocar a raiz e sair da página com alteração não salva pedem
+ * confirmação, para os dois tipos.
  */
 import { create } from "zustand";
 import { createEntry, listDir } from "../api/contents";
@@ -22,14 +25,16 @@ import { getNotebooksRoot, type NotebooksRoot } from "../api/notebooksRoot";
 import { listSamples } from "../api/samples";
 import type { Sample } from "../api/types";
 import { joinPath, NOTEBOOK_EXT, uniqueName } from "../lib/paths";
+import { createDocumentStore, type DocumentStore } from "./document";
 import { createKernelStore, type KernelStore } from "./kernel";
 import { createNotebookStore, type NotebookStore } from "./notebook";
 import { useNotebookTree } from "./notebookTree";
 import { useRecent } from "./recent";
-import { openHome, openNotebook, useRouter } from "./router";
+import { activeTabPath, openDocument, openHome, openNotebook, useRouter } from "./router";
 import { createTerminalStore, type TerminalStore } from "./terminal";
 
 export interface NotebookEntry {
+  kind: "notebook";
   path: string;
   notebook: NotebookStore;
   kernel: KernelStore;
@@ -39,15 +44,58 @@ export interface NotebookEntry {
   view: { scrollTop: number };
 }
 
+/** Aba de documento de texto: sem kernel e sem terminal próprios. */
+export interface DocumentEntry {
+  kind: "document";
+  path: string;
+  document: DocumentStore;
+  /** Estado de view não reativo preservado entre trocas de aba. */
+  view: { scrollTop: number };
+}
+
+export type TabEntry = NotebookEntry | DocumentEntry;
+export type TabKind = TabEntry["kind"];
+
 export const UNSAVED_MESSAGE = "This notebook has unsaved changes. Close anyway?";
+export const UNSAVED_DOCUMENT_MESSAGE = "This file has unsaved changes. Close anyway?";
 
-const entries = new Map<string, NotebookEntry>();
+const entries = new Map<string, TabEntry>();
 
+/**
+ * Notebooks abertos, do ativado mais recentemente ao mais antigo; a cabeça é o
+ * `lastNotebook` (terminal exibido nas abas de documento).
+ */
+const notebookMru: string[] = [];
+
+/** Aba de notebook em `path` (abas de documento ficam de fora). */
 export function getEntry(path: string): NotebookEntry | undefined {
+  const entry = entries.get(path);
+  return entry?.kind === "notebook" ? entry : undefined;
+}
+
+/** Aba de documento em `path` (abas de notebook ficam de fora). */
+export function getDocumentEntry(path: string): DocumentEntry | undefined {
+  const entry = entries.get(path);
+  return entry?.kind === "document" ? entry : undefined;
+}
+
+/** Aba em `path`, de qualquer tipo. */
+export function getTab(path: string): TabEntry | undefined {
   return entries.get(path);
 }
 
-/** Algum dos `paths` (ou um notebook sob um diretório em `paths`) está aberto? */
+/** A aba tem alteração não salva (notebook ou documento)? */
+export function isTabDirty(entry: TabEntry): boolean {
+  return entry.kind === "notebook" ? entry.notebook.getState().dirty : entry.document.getState().dirty;
+}
+
+/** Navega para a aba aberta em `path` pela rota do seu tipo (notebook por padrão). */
+export function openTab(path: string, opts?: { replace?: boolean }): void {
+  if (entries.get(path)?.kind === "document") openDocument(path, opts);
+  else openNotebook(path, opts);
+}
+
+/** Algum arquivo aberto em aba (notebook ou documento) é `path` ou está sob o diretório `path`? */
 export function isOpenUnder(path: string): boolean {
   for (const p of entries.keys()) if (p === path || p.startsWith(`${path}/`)) return true;
   return false;
@@ -59,7 +107,7 @@ export function isOpenUnder(path: string): boolean {
  */
 export async function refreshKernelspecs(): Promise<void> {
   const specs = await listKernelspecs();
-  for (const entry of entries.values()) entry.kernel.setState({ kernelspecs: specs });
+  for (const entry of entries.values()) if (entry.kind === "notebook") entry.kernel.setState({ kernelspecs: specs });
 }
 
 /**
@@ -112,9 +160,22 @@ async function start(entry: NotebookEntry): Promise<void> {
   void entry.kernel.getState().open();
 }
 
+/** Põe o notebook `path` na cabeça do MRU (ativado agora). */
+function touchNotebookMru(path: string): void {
+  const i = notebookMru.indexOf(path);
+  if (i === 0) return;
+  if (i > 0) notebookMru.splice(i, 1);
+  notebookMru.unshift(path);
+}
+
 interface WorkspaceState {
-  /** Paths dos notebooks abertos, na ordem das abas. */
+  /** Paths das abas abertas (notebooks e documentos), na ordem das abas. */
   tabs: string[];
+  /**
+   * Último notebook ativo ainda aberto (ou null). Nas abas de documento, o dock e o
+   * toggle de terminal usam o terminal dele; sem notebook aberto, o toggle fica desabilitado.
+   */
+  lastNotebook: string | null;
   /** Lateral esquerda (Catalog, Notislake) aberta; começa aberta. */
   leftOpen: boolean;
   /** Lateral direita (Notebooks) aberta; começa aberta. */
@@ -135,9 +196,18 @@ interface WorkspaceState {
   shortcutsOpen: boolean;
   aboutOpen: boolean;
 
-  /** Garante a aba (cria stores, carrega, abre o kernel). Não navega. */
-  ensureTab: (path: string) => NotebookEntry;
-  /** Recarrega do disco e reabre a sessão. */
+  /**
+   * Garante a aba de notebook (cria stores, carrega, abre o kernel) e a marca como último
+   * notebook ativo; chamado quando a rota ativa o notebook. Não navega. `null` se `path`
+   * já está aberto como documento.
+   */
+  ensureTab: (path: string) => NotebookEntry | null;
+  /**
+   * Garante a aba de documento (cria o store e carrega o texto). Não abre kernel nem
+   * terminal e não navega. `null` se `path` já está aberto como notebook.
+   */
+  ensureDocumentTab: (path: string) => DocumentEntry | null;
+  /** Recarrega do disco (notebook: reabre a sessão; documento: descarta a edição). */
   reload: (path: string) => void;
   /** Fecha a aba (pede confirmação se houver alterações). Devolve `false` se cancelado. */
   closeTab: (path: string) => boolean;
@@ -163,6 +233,7 @@ interface WorkspaceState {
 
 export const useWorkspace = create<WorkspaceState>((set, get) => ({
   tabs: [],
+  lastNotebook: null,
   leftOpen: true,
   rightOpen: true,
   homeDismissed: false,
@@ -175,24 +246,44 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   ensureTab: (path) => {
     const existing = entries.get(path);
     if (existing) {
+      if (existing.kind !== "notebook") return null;
       if (existing.notebook.getState().status === "ready") useRecent.getState().touch(path);
+      touchNotebookMru(path);
+      if (get().lastNotebook !== path) set({ lastNotebook: path });
       return existing;
     }
     const notebook = createNotebookStore(path);
     const kernel = createKernelStore(notebook);
     const terminal = createTerminalStore(path, kernel);
-    const entry: NotebookEntry = { path, notebook, kernel, terminal, view: { scrollTop: 0 } };
+    const entry: NotebookEntry = { kind: "notebook", path, notebook, kernel, terminal, view: { scrollTop: 0 } };
     entries.set(path, entry);
+    touchNotebookMru(path);
     // Reabrir (ou recarregar a página) reencontra os shells vivos deste notebook.
     void terminal.getState().restore();
-    set((s) => ({ tabs: [...s.tabs, path], homeDismissed: true }));
+    set((s) => ({ tabs: [...s.tabs, path], homeDismissed: true, lastNotebook: path }));
     void start(entry);
+    return entry;
+  },
+
+  ensureDocumentTab: (path) => {
+    const existing = entries.get(path);
+    if (existing) return existing.kind === "document" ? existing : null;
+    const entry: DocumentEntry = { kind: "document", path, document: createDocumentStore(path), view: { scrollTop: 0 } };
+    entries.set(path, entry);
+    set((s) => ({ tabs: [...s.tabs, path], homeDismissed: true }));
+    // Erro de carregamento (inclusive 404) fica na própria aba, para o usuário ver o motivo.
+    void entry.document.getState().load();
     return entry;
   },
 
   reload: (path) => {
     const entry = entries.get(path);
     if (!entry) return;
+    if (entry.kind === "document") {
+      entry.view.scrollTop = 0;
+      void entry.document.getState().load();
+      return;
+    }
     entry.kernel.getState().close();
     entry.view.scrollTop = 0;
     void start(entry);
@@ -201,18 +292,24 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   closeTab: (path) => {
     const entry = entries.get(path);
     if (!entry) return true;
-    if (entry.notebook.getState().dirty && !window.confirm(UNSAVED_MESSAGE)) return false;
+    const message = entry.kind === "notebook" ? UNSAVED_MESSAGE : UNSAVED_DOCUMENT_MESSAGE;
+    if (isTabDirty(entry) && !window.confirm(message)) return false;
     const { tabs } = get();
     const i = tabs.indexOf(path);
     const rest = tabs.filter((p) => p !== path);
-    // Fechando a aba ativa: ativa a vizinha (ou volta ao início).
-    const { route } = useRouter.getState();
-    if (route.view === "notebook" && route.path === path) {
+    // Fechando a aba ativa: ativa a vizinha (ou o meio vazio, sem Home: ela é só da entrada).
+    if (activeTabPath(useRouter.getState().route) === path) {
       const next = rest[Math.min(i, rest.length - 1)];
-      if (next) openNotebook(next, { replace: true });
+      if (next) openTab(next, { replace: true });
       else openHome({ replace: true });
     }
     entries.delete(path);
+    if (entry.kind === "document") {
+      set({ tabs: rest });
+      return true;
+    }
+    const mru = notebookMru.indexOf(path);
+    if (mru >= 0) notebookMru.splice(mru, 1);
     entry.kernel.getState().close();
     // Só as sessões desta janela: as `replaced` estão em uso em outra janela e continuam.
     const own = entry.terminal
@@ -222,7 +319,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     entry.terminal.getState().dispose();
     // keepalive: o DELETE sobrevive mesmo se a página navegar logo em seguida; 404 (já encerrada) é ignorado.
     for (const id of own) void deleteTerminal(id, { keepalive: true }).catch(() => undefined);
-    set({ tabs: rest });
+    set({ tabs: rest, lastNotebook: notebookMru[0] ?? null });
     return true;
   },
 
@@ -255,12 +352,16 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
 }));
 
 /**
- * Fecha todas as abas (kernels incluídos), as com alterações primeiro; cada uma pede
- * confirmação via `closeTab`. Devolve `false` se o usuário cancelar (abas restantes ficam abertas).
+ * Fecha todas as abas (notebooks com seus kernels e documentos), as com alterações primeiro;
+ * cada uma pede confirmação via `closeTab`. Devolve `false` se o usuário cancelar (abas
+ * restantes ficam abertas). Usado ao trocar a raiz.
  */
 export function closeAllTabs(): boolean {
   const { tabs, closeTab } = useWorkspace.getState();
-  const dirty = (p: string) => entries.get(p)?.notebook.getState().dirty === true;
+  const dirty = (p: string) => {
+    const entry = entries.get(p);
+    return entry !== undefined && isTabDirty(entry);
+  };
   const ordered = [...tabs].sort((a, b) => Number(dirty(b)) - Number(dirty(a)));
   for (const path of ordered) if (!closeTab(path)) return false;
   return true;
@@ -286,10 +387,10 @@ export async function createUntitledNotebook(dir: string): Promise<string> {
   return path;
 }
 
-// Página: aviso de alterações não salvas e encerramento das sessões.
+// Página: aviso de alterações não salvas (notebooks e documentos) e encerramento das sessões.
 window.addEventListener("beforeunload", (e) => {
   for (const entry of entries.values()) {
-    if (entry.notebook.getState().dirty) {
+    if (isTabDirty(entry)) {
       e.preventDefault();
       e.returnValue = "";
       return;
@@ -299,5 +400,5 @@ window.addEventListener("beforeunload", (e) => {
 
 window.addEventListener("pagehide", (e) => {
   if (e.persisted) return;
-  for (const entry of entries.values()) entry.kernel.getState().close();
+  for (const entry of entries.values()) if (entry.kind === "notebook") entry.kernel.getState().close();
 });

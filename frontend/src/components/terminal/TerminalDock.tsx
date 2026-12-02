@@ -1,6 +1,9 @@
 /**
  * Dock de terminal do notebook ativo, no pé da coluna central do `AppShell`
- * (abaixo do notebook, entre as laterais e acima do rodapé).
+ * (abaixo do notebook, entre as laterais e acima do rodapé). Numa aba de documento de
+ * texto, o `entry` recebido é o do último notebook ativo (`useWorkspace.lastNotebook`,
+ * resolvido em `App.tsx`): o documento não tem terminal próprio. Sem notebook aberto,
+ * `entry` é null e o dock não aparece (o toggle do Banner fica desabilitado).
  *
  * - Alça horizontal (`ResizeHandle`) ajusta a altura comum (`state/layout.ts`);
  *   duplo clique volta ao padrão. Maximizado, o dock ocupa a coluna inteira.
