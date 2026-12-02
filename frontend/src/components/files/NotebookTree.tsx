@@ -1,6 +1,9 @@
 /**
- * Árvore do painel Notebooks (ARIA "tree" plana: `aria-level` em vez de grupos aninhados).
- * Mostra pastas e notebooks; clicar em pasta expande/recolhe, em notebook abre a aba.
+ * Árvore do cartão FILES (ARIA "tree" plana: `aria-level` em vez de grupos aninhados).
+ * Mostra pastas, notebooks e os demais arquivos; clicar em pasta expande/recolhe, em notebook abre a
+ * aba e em arquivo comum só seleciona (abrir/editar não-notebook está fora do escopo). O ícone de
+ * arquivo comum vem do mapeamento único `fileFormatIcon` (genérico quando o formato não tem ícone);
+ * a extensão aparece à direita, legível também com o ícone genérico.
  * Foco por roving tabindex. Rename e rascunho de nova pasta usam `NameInput` inline.
  */
 import { type KeyboardEvent, type MouseEvent, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -9,9 +12,12 @@ import { uniqueName } from "../../lib/paths";
 import { type DirState, useNotebookTree } from "../../state/notebookTree";
 import { activeNotebookPath, openNotebook, useRouter } from "../../state/router";
 import { useWorkspace } from "../../state/workspace";
+import { extension } from "../data/fileExtension";
+import { fileFormatIcon } from "../data/fileFormatIcon";
 import { ContextMenu } from "../shell/ContextMenu";
-import { ChevronRightIcon, FolderIcon, NotebookIcon } from "../shell/icons";
+import { ChevronRightIcon, FileIcon, FolderIcon, NotebookIcon } from "../shell/icons";
 import styles from "./FileBrowser.module.css";
+import treeStyles from "./NotebookTree.module.css";
 import { formatAbsolute, formatRelative, formatSize } from "./format";
 import { NameInput } from "./NameInput";
 
@@ -44,6 +50,16 @@ function describe(entry: ContentEntry): string {
   return parts.join("\n");
 }
 
+function EntryIcon({ entry }: { entry: ContentEntry }) {
+  if (entry.type === "dir") return <FolderIcon size={14} className={styles.iconDir} />;
+  if (entry.type === "notebook") return <NotebookIcon size={14} className={styles.iconNotebook} />;
+  return (
+    <span className={`${styles.iconFile} ${treeStyles.fileIcon}`} aria-hidden="true">
+      {fileFormatIcon(extension(entry.name)) ?? <FileIcon size={14} />}
+    </span>
+  );
+}
+
 function buildRows(
   dir: string,
   level: number,
@@ -55,8 +71,7 @@ function buildRows(
   const state = dirs[dir];
   if (draft?.kind === "create" && draft.dir === dir) out.push({ kind: "draft", key: `draft:${dir}`, level, dir });
   if (!state) return;
-  // Arquivos comuns ficam escondidos; a listagem completa segue no store para `uniqueName`.
-  const visible = state.entries.filter((e) => e.type !== "file");
+  const visible = state.entries;
   for (const entry of visible) {
     out.push({ kind: "entry", key: entry.path, entry, level, dir });
     if (entry.type === "dir" && expanded[entry.path]) buildRows(entry.path, level + 1, dirs, expanded, draft, out);
@@ -107,6 +122,7 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
     select({ path: entry.path, type: entry.type });
     if (entry.type === "dir") toggle(entry.path);
     else if (entry.type === "notebook") openNotebook(entry.path);
+    // Arquivo comum: só a seleção acima (não navega nem abre).
   }
 
   function openMenuAt(entry: ContentEntry, el: HTMLElement, x: number, y: number) {
@@ -189,7 +205,7 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
       <div
         className={styles.tree}
         role="tree"
-        aria-label={`Notebooks in ${root?.name ?? "root"}`}
+        aria-label={`Files in ${root?.name ?? "root"}`}
         onClick={(e) => {
           if (e.target === e.currentTarget) select(null);
         }}
@@ -255,7 +271,7 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
               <span className={`${styles.chevron} ${isOpen ? styles.chevronOpen : ""}`} aria-hidden="true">
                 {isDir ? <ChevronRightIcon size={12} /> : null}
               </span>
-              {isDir ? <FolderIcon size={14} className={styles.iconDir} /> : <NotebookIcon size={14} className={styles.iconNotebook} />}
+              <EntryIcon entry={entry} />
               {renaming ? (
                 <NameInput
                   key={`rename-${entry.path}`}
@@ -267,6 +283,11 @@ export function NotebookTree({ draft, onCreate, onRename, onCancelDraft, onStart
               ) : (
                 <span className={styles.treeName}>{entry.name}</span>
               )}
+              {!renaming && entry.type === "file" && extension(entry.name) ? (
+                <span className={treeStyles.ext} aria-hidden="true" data-tree-ext="">
+                  {extension(entry.name)}
+                </span>
+              ) : null}
             </div>
           );
         })}
