@@ -1,15 +1,9 @@
 /**
- * Barra superior única do shell: marca N + "notisbook" (botão que alterna os menus),
- * menus File/Edit/View/Run/Help/About revelados no hover/foco da marca ou do próprio
- * menu, por clique/Enter/Espaço na marca ou com um menu aberto; Esc ou clique fora
- * fecham. Logo depois da marca, à esquerda: abas abertas (notebooks e documentos de
- * texto) lado a lado (quadradinho verde no ativo = rota, cinza nos demais; não salvo em
- * itálico; × no hover, clique do meio fecha, com confirmação se houver alteração; "+" no
- * fim cria notebook) — a menubar revelada pela marca se sobrepõe a essa lista enquanto
- * visível. No canto direito: estado de salvamento (do notebook ou do documento ativo),
- * controles do kernel do notebook ativo (seletor com estado, ▶, ■, ↻, ⋮) e os
- * toggles das laterais esquerda (⌘B) e direita (⌥⌘B), do dock de terminal (⌃`) e do
- * modo foco (⌘.).
+ * Barra superior única do shell: marca N + "notisbook" (botão que alterna os menus
+ * File/Edit/View/Run/Help/About), abas abertas (notebooks e documentos de texto) logo depois
+ * da marca e, no canto direito, estado de salvamento (do notebook ou do documento ativo),
+ * controles do kernel do notebook ativo (seletor com estado, ▶, ■, ↻, ⋮) e os toggles das
+ * laterais esquerda (⌘B) e direita (⌥⌘B), do dock de terminal (⌃`) e do modo foco (⌘.).
  *
  * `entry` (do `AppShell`): notebook da aba ativa ou, numa aba de documento, o último
  * notebook ativo — este último só alimenta o toggle de terminal; kernel, Save e menus
@@ -160,6 +154,10 @@ function DocumentTab({ path, active, entry }: { path: string; active: boolean; e
   return <TabItem path={path} kind="document" active={active} dirty={dirty} />;
 }
 
+/**
+ * Uma aba: quadradinho verde na ativa (= rota), cinza nas demais; não salva em itálico; × no hover
+ * e clique do meio fecham, com confirmação se houver alteração.
+ */
 function TabItem({ path, kind, active, dirty }: { path: string; kind: TabKind; active: boolean; dirty: boolean }) {
   const closeTab = useWorkspace((s) => s.closeTab);
   const name = basename(path);
@@ -226,10 +224,11 @@ function OpenTabs({ entry }: { entry: NotebookEntry | null }) {
 }
 
 /**
- * Estado da área da marca: "auto" = menus aparecem só por hover/foco de teclado (CSS);
- * "open" = fixados por clique/teclado na marca; "closed" = dispensados (clique na
+ * Estado da área da marca (com um dropdown aberto os menus ficam visíveis em qualquer estado):
+ * "auto" = menus aparecem só por hover/foco de teclado (CSS);
+ * "open" = fixados por clique/Enter/Espaço na marca; "closed" = dispensados (clique na
  * marca, Esc ou clique fora) mesmo com ponteiro/foco ainda na área — volta a "auto"
- * quando o ponteiro ou o foco entram de novo.
+ * quando o ponteiro ou o foco entram de novo. Visível, a menubar se sobrepõe às abas.
  */
 type BrandMenuState = "auto" | "open" | "closed";
 

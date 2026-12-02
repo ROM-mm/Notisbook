@@ -19,7 +19,7 @@
   --syntax-punctuation: var(--sx-code-text);
   --syntax-variable: var(--sx-code-text);
 
-  /* Fonte do conteúdo (D13). Resolvida AQUI, fora do `.cm-editor` (que redefine --font-sans
+  /* Fonte do conteúdo. Resolvida AQUI, fora do `.cm-editor` (que redefine --font-sans
    * em global.css): o valor herdado já é a fonte escolhida no Appearance e muda com ela. */
   --doc-font: var(--font-code);
 

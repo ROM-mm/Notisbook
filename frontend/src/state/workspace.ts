@@ -1,20 +1,13 @@
 /**
  * Workspace: abas abertas (notebooks e documentos de texto), laterais e diálogos.
  *
- * Cada aba é um `TabEntry`, união por `kind` com chave = path:
- * - `NotebookEntry` (`kind: "notebook"`): store do notebook (`createNotebookStore`), sessão de
- *   kernel (`createKernelStore`) e store de terminais (`createTerminalStore`, restaurado do
- *   backend ao abrir). Fechar encerra a sessão do kernel (`DELETE /api/sessions/{id}`) e os
- *   terminais desta janela (`DELETE /api/terminals/{id}`; os `replaced`, em uso em outra
- *   janela, continuam); recarregar a página não encerra terminais (o `pagehide` só fecha kernels).
- * - `DocumentEntry` (`kind: "document"`): só o store do documento (`createDocumentStore`);
- *   abrir NÃO cria sessão de kernel nem terminal. Em aba de documento o dock de terminal é o do
- *   último notebook ativo (`lastNotebook`).
- * As entradas vivem num mapa path → entry fora do estado reativo; `tabs` (ordem das abas,
- * por path) é reativo. A aba ATIVA é a da rota (`/notebooks/<path>` ou `/edit/<path>`); abrir
- * a rota cria a aba se preciso. Trocar de aba preserva tudo (células, saídas, sessão, scroll,
- * edição do documento). Fechar, trocar a raiz e sair da página com alteração não salva pedem
- * confirmação, para os dois tipos.
+ * Cada aba é um `TabEntry`, união por `kind` com chave = path: `NotebookEntry` (notebook, sessão
+ * de kernel e terminais) ou `DocumentEntry` (só o store do documento; abrir não cria kernel nem
+ * terminal). As entradas vivem num mapa path → entry fora do estado reativo; `tabs` (ordem das
+ * abas, por path) é reativo. A aba ATIVA é a da rota (`/notebooks/<path>` ou `/edit/<path>`);
+ * abrir a rota cria a aba se preciso. Trocar de aba preserva tudo (células, saídas, sessão,
+ * scroll, edição do documento). Fechar, trocar a raiz e sair da página com alteração não salva
+ * pedem confirmação, para os dois tipos.
  */
 import { create } from "zustand";
 import { createEntry, listDir } from "../api/contents";
@@ -33,6 +26,11 @@ import { useRecent } from "./recent";
 import { activeTabPath, openDocument, openHome, openNotebook, useRouter } from "./router";
 import { createTerminalStore, type TerminalStore } from "./terminal";
 
+/**
+ * Aba de notebook: store do notebook, sessão de kernel e terminais (restaurados do backend ao
+ * abrir). Fechar encerra a sessão do kernel (`DELETE /api/sessions/{id}`) e os terminais desta
+ * janela (`DELETE /api/terminals/{id}`; os `replaced`, em uso em outra janela, continuam).
+ */
 export interface NotebookEntry {
   kind: "notebook";
   path: string;
@@ -44,7 +42,10 @@ export interface NotebookEntry {
   view: { scrollTop: number };
 }
 
-/** Aba de documento de texto: sem kernel e sem terminal próprios. */
+/**
+ * Aba de documento de texto: sem kernel e sem terminal próprios; nela o dock de terminal é o do
+ * último notebook ativo (`lastNotebook`).
+ */
 export interface DocumentEntry {
   kind: "document";
   path: string;
@@ -398,6 +399,7 @@ window.addEventListener("beforeunload", (e) => {
   }
 });
 
+// Recarregar a página fecha só os kernels: os terminais continuam e são restaurados ao reabrir.
 window.addEventListener("pagehide", (e) => {
   if (e.persisted) return;
   for (const entry of entries.values()) if (entry.kind === "notebook") entry.kernel.getState().close();

@@ -3,15 +3,12 @@
  * (`AppShell`: header, abas, painel lateral, conteúdo).
  *
  * Conteúdo por rota (`state/router.ts`):
- * - "files"    → só na entrada da sessão (`homeDismissed` falso): início limpo (marca, Get started sem
- *                runtime, Examples, ações, Your notebooks), SEM `AppShell`; `/tree/<dir>` idem. Depois de
- *                abrir uma aba ou usar Browse, a Home não volta: `AppShell` com as laterais e o meio vazio
- * - "notebook" → aba do notebook (abre se preciso) com components/kernel/NotebookPage
- * - "document" → aba do documento de texto (abre se preciso; sem kernel nem terminal próprios).
- *                Página: components/editor/DocumentPage (chunk próprio, via `import()`). O `AppShell` recebe
- *                o último notebook ativo como `entry`, para o dock e o ⌃` mostrarem o terminal dele;
- *                o Banner/MenuBar ignoram esse notebook para kernel, Save e Export na aba de documento
- * - "settings" → components/settings/SettingsPage ("Runtimes")
+ * - "files"      → Home limpa (marca, Get started sem runtime, Examples, ações, Your notebooks),
+ *                  SEM `AppShell`, só na entrada da sessão; depois, `AppShell` com o meio vazio
+ * - "notebook"   → aba do notebook (abre se preciso) com components/kernel/NotebookPage
+ * - "document"   → aba do documento de texto (abre se preciso) com components/editor/DocumentPage;
+ *                  sem kernel nem terminal próprios: o dock mostra o do último notebook ativo
+ * - "settings"   → components/settings/SettingsPage ("Runtimes")
  * - "appearance" → components/appearance/AppearancePage (fontes; ⌘, abre de qualquer tela)
  */
 import { lazy, Suspense, useEffect, useState } from "react";
@@ -335,7 +332,8 @@ function Workspace({ route }: { route: Route }) {
     if (initial.view === "files" && initial.dir) useNotebookTree.getState().expandTo(initial.dir);
   }, []);
 
-  // Home (sem AppShell) só na entrada da sessão; depois, `/` é o AppShell com o meio vazio.
+  // Home (sem AppShell) só na entrada da sessão, em `/` ou `/tree/<dir>`; abrir uma aba ou usar Browse
+  // a dispensa (`homeDismissed`) e ela não volta: daí em diante `/` é o AppShell com o meio vazio.
   if (route.view === "files" && !homeDismissed) return <Home dir={route.dir} />;
 
   const entry = route.view === "notebook" && tabs.includes(route.path) ? (getEntry(route.path) ?? null) : null;

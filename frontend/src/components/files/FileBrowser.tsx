@@ -42,7 +42,7 @@ const SESSIONS_RETRY_MS = 500;
 /** Espera após o último `resize` da janela antes de remedir a largura do painel. */
 const RESIZE_DEBOUNCE_MS = 150;
 
-/** Intervalo da recarga automática da árvore enquanto houver terminal aberto (D12). */
+/** Intervalo da recarga automática da árvore enquanto houver terminal aberto (o shell cria arquivos por fora). */
 const AUTO_REFRESH_MS = 5000;
 
 function withNotebookExt(name: string): string {
@@ -67,7 +67,7 @@ function useTerminalOpen(): boolean {
 }
 
 /**
- * Recarga automática das pastas abertas (D12): ao focar a janela e a cada `AUTO_REFRESH_MS` enquanto houver
+ * Recarga automática das pastas abertas: ao focar a janela e a cada `AUTO_REFRESH_MS` enquanto houver
  * terminal aberto. `refreshOpen` não sobrepõe recargas nem perde expansão/seleção; o intervalo para sem terminal
  * e pula voltas com a aba do navegador oculta.
  */
