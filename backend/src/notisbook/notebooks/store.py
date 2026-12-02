@@ -127,6 +127,11 @@ class NotebookStore:
             size = st.st_size
         return Entry(target.name, self._relpath(target), kind, st.st_mtime, size)
 
+    def _require_visible(self, rel: str) -> None:
+        """Recusa caminho com segmento oculto (dotfile), como a listagem e a exclusão."""
+        if any(part.startswith(".") for part in self._clean(rel).split("/")):
+            raise InvalidPath("Hidden paths cannot be renamed")
+
     @staticmethod
     def _require_notebook_name(target: Path) -> None:
         if target.suffix != NOTEBOOK_SUFFIX:
@@ -203,9 +208,8 @@ class NotebookStore:
             raise InvalidPath("Cannot rename the root")
         if not source.exists():
             raise NotFound(rel)
-        if source.is_file():
-            self._require_notebook_name(source)
-            self._require_notebook_name(dest)
+        self._require_visible(rel)
+        self._require_visible(new_rel)
         if dest.exists():
             raise Conflict("Destination already exists")
         if not dest.parent.is_dir():
@@ -229,7 +233,7 @@ class NotebookStore:
         return [lexical] if resolved == lexical else [lexical, resolved]
 
     def delete(self, rel: str) -> None:
-        """Remove um .ipynb ou uma pasta (recursivo); symlink remove só o link."""
+        """Remove um arquivo visível ou uma pasta (recursivo); symlink remove só o link."""
         norm = self._clean(rel)
         if norm == ".":
             raise InvalidPath("Cannot delete the root")
@@ -250,7 +254,6 @@ class NotebookStore:
             except fs_safety.PartialDelete as exc:
                 raise PartialDelete(str(exc)) from exc
         else:
-            self._require_notebook_name(target)
             self._unlink(target)
 
     @staticmethod

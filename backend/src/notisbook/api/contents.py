@@ -1,4 +1,4 @@
-"""Contents API: list, read, save, create, rename and delete notebooks under the root."""
+"""Contents API: list, read, save, create notebooks; rename and delete any visible file or folder under the root."""
 
 from typing import Annotated, Any, Literal
 
@@ -18,7 +18,7 @@ def get_store(request: Request) -> NotebookStore:
 
 Store = Annotated[NotebookStore, Depends(get_store)]
 
-OPEN_KERNEL_MESSAGE = "Notebook is open in a running kernel"
+OPEN_KERNEL_MESSAGE = "Path is in use by a running session"
 
 
 def get_kernels(request: Request) -> KernelService:
