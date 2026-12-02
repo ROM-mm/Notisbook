@@ -99,9 +99,13 @@ export function createDocumentStore(path: string): DocumentStore {
         // O texto do editor atual é descartado: ao desmontar ele não deve sobrescrever o recarregado.
         editor = null;
         set({ ...INITIAL, status: "loading" });
+        // Um rename pode mudar o caminho durante o GET: a resposta (inclusive um 404 do caminho
+        // antigo) não vale mais, e o carregamento é refeito no caminho novo.
+        const requested = get().path;
         try {
-          const file = await getTextFile(get().path);
+          const file = await getTextFile(requested);
           if (token !== loadToken) return;
+          if (get().path !== requested) return get().load();
           set({
             status: "ready",
             original: file.content,
@@ -113,6 +117,7 @@ export function createDocumentStore(path: string): DocumentStore {
           });
         } catch (err) {
           if (token !== loadToken) return;
+          if (get().path !== requested) return get().load();
           set({
             status: "error",
             loadError: errorMessage(err),
@@ -175,10 +180,8 @@ export function createDocumentStore(path: string): DocumentStore {
       },
 
       setPath: (next) => {
-        if (get().path === next) return;
-        set({ path: next });
-        // O GET em voo foi pedido no caminho antigo, que já não existe: refaz no novo.
-        if (get().status === "loading") void get().load();
+        // Um GET em voo no caminho antigo percebe a troca ao responder e se refaz no novo (`load`).
+        if (get().path !== next) set({ path: next });
       },
 
       pauseSaves: () => gate.pause(),

@@ -360,13 +360,18 @@ export function createNotebookStore(path: string): NotebookStore {
 
     const runLoad = async (token: number): Promise<void> => {
       set({ ...INITIAL, status: "loading" });
+      // Um rename pode mudar o caminho durante o GET: a resposta (inclusive um 404 do caminho
+      // antigo) não vale mais, e o carregamento é refeito no caminho novo.
+      const requested = get().path;
       try {
-        const nb = await getNotebook(get().path);
+        const nb = await getNotebook(requested);
         if (token !== loadToken) return latestLoad;
+        if (get().path !== requested) return get().load();
         const doc = fromNotebook(nb);
         set({ ...doc, status: "ready", activeId: doc.cells[0]?.id ?? null });
       } catch (err) {
         if (token !== loadToken) return latestLoad;
+        if (get().path !== requested) return get().load();
         set({
           status: "error",
           loadError: errorMessage(err),
@@ -436,10 +441,8 @@ export function createNotebookStore(path: string): NotebookStore {
       },
 
       setPath: (next) => {
-        if (get().path === next) return;
-        set({ path: next });
-        // O GET em voo foi pedido no caminho antigo, que já não existe: refaz no novo.
-        if (get().status === "loading") void get().load();
+        // Um GET em voo no caminho antigo percebe a troca ao responder e se refaz no novo (`runLoad`).
+        if (get().path !== next) set({ path: next });
       },
 
       pauseSaves: () => gate.pause(),
