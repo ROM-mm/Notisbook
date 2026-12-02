@@ -1,5 +1,5 @@
 /**
- * Cartão Notebooks do Explorer: título recolhível (corpo desmontado) e a árvore expansível
+ * Cartão FILES do Explorer (chave interna `notebooks`): título recolhível (corpo desmontado) e a árvore expansível
  * (`NotebookTree`, estado em `state/notebookTree`). Cria pasta na pasta alvo (`targetDir`), troca a pasta raiz (`+`);
  * renomear (inline) e excluir ficam no menu de contexto de qualquer nível.
  * Clicar num notebook abre/foca a aba (`/notebooks/<path>`). Trocar a raiz fecha todas as abas antes.
@@ -261,7 +261,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
       <div className={cardStyles.sectionHeader} ref={headerRef}>
         <CardTitle
           id="notebooks-title"
-          label="Notebooks"
+          label="Files"
           collapsed={collapsed}
           onToggle={onToggle}
           title={root?.name ?? undefined}

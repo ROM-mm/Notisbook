@@ -1,6 +1,6 @@
 /**
  * Ícones SVG inline (paths Tabler, viewBox 24, traço 2.25 com pontas retas); herdam `currentColor`.
- * Exceção: PanelLeft, PanelRight, Focus e o "N" das marcas são desenhos em pixel preenchidos
+ * Exceção: PanelLeft, PanelRight, Terminal, Focus e o "N" das marcas são desenhos em pixel preenchidos
  * (`shape-rendering: crispEdges`), não paths Tabler com traço. As marcas (`BrandMark`,
  * `HomeBrandMark`) usam cores fixas ou tokens de tema. `FolderIcon` é o desenho liso `s-folder` de
  * `frontend/icons/retro-icons.html` (só contorno, viewBox 32, traço 2 com pontas redondas;
@@ -275,6 +275,14 @@ export const PanelRightIcon = (p: IconProps) => (
   <Svg shapeRendering="crispEdges" stroke="none" fill="currentColor" {...p}>
     <path fillRule="evenodd" d="M6 4h12v2h2v12h-2v2h-12v-2h-2v-12h2zM6 6v12h12v-12z" />
     <path d="M14 6h4v12h-4z" />
+  </Svg>
+);
+
+/** Toggle do dock de terminal: mesma moldura pixel dos toggles de painel, com ">_" dentro. */
+export const TerminalIcon = (p: IconProps) => (
+  <Svg shapeRendering="crispEdges" stroke="none" fill="currentColor" {...p}>
+    <path fillRule="evenodd" d="M6 4h12v2h2v12h-2v2h-12v-2h-2v-12h2zM6 6v12h12v-12z" />
+    <path d="M8 8h2v2h-2zM10 10h2v2h-2zM8 12h2v2h-2zM12 14h4v2h-4z" />
   </Svg>
 );
 
