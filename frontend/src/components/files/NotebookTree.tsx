@@ -3,8 +3,8 @@
  * Mostra pastas, notebooks e os demais arquivos; clicar em pasta expande/recolhe, em notebook abre a
  * aba de notebook, em arquivo de texto editável (`isTextFilePath`: .txt .sql .yaml .yml .json .py) abre
  * a aba do editor e nos demais (ex.: `.csv`) só seleciona. O ícone de arquivo comum vem do mapeamento
- * único `fileFormatIcon` (genérico quando o formato não tem ícone); a extensão aparece à direita,
- * legível também com o ícone genérico.
+ * único `fileFormatIcon` (genérico quando o formato não tem ícone); a extensão aparece uma vez só, no
+ * próprio nome.
  * Menu de contexto: em pasta e na área vazia, New folder / New file… / New notebook; em qualquer item,
  * Rename / Delete. Foco por roving tabindex. Rename e rascunhos de nova pasta/arquivo usam `NameInput` inline.
  */
@@ -353,11 +353,6 @@ export function NotebookTree({
               ) : (
                 <span className={styles.treeName}>{entry.name}</span>
               )}
-              {!renaming && entry.type === "file" && extension(entry.name) ? (
-                <span className={treeStyles.ext} aria-hidden="true" data-tree-ext="">
-                  {extension(entry.name)}
-                </span>
-              ) : null}
             </div>
           );
         })}

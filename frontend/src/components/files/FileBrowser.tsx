@@ -178,7 +178,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
 
   // Ajusta o painel à largura do conteúdo (encolhe e alarga) enquanto não houver arraste manual.
   // Necessário = maior entre o cabeçalho (título + ícones no gap de design) e a linha do nome mais longo
-  // (texto sem truncar, medido por Range, mais a extensão quando houver), mais a folga fixa à direita de cada um. Recolhido não há linhas.
+  // (texto sem truncar, medido por Range), mais a folga fixa à direita de cada um. Recolhido não há linhas.
   const fitToContent = useCallback(() => {
     const layout = useLayout.getState();
     const section = sectionRef.current;
@@ -203,11 +203,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
       const name = row.querySelector<HTMLElement>(`.${styles.treeName}`);
       if (!name) return;
       range.selectNodeContents(name);
-      const rowStyle = getComputedStyle(row);
-      // Extensão à direita do nome (arquivos comuns): soma a largura dela e o gap da linha.
-      const ext = row.querySelector<HTMLElement>("[data-tree-ext]");
-      const extWidth = ext ? ext.getBoundingClientRect().width + (parseFloat(rowStyle.columnGap) || 0) : 0;
-      consider(row, name.getBoundingClientRect().left + range.getBoundingClientRect().width + extWidth + parseFloat(rowStyle.paddingRight));
+      consider(row, name.getBoundingClientRect().left + range.getBoundingClientRect().width + parseFloat(getComputedStyle(row).paddingRight));
     });
     if (needed > 0) layout.fitRightPanelWidth(needed);
   }, []);
