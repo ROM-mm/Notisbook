@@ -46,6 +46,10 @@ class ReadOnlyFile(StoreError):
     status_code = 422
 
 
+class InvalidContent(StoreError):
+    status_code = 400
+
+
 @dataclass(frozen=True)
 class TextFile:
     path: str
@@ -68,11 +72,11 @@ class TextFileStore:
         Devolve o caminho pedido normalizado e o arquivo real (symlink seguido), já revalidado.
         """
         norm = self._store.clean(rel)
-        if norm == "." or any(part.startswith(".") for part in norm.split("/")):
+        if norm == "." or self._store.is_hidden(norm.split("/")):
             raise InvalidPath("Hidden or empty paths are not allowed")
         target = self._store.resolve(norm)
         real_parts = target.relative_to(self._store.root).parts
-        if any(part.startswith(".") for part in real_parts):
+        if self._store.is_hidden(real_parts):
             raise InvalidPath("Hidden or empty paths are not allowed")
         if (
             posixpath.splitext(norm)[1].lower() not in ALLOWED_SUFFIXES
@@ -112,7 +116,7 @@ class TextFileStore:
         try:
             data = content.encode("utf-8")
         except UnicodeEncodeError as exc:
-            raise ReadOnlyFile("Content is not valid text") from exc
+            raise InvalidContent("The text contains invalid characters and cannot be saved.") from exc
         if len(data) > EDITABLE_LIMIT:
             raise TooLarge("Content exceeds the editable size limit")
         if target.stat().st_size > EDITABLE_LIMIT:

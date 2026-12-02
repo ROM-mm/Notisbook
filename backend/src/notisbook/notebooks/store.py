@@ -8,6 +8,7 @@ import os
 import posixpath
 import tempfile
 import uuid
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -127,9 +128,14 @@ class NotebookStore:
             size = st.st_size
         return Entry(target.name, self.relpath(target), kind, st.st_mtime, size)
 
+    @staticmethod
+    def is_hidden(parts: Iterable[str]) -> bool:
+        """Indica se algum segmento do caminho é oculto (começa com `.`)."""
+        return any(part.startswith(".") for part in parts)
+
     def _require_visible(self, rel: str) -> None:
         """Recusa caminho com segmento oculto (dotfile), como a listagem e a exclusão."""
-        if any(part.startswith(".") for part in self.clean(rel).split("/")):
+        if self.is_hidden(self.clean(rel).split("/")):
             raise InvalidPath("Hidden paths cannot be renamed")
 
     @staticmethod
@@ -241,7 +247,7 @@ class NotebookStore:
         norm = self.clean(rel)
         if norm == ".":
             raise InvalidPath("Cannot delete the root")
-        if any(part.startswith(".") for part in norm.split("/")):
+        if self.is_hidden(norm.split("/")):
             raise InvalidPath("Hidden paths cannot be deleted")
         parent = self.resolve(posixpath.dirname(norm))
         target = parent / posixpath.basename(norm)
