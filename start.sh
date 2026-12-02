@@ -100,7 +100,7 @@ for a in ${args[@]+"${args[@]}"}; do
     if [[ "$a" != *=* ]] && is_long_option "$name" --port 3; then expect_value=1; fi
   elif [[ "$seen_positional" -eq 0 ]]; then
     seen_positional=1
-    if [[ "$a" == update || "$a" == uninstall ]]; then skip_seed=1; skip_build=1; fi
+    if [[ "$a" == update || "$a" == uninstall || "$a" == integrations ]]; then skip_seed=1; skip_build=1; fi
   fi
 done
 

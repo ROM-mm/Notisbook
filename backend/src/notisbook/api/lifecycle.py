@@ -4,6 +4,7 @@ O token do registro é distinto do token da UI e nunca é registrado em log. Que
 versão do app, no mesmo home) pede o encerramento pela rota e espera o pid sair.
 """
 
+import asyncio
 import hmac
 import json
 import logging
@@ -21,6 +22,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from ..config import HOST
+from ..runtimes.docker.engine import Engine
 from ..security import require_trusted_host
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,7 @@ logger = logging.getLogger(__name__)
 RUN_DIR = "run"
 BACKEND_FILE = "backend.json"
 SHUTDOWN_PATH = "/api/lifecycle/shutdown"
+DOCKER_ENGINE_PATH = "/api/lifecycle/docker-engine"
 # stop() do storage (até ~15 s) + fallback dos containers (até 20 s) + prazo do uvicorn (5 s).
 EXIT_WAIT_S = 60.0
 REQUEST_TIMEOUT_S = 5.0
@@ -39,6 +42,14 @@ _POLL_S = 0.2
 
 class PreviousInstanceError(Exception):
     """A instância anterior não pôde ser resolvida; a mensagem (em inglês) é para o usuário."""
+
+
+class AppNotOpenError(Exception):
+    """Não há Notisbook aberto neste home (sem `backend.json` vivo)."""
+
+
+class EngineQueryError(Exception):
+    """O app aberto não informou a engine Docker; a mensagem é para o usuário."""
 
 
 class LifecycleControl:
@@ -256,9 +267,8 @@ def _control(request: Request) -> LifecycleControl:
 router = APIRouter(prefix="/api/lifecycle", dependencies=[Depends(require_trusted_host)])
 
 
-@router.post("/shutdown", status_code=status.HTTP_202_ACCEPTED)
-async def shutdown(request: Request) -> dict[str, str]:
-    """Dispara o encerramento ordenado; só loopback e só com o token de `backend.json` (401 sem, 403 errado)."""
+def _authorize(request: Request) -> LifecycleControl:
+    """Só loopback e só com o token de `backend.json` (401 sem, 403 errado); vale para toda rota de controle."""
     control = _control(request)
     if request.client is None or request.client.host not in _LOOPBACK:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Forbidden")
@@ -267,5 +277,69 @@ async def shutdown(request: Request) -> dict[str, str]:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Unauthorized")
     if not hmac.compare_digest(header[7:].strip().encode(), control.token.encode()):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Forbidden")
-    control.request_exit()
+    return control
+
+
+@router.post("/shutdown", status_code=status.HTTP_202_ACCEPTED)
+async def shutdown(request: Request) -> dict[str, str]:
+    """Dispara o encerramento ordenado; só loopback e só com o token de `backend.json` (401 sem, 403 errado)."""
+    _authorize(request).request_exit()
     return {"status": "stopping"}
+
+
+@router.get("/docker-engine")
+async def docker_engine(request: Request) -> dict[str, Any]:
+    """Engine Docker que o app usa agora, para o CLI apontar o `docker` para ela; mesmo controle da `/shutdown`."""
+    _authorize(request)
+    resolver = getattr(request.app.state, "docker_engine", None)
+    if resolver is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
+    engine = await asyncio.to_thread(resolver.resolve)
+    if engine is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Docker engine unavailable")
+    return {
+        "id": engine.id,
+        "label": engine.label,
+        "docker_host": engine.docker_host,
+        "extra_hosts": list(engine.extra_hosts),
+        "probe_host_net": engine.probe_host_net,
+        "source": engine.source,
+    }
+
+
+def fetch_docker_engine(home: Path) -> Engine:
+    """Pergunta a engine ao app aberto neste home; também prova que há app aberto. Bloqueante.
+
+    Levanta `AppNotOpenError` (sem instância viva), `EngineQueryError` (rota recusou, engine indisponível ou
+    resposta inválida) e `PreviousInstanceError` (pid vivo que não responde).
+    """
+    record = _live_instance(home)
+    if record is None:
+        raise AppNotOpenError
+    request = urllib.request.Request(
+        f"http://{HOST}:{record.port}{DOCKER_ENGINE_PATH}",
+        headers={"Authorization": f"Bearer {record.token}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_S) as response:
+            data: Any = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            raise EngineQueryError("Docker indisponível: inicie o Docker Desktop ou o Colima e tente de novo") from None
+        raise EngineQueryError(f"o Notisbook recusou a consulta da engine Docker (HTTP {exc.code})") from None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise EngineQueryError(f"não foi possível consultar a engine Docker no Notisbook aberto ({exc})") from None
+    try:
+        host = str(data["docker_host"])
+        if not host.startswith("unix://"):
+            raise ValueError("docker_host")
+        return Engine(
+            id=data["id"],
+            label=str(data["label"]),
+            docker_host=host,
+            extra_hosts=tuple(str(item) for item in data["extra_hosts"]),
+            probe_host_net=bool(data["probe_host_net"]),
+            source=data["source"],
+        )
+    except (KeyError, TypeError, ValueError):
+        raise EngineQueryError("resposta inválida do Notisbook aberto ao consultar a engine Docker") from None

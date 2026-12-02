@@ -79,6 +79,13 @@ logger.pygateway.level = error
 """
 # Glue 6.0 (Scala 2.13): `delta-spark_4.1_2.13-<versão>.jar`; `delta-spark.jar` é o symlink estável para ele.
 DELTA_JAR_GLOBS = ("/usr/share/aws/delta/lib/delta-spark_*2.13-*.jar", "/usr/share/aws/delta/lib/delta-spark.jar")
+# Conector Kafka (Structured Streaming) da imagem; `kafka-clients` e `commons-pool2` já estão em `/usr/lib/spark/jars`.
+# O sufixo `_2.13-` exclui os aliases sem versão e o assembly de DStream, que está na mesma pasta.
+KAFKA_JAR_GLOBS = (
+    "/usr/lib/spark/connector/lib/spark-sql-kafka-0-10_2.13-*.jar",
+    "/usr/lib/spark/connector/lib/spark-token-provider-kafka-0-10_2.13-*.jar",
+)
+SPARK_DEFAULTS_PATH = "/usr/lib/spark/conf/spark-defaults.conf"
 
 
 def _parse_s3a_closed(raw: str) -> dict[str, str] | None:
@@ -120,13 +127,49 @@ def _glue_confs(glue_uri: str) -> list[str]:
     ]
 
 
+def _kafka_jars() -> list[str]:
+    """Os jars do conector Kafka da imagem, um por padrão de `KAFKA_JAR_GLOBS`; `[]` (com aviso) se faltar algum.
+
+    Parcial não serve: o conector sem o token provider falha na leitura, então é tudo ou nada. Nunca bloqueia o kernel.
+    """
+    jars: list[str] = []
+    for pattern in KAFKA_JAR_GLOBS:
+        if not (found := sorted(glob.glob(pattern))):
+            sys.stderr.write("notisbook-incontainer: jars do conector Kafka ausentes na imagem; kernel sem Kafka\n")
+            return []
+        jars.append(found[-1])
+    return jars
+
+
+_SPARK_JARS_LINE = re.compile(r"spark\.jars(?:\s*[=:]\s*|\s+)(.*)$")
+
+
+def _defaults_spark_jars(path: str = SPARK_DEFAULTS_PATH) -> list[str]:
+    """Entradas do `spark.jars` do `spark-defaults.conf` (a última ocorrência vale); `[]` se ausente ou ilegível."""
+    value = ""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                if line.lstrip().startswith(("#", "!")):
+                    continue
+                if match := _SPARK_JARS_LINE.match(line.strip()):
+                    value = match.group(1).strip()
+    except OSError:
+        return []
+    return [entry.strip() for entry in value.split(",") if entry.strip()]
+
+
 def _submit_args(glue_uri: str, s3a_closed: dict[str, str] | None = None) -> str:
-    """SUBMIT_ARGS com o catálogo do Glue do app (`glue_uri`) e a config S3A fechada.
+    """SUBMIT_ARGS com o catálogo do Glue do app (`glue_uri`), a config S3A fechada e o conector Kafka.
 
     O PySpark separa a variável com shlex. Sem segredos: a credencial S3A e a do Glue entram depois (hook e tmpfs).
+    O `--conf spark.jars` substitui o do `spark-defaults.conf` (e só vale no lançamento da JVM), então vai fundido a ele.
     """
     confs = [f"spark.hadoop.{key}={value}" for key, value in (s3a_closed or {}).items()]
     confs += _glue_confs(glue_uri)
+    if kafka_jars := _kafka_jars():
+        merged = list(dict.fromkeys([*_defaults_spark_jars(), *kafka_jars]))
+        confs.append(f"spark.jars={','.join(merged)}")
     head = SUBMIT_ARGS[: -len(PYSPARK_SHELL)]
     return head + "".join(f"--conf {shlex.quote(conf)} " for conf in confs) + PYSPARK_SHELL
 

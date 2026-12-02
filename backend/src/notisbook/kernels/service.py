@@ -59,6 +59,7 @@ from ..runtimes.duckdb.kernelspec import METADATA_KEY as DUCKDB_METADATA_KEY
 from ..runtimes.duckdb.kernelspec import is_duckdb_kernel_name
 from ..security import RuntimeGrant, RuntimeTokens
 from ..spark.bundles import (
+    KafkaSet,
     UnsupportedHome,
     bundle_for,
     render_spark_defaults,
@@ -76,6 +77,7 @@ from ..spark.kernelspec import (
     is_managed_env,
     is_spark_kernel_name,
     jars_dir,
+    kafka_plan,
     kernels_dir,
     legacy_kernels_dir,
     python_usable,
@@ -1214,7 +1216,8 @@ class KernelService:
 
         The kernel is offline, so nothing is downloaded here. A managed env without a current S3A record (or
         missing any jar the conf names, formats bundle included) has no S3A config to run on: raises `SparkEnvOutdated`.
-        The bundle is optional: an env without it runs S3A only.
+        The bundle is optional: an env without it runs S3A only. The Kafka connector is optional too: it joins
+        `spark.jars` only when registered, current and complete in the cache; otherwise it is omitted and logged.
         So does a conf that cannot be rewritten (unsupported home, write error), unless the current one already
         points `spark.sql.warehouse.dir` at the local safety warehouse. That fallback only applies once the env is
         confirmed as a managed Spark env; any other failure is logged and never blocks the start.
@@ -1240,7 +1243,8 @@ class KernelService:
             if missing:
                 log.warning("spark env %s is outdated: missing %s; reinstall the Spark version", env_dir.name, ", ".join(missing))
                 raise SparkEnvOutdated
-            if write_spark_defaults(conf, render_spark_defaults(bundle, s3a, resolve, self._home)):
+            kafka = self._usable_kafka(env_dir, version, meta) if shared else None
+            if write_spark_defaults(conf, render_spark_defaults(bundle, s3a, resolve, self._home, kafka)):
                 log.info("spark-defaults.conf of %s updated", env_dir.name)
         except SparkEnvOutdated:
             raise
@@ -1252,6 +1256,28 @@ class KernelService:
             log.warning("cannot ensure spark-defaults.conf for kernel %s", getattr(spec, "display_name", "?"), exc_info=True)
             if confirmed:
                 self._require_safety_warehouse(spec)
+
+    def _usable_kafka(self, env_dir: Path, version: str, meta: dict[str, Any]) -> KafkaSet | None:
+        """Connector set to put in `spark.jars`, or None; never raises, so Kafka cannot stop a kernel from opening."""
+        try:
+            status, kafka = kafka_plan(env_dir, version, meta)
+            if kafka is None:
+                level = logging.WARNING if status == "outdated" else logging.INFO
+                log.log(level, "spark env %s opens without the Kafka connector (%s)", env_dir.name, status)
+                return None
+            resolve = JarCache(self._home).path
+            missing = [a.filename for a in kafka.artifacts if not resolve(a).is_file()]
+            if missing:
+                log.warning(
+                    "spark env %s opens without the Kafka connector: missing %s; reinstall the Spark version",
+                    env_dir.name,
+                    ", ".join(missing),
+                )
+                return None
+            return kafka
+        except Exception:
+            log.warning("cannot check the Kafka connector of %s; opening without it", env_dir.name, exc_info=True)
+            return None
 
     def _require_safety_warehouse(self, spec: Any) -> None:
         """Fail closed: the stale conf is only usable when it already names the local safety warehouse."""

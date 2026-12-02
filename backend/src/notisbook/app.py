@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request, Response
 
 from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sessions, spark, system
 from .config import Settings
+from .integrations.service import IntegrationsService
 from .jobs import JobRegistry
 from .kernels.service import KernelService
 from .notebooks.store import NotebookStore
@@ -34,6 +35,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     installer: SparkInstaller = app.state.installer
     docker: DockerRuntimes = app.state.docker
     docker.start_prune_stale()
+    integrations: IntegrationsService = app.state.integrations
+    integrations.start()
     await asyncio.to_thread(installer.sweep_trash)
     duckdb_installer: DuckDBInstaller = app.state.duckdb
     await asyncio.to_thread(duckdb_installer.sweep_trash)
@@ -44,7 +47,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await duckdb_installer.shutdown()
         await docker.shutdown()
         await kernels.shutdown_all()
-        await kernels.stop_docker_runtimes()
+        # Em paralelo: parada limpa do broker (`stop -t`) + parada dos runtimes caberiam mal em série.
+        await asyncio.gather(kernels.stop_docker_runtimes(), integrations.shutdown())
 
 
 def create_app(
@@ -90,6 +94,7 @@ def create_app(
         kernels.has_session,
         engines=resolver,
     )
+    app.state.integrations = IntegrationsService(settings.home, resolver)
     kernels.bind_docker(app.state.docker)
     kernels.bind_notislake(notislake)
     app.include_router(system.router)

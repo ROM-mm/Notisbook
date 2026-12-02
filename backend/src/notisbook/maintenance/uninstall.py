@@ -14,6 +14,8 @@ from pathlib import Path
 
 from ..api import lifecycle
 from ..config import default_home
+from ..integrations.catalog import INTEGRATIONS, Integration
+from ..integrations.docker_ops import DockerOps, IntegrationError
 from ..notislake import binary
 from ..notislake.paths import StoragePaths
 from ..notislake.supervisor import (
@@ -59,6 +61,7 @@ KEEP_NAMES = (
     "preferences.json",
     "notebooks",
     "notislake-connection.json",
+    "integrations",
 )
 
 
@@ -193,6 +196,85 @@ def _remove_containers(home: Path) -> list[_EngineContainer]:
     return results
 
 
+@dataclass(frozen=True)
+class _IntegrationContainer:
+    """Container de uma integração numa engine: `state` é ours | absent | not_ours | unavailable."""
+
+    integration: Integration
+    label: str
+    state: str
+    engine: Engine | None = None
+    error: str | None = None
+
+
+def _assess_integration_containers(home: Path) -> list[_IntegrationContainer]:
+    """Avalia o container de cada integração em cada engine alcançável; só leitura."""
+    survey = standalone_resolver().survey()
+    found: list[_IntegrationContainer] = []
+    for integration in INTEGRATIONS:
+        for engine in survey.reachable:
+            try:
+                container = DockerOps(integration, home, engine).inspect_container()
+            except IntegrationError:
+                found.append(_IntegrationContainer(integration, engine.label, "unavailable", engine))
+                continue
+            state = "absent" if container is None else "ours" if container.owned else "not_ours"
+            found.append(_IntegrationContainer(integration, engine.label, state, engine))
+        found += [_IntegrationContainer(integration, label, "unavailable") for label in survey.stopped]
+    return found
+
+
+def _remove_integration_containers(home: Path) -> list[_IntegrationContainer]:
+    """Para (`stop -t`) e apaga, com `rm -fv`, o container de cada integração que é nosso e deste home.
+
+    Uma falha numa engine fica em `error` do item e não impede as demais. A imagem não é removida, como a do Glue.
+    """
+    results = _assess_integration_containers(home)
+    for index, item in enumerate(results):
+        if item.state != "ours" or item.engine is None:
+            continue
+        try:
+            DockerOps(item.integration, home, item.engine).stop_and_remove()
+        except IntegrationError as exc:
+            results[index] = replace(item, error=f"{item.integration.container} ({item.label}): {exc}")
+    return results
+
+
+def _integration_line(item: _IntegrationContainer) -> str:
+    prefix = f"Docker container {item.integration.container} on {item.label}"
+    return {
+        "ours": f"{prefix} (stop and remove)",
+        "absent": f"{prefix} (not present)",
+        "not_ours": f"{prefix} (not created by this data folder; left alone)",
+        "unavailable": f"{prefix} (engine is not running or not reachable; not checked)",
+    }[item.state]
+
+
+def _clean_integration_containers(home: Path, failures: list[str]) -> None:
+    try:
+        results = _remove_integration_containers(home)
+    except docker_cli.DockerError as exc:
+        failures.append(str(exc))
+        return
+    for item in results:
+        name = item.integration.container
+        if item.error is not None:
+            failures.append(item.error)
+        elif item.state == "ours":
+            print(f"Removed container {name} ({item.label}).")
+        elif item.state == "unavailable" and item.engine is None:
+            print(
+                f"Notisbook: {item.label} is not running; container {name} was not checked there. If it exists "
+                f"and is yours, remove it later with: docker rm -fv {name}",
+                file=sys.stderr,
+            )
+        elif item.state == "unavailable":
+            failures.append(
+                f"{name} ({item.label}): could not inspect the container; if it exists and is yours, "
+                f"remove it with: docker rm -fv {name}"
+            )
+
+
 def _docker_spec_is_ours(spec_dir: Path) -> bool:
     """O kernelspec Docker em `spec_dir` aponta para o Python deste ambiente (que está prestes a sumir)."""
     return docker_kernelspec.is_ours_at(spec_dir, docker_catalog.CATALOG[0])
@@ -223,7 +305,9 @@ def _container_line(item: _EngineContainer) -> str:
     }[item.state]
 
 
-def _print_inventory(home: Path, env: toolenv.ToolEnv, containers: list[_EngineContainer]) -> None:
+def _print_inventory(
+    home: Path, env: toolenv.ToolEnv, containers: list[_EngineContainer], integration_containers: list[_IntegrationContainer]
+) -> None:
     remove = [_Item(f"uv tool 'notisbook' {env.version}" if env.managed else "uv tool 'notisbook' (not installed as a uv tool; skipped)")]
     dist = _dist_dir()
     if dist is not None:
@@ -231,6 +315,7 @@ def _print_inventory(home: Path, env: toolenv.ToolEnv, containers: list[_EngineC
     remove += [_Item(str(p), _path_size(p)) for p in _remove_paths(home)]
     remove += [_Item(f"Jupyter kernel '{name}'") for name in _kernel_names(home)]
     remove += [_Item(_container_line(item)) for item in containers]
+    remove += [_Item(_integration_line(item)) for item in integration_containers]
     print("Notisbook will REMOVE:")
     for item in remove:
         print(f"  - {item.label}" + (f" ({_human(item.size)})" if item.size is not None else ""))
@@ -330,6 +415,7 @@ def _clean_dist(failures: list[str]) -> None:
 def _clean_home(home: Path) -> list[str]:
     failures: list[str] = []
     _clean_container(home, failures)
+    _clean_integration_containers(home, failures)
     _clean_kernels(home, failures)
     reason = _home_skip_reason(home)
     if reason is not None:
@@ -355,7 +441,7 @@ def run(*, assume_yes: bool) -> int:
     if env.orphaned:
         print("Notisbook: `uv` was not found in PATH, so the tool cannot be removed. Install or expose uv and retry.", file=sys.stderr)
         return 1
-    _print_inventory(home, env, _assess_containers(home))
+    _print_inventory(home, env, _assess_containers(home), _assess_integration_containers(home))
     if not _confirmed(assume_yes):
         return 1
     try:

@@ -1,4 +1,4 @@
-"""CLI entry point: `notisbook [--port N] [--root DIR] [--no-browser]`, `notisbook update [--version X.Y.Z]`, `notisbook uninstall [--yes]`, `notisbook --install-default-runtimes`, `notisbook --runtimes-summary` and `notisbook --seed-samples [--if-missing]`."""
+"""CLI entry point: `notisbook [--port N] [--root DIR] [--no-browser]`, `notisbook update [--version X.Y.Z]`, `notisbook uninstall [--yes]`, `notisbook --install-default-runtimes`, `notisbook --runtimes-summary` and `notisbook --seed-samples [--if-missing]` (hidden: `--sync-integrations`), `notisbook integrations list` and `notisbook integrations kafka deploy|status|enable|disable|remove`."""
 
 import argparse
 import dataclasses
@@ -28,6 +28,10 @@ from .config import (
     default_home,
     ensure_home,
 )
+from .integrations import cli as integrations_cli
+from .integrations import home as integrations_home
+from .integrations.catalog import INTEGRATIONS
+from .integrations.docker_ops import DockerOps, ForeignContainerError, IntegrationError
 from .maintenance import (
     runtimes_bootstrap,
     runtimes_summary,
@@ -41,7 +45,7 @@ from .notislake.supervisor import NotislakeSupervisor, StartError
 from .onboarding import run_onboarding, saved_or_default_root
 from .runtimes.docker import catalog as docker_catalog
 from .runtimes.docker import cli as docker_cli
-from .runtimes.docker.engine import standalone_resolver, use_engine
+from .runtimes.docker.engine import Engine, standalone_resolver, use_engine
 from .runtimes.docker.service import inspect_container, mounted_from
 
 # Prazo para a aba/WebSockets abertos soltarem o servidor: sem ele o 1º Ctrl+C espera sem limite e o 2º
@@ -86,6 +90,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="copy the bundled sample notebooks missing from the active notebooks folder and exit (starts no server)",
     )
     parser.add_argument(
+        "--sync-integrations",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--if-missing",
         action="store_true",
         help="with --seed-samples: do nothing if the notebooks folder already exists",
@@ -95,6 +104,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     update_cmd.add_argument("--version", dest="target_version", metavar="X.Y.Z", help="release to install (default: latest)")
     uninstall_cmd = commands.add_parser("uninstall", help="remove Notisbook and keep your data folder")
     uninstall_cmd.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    integrations_cli.register(commands)
     args = parser.parse_args(argv)
     actions = [
         flag
@@ -104,6 +114,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             ("--install-default-runtimes", args.install_default_runtimes),
             ("--runtimes-summary", args.runtimes_summary),
             ("--seed-samples", args.seed_samples),
+            ("--sync-integrations", args.sync_integrations),
         )
         if active
     ]
@@ -117,6 +128,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--runtimes-summary cannot be combined with server options")
     if args.seed_samples and _serve_options_set(args):
         parser.error("--seed-samples cannot be combined with server options")
+    if args.sync_integrations and _serve_options_set(args):
+        parser.error("--sync-integrations cannot be combined with server options")
     if args.if_missing and not args.seed_samples:
         parser.error("--if-missing requires --seed-samples")
     if args.port is None:
@@ -138,6 +151,7 @@ def _server_flags_set(args: argparse.Namespace) -> bool:
         or args.install_default_runtimes
         or args.runtimes_summary
         or args.seed_samples
+        or args.sync_integrations
         or args.if_missing
     )
 
@@ -204,6 +218,8 @@ def _resolve_root(cli_root: Path | None, home: Path) -> tuple[Path, str, bool]:
 def _stop_owned_containers() -> None:
     """Fallback síncrono pós-servidor: para (nunca remove) containers do catálogo com label de dono e ainda rodando.
 
+    Também apaga (stop + rm) os containers das integrações deste home, em paralelo com a parada dos runtimes.
+
     Percorre toda engine alcançável (Docker Desktop e Colima) e pula as paradas com aviso (as não instaladas, sem
     aviso). Só toca o container desta pasta de dados (label `notisbook.home`). Idempotente: o
     lifespan normalmente já parou tudo. SIGINT é ignorado aqui (prazo total limitado) para um Ctrl+C a mais
@@ -223,11 +239,36 @@ def _stop_owned_containers() -> None:
         for label in survey.stopped:
             print(f"Notisbook: {label} não está em execução; containers dos runtimes nele não foram verificados.", file=sys.stderr)
         for engine in survey.reachable:
+            # Em paralelo com a parada dos runtimes, para as duas paradas limpas caberem no mesmo prazo.
+            integrations_thread = _start_integrations_removal(engine, default_home())
             with use_engine(engine):
-                if not _stop_owned_in_engine(engine.label, deadline, default_home()):
-                    return
+                in_time = _stop_owned_in_engine(engine.label, deadline, default_home())
+            integrations_thread.join(timeout=max(1.0, deadline - time.monotonic()))
+            if integrations_thread.is_alive():
+                print(f"Notisbook: prazo esgotado; verifique as integrações Docker ({engine.label}).", file=sys.stderr)
+                return
+            if not in_time:
+                return
     finally:
         signal.signal(signal.SIGINT, previous)
+
+
+def _start_integrations_removal(engine: Engine, home: Path) -> threading.Thread:
+    """Thread (daemon) que apaga os containers das integrações deste home na engine; alheios e de outro home ficam."""
+    thread = threading.Thread(target=_remove_integrations_in_engine, args=(engine, home), name="integrations-fallback", daemon=True)
+    thread.start()
+    return thread
+
+
+def _remove_integrations_in_engine(engine: Engine, home: Path) -> None:
+    for integration in INTEGRATIONS:
+        try:
+            if DockerOps(integration, home, engine).stop_and_remove():
+                print(f"Notisbook: container {integration.container} ({engine.label}) removido.", file=sys.stderr, flush=True)
+        except ForeignContainerError:
+            continue
+        except IntegrationError as exc:
+            print(f"Notisbook: não foi possível remover o container {integration.container} ({engine.label}): {exc}.", file=sys.stderr)
 
 
 def _stop_owned_in_engine(label: str, deadline: float, home: Path) -> bool:
@@ -346,6 +387,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(update.run(args.target_version))
     if args.command == "uninstall":
         sys.exit(uninstall.run(assume_yes=args.yes))
+    if args.command == "integrations":
+        sys.exit(integrations_cli.run(args))
     if args.check_storage:
         sys.exit(_check_storage())
     if args.stop_running:
@@ -356,6 +399,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(runtimes_summary.run())
     if args.seed_samples:
         sys.exit(samples_seed.run(if_missing=args.if_missing))
+    if args.sync_integrations:
+        sys.exit(integrations_home.run_sync())
     signals = _ShutdownSignals()
     signals.install()
     try:
