@@ -64,7 +64,7 @@ async def _guarded(call: Any, runtime: catalog.DockerRuntime) -> None:
     try:
         await call(runtime)
     except SessionsActive as exc:
-        raise HTTPException(409, "O runtime tem sessões de kernel ativas; feche-as antes") from exc
+        raise HTTPException(409, "O runtime tem sessões de kernel ou terminais abertos; feche-os antes") from exc
     except InstallInProgress as exc:
         raise HTTPException(409, "Há outra operação em andamento neste runtime") from exc
     except DockerUnavailable as exc:
@@ -92,7 +92,9 @@ async def list_runtimes(service: Service, connections_dir: ConnectionsDir = None
 
 
 @router.post("/runtimes/{key}/install", status_code=202)
-async def install_runtime(key: str, service: Service, body: InstallBody | None = None) -> dict[str, str]:
+async def install_runtime(
+    key: str, service: Service, kernels: Kernels, body: InstallBody | None = None
+) -> dict[str, str]:
     runtime = _runtime(key)
     options = body or InstallBody()
     try:
@@ -101,6 +103,8 @@ async def install_runtime(key: str, service: Service, body: InstallBody | None =
         raise _rejected(exc) from exc
     except OSError as exc:
         raise HTTPException(500, "Não foi possível preparar as pastas do runtime") from exc
+    if options.recreate:
+        await kernels.close_detached_terminals({runtime.kernel_name})
     try:
         job = service.start_install(runtime, plan, options.recreate)
     except SessionsActive as exc:
@@ -111,13 +115,17 @@ async def install_runtime(key: str, service: Service, body: InstallBody | None =
 
 
 @router.post("/runtimes/{key}/stop", status_code=204)
-async def stop_runtime(key: str, service: Service) -> None:
-    await _guarded(service.stop, _runtime(key))
+async def stop_runtime(key: str, service: Service, kernels: Kernels) -> None:
+    runtime = _runtime(key)
+    await kernels.close_detached_terminals({runtime.kernel_name})
+    await _guarded(service.stop, runtime)
 
 
 @router.post("/runtimes/{key}/restart", status_code=204)
-async def restart_runtime(key: str, service: Service) -> None:
-    await _guarded(service.restart, _runtime(key))
+async def restart_runtime(key: str, service: Service, kernels: Kernels) -> None:
+    runtime = _runtime(key)
+    await kernels.close_detached_terminals({runtime.kernel_name})
+    await _guarded(service.restart, runtime)
 
 
 @router.get("/runtimes/{key}/details")

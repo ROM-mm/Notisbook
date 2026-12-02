@@ -166,7 +166,7 @@ async def remove_version(version: str, installer: Installer, kernels: Kernels) -
     _check_version(version)
     await kernels.close_detached_terminals(_kernel_names(version, installer))
     if _has_session(version, installer, kernels):
-        raise HTTPException(409, f"DuckDB {version} has an active kernel session")
+        raise HTTPException(409, f"DuckDB {version} has an active kernel session or open terminals")
     try:
         removal = installer.remove(version)
     except InstallInProgress as exc:

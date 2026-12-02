@@ -107,7 +107,7 @@ async def remove_version(version: str, installer: Installer, kernels: Kernels) -
     name = kernel_name(version)
     await kernels.close_detached_terminals({name})
     if kernels.has_session(name):
-        raise HTTPException(409, f"Spark {version} has an active kernel session")
+        raise HTTPException(409, f"Spark {version} has an active kernel session or open terminals")
     try:
         removal = installer.remove(version)
     except InstallInProgress as exc:
