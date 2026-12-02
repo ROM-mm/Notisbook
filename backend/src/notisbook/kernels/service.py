@@ -83,6 +83,7 @@ from ..spark.kernelspec import (
     python_usable,
     s3a_plan,
 )
+from ..terminals.environment import TerminalRuntime, runtime_for_docker, runtime_from_kernelspec
 from .catalog_hook import build_ensure_code as build_catalog_ensure_code
 from .catalog_hook import build_http_ensure_code as build_catalog_http_ensure_code
 from .languages import CELL_LANGUAGE_LABELS, CellLanguage
@@ -1321,6 +1322,26 @@ class KernelService:
         if any(spec.kernel_name == DUCKDB_KERNEL_NAME for spec in managed):
             return DUCKDB_KERNEL_NAME
         return managed[0].kernel_name
+
+    async def terminal_runtime(self, kernel_name: str) -> TerminalRuntime:
+        """Runtime que o terminal ativa para `kernel_name` (kernel.json do Spark/DuckDB, ou o Glue); nada é iniciado.
+
+        Mesmas recusas do `create`: `KernelNotFound` e `RuntimeNotInstalled`. O alias `duckdb` é resolvido.
+        """
+        kernel_name = self.resolve_kernel_name(kernel_name)
+        if kernel_name not in self._managed_kernel_names():
+            raise self._unmanaged_error(kernel_name)
+        if (docker_runtime := docker_catalog.by_kernel_name(kernel_name)) is not None:
+            return runtime_for_docker(docker_runtime)
+        try:
+            spec = await asyncio.to_thread(self._specs.get_kernel_spec, kernel_name)
+        except NoSuchKernel as exc:
+            raise KernelNotFound(kernel_name) from exc
+        if not self._interpreter_ready(spec):
+            raise RuntimeNotInstalled(kernel_name)
+        metadata = getattr(spec, "metadata", None)
+        kind = "duckdb" if runtime_kind(kernel_name, metadata, docker=False) == "duckdb" else "spark"
+        return runtime_from_kernelspec(kernel_name, kind, list(spec.argv), getattr(spec, "env", None), metadata)
 
     async def create(
         self, path: str, kernel_name: str, cwd: Path | None = None, target: Path | None = None
