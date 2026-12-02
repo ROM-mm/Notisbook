@@ -202,11 +202,13 @@ class NotebookStore:
         return self._entry(target)
 
     def rename(self, rel: str, new_rel: str) -> Entry:
-        source = self.resolve(rel)
-        dest = self.resolve(new_rel)
-        if source == self.root:
+        norm = self._clean(rel)
+        if norm == ".":
             raise InvalidPath("Cannot rename the root")
-        if not source.exists():
+        dest = self.resolve(new_rel)
+        # Origem sem seguir o link (como em `delete`): um symlink é renomeado, não o alvo.
+        source = self.resolve(posixpath.dirname(norm)) / posixpath.basename(norm)
+        if not os.path.lexists(source):
             raise NotFound(rel)
         self._require_visible(rel)
         self._require_visible(new_rel)
@@ -214,10 +216,12 @@ class NotebookStore:
             raise Conflict("Destination already exists")
         if not dest.parent.is_dir():
             raise NotFound("Destination directory does not exist")
-        if source.is_dir() and dest.is_relative_to(source):
+        if source.is_dir() and not source.is_symlink() and dest.is_relative_to(source):
             raise InvalidPath("Cannot move a directory into itself")
         # Not race-free: os.rename overwrites silently if dest appears after the check.
         os.rename(source, dest)
+        if dest.is_symlink() and not dest.exists():  # link quebrado: não há alvo para `stat`
+            return Entry(dest.name, self._relpath(dest), "file", dest.lstat().st_mtime, None)
         return self._entry(dest)
 
     def blocking_paths(self, rel: str) -> list[Path]:

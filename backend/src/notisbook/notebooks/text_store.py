@@ -62,30 +62,40 @@ class TextFileStore:
     def __init__(self, store: NotebookStore) -> None:
         self._store = store
 
-    def _target(self, rel: str) -> Path:
-        """Resolve dentro da raiz e aceita só segmentos visíveis e extensões permitidas."""
+    def _target(self, rel: str) -> tuple[str, Path]:
+        """Resolve dentro da raiz; exige segmentos visíveis e extensão permitida no pedido e no alvo real.
+
+        Devolve o caminho pedido normalizado e o arquivo real (symlink seguido), já revalidado.
+        """
         norm = self._store._clean(rel)
         if norm == "." or any(part.startswith(".") for part in norm.split("/")):
             raise InvalidPath("Hidden or empty paths are not allowed")
         target = self._store.resolve(norm)
-        if posixpath.splitext(norm)[1].lower() not in ALLOWED_SUFFIXES:
+        real_parts = target.relative_to(self._store.root).parts
+        if any(part.startswith(".") for part in real_parts):
+            raise InvalidPath("Hidden or empty paths are not allowed")
+        if (
+            posixpath.splitext(norm)[1].lower() not in ALLOWED_SUFFIXES
+            or target.suffix.lower() not in ALLOWED_SUFFIXES
+        ):
             raise UnsupportedFile("File type is not supported")
-        return target
+        return norm, target
 
-    def _existing(self, rel: str) -> Path:
-        target = self._target(rel)
+    def _existing(self, rel: str) -> tuple[str, Path]:
+        norm, target = self._target(rel)
         if not target.exists():
             raise NotFound(rel)
         if not target.is_file():
             raise InvalidPath("Not a file")
-        return target
+        return norm, target
 
-    def _describe(self, target: Path, content: str, readonly: bool) -> TextFile:
+    @staticmethod
+    def _describe(norm: str, target: Path, content: str, readonly: bool) -> TextFile:
         st = target.stat()
-        return TextFile(self._store._relpath(target), content, readonly, st.st_size, st.st_mtime)
+        return TextFile(norm, content, readonly, st.st_size, st.st_mtime)
 
     def read(self, rel: str) -> TextFile:
-        target = self._existing(rel)
+        norm, target = self._existing(rel)
         size = target.stat().st_size
         if size > HARD_LIMIT:
             raise TooLarge("File is too large to open")
@@ -94,11 +104,11 @@ class TextFileStore:
             text, readonly = raw.decode("utf-8"), size > EDITABLE_LIMIT
         except UnicodeDecodeError:
             text, readonly = raw.decode("utf-8", errors="replace"), True
-        return self._describe(target, text, readonly)
+        return self._describe(norm, target, text, readonly)
 
     def write(self, rel: str, content: str) -> TextFile:
         """Grava por cima (última escrita vence), de forma atômica; recusa arquivo só leitura."""
-        target = self._existing(rel)
+        norm, target = self._existing(rel)
         try:
             data = content.encode("utf-8")
         except UnicodeEncodeError as exc:
@@ -112,15 +122,15 @@ class TextFileStore:
         except UnicodeDecodeError as exc:
             raise ReadOnlyFile("File is read-only (not UTF-8)") from exc
         self._store._atomic_write(target, content)
-        return self._describe(target, content, False)
+        return self._describe(norm, target, content, False)
 
     def create(self, rel: str) -> TextFile:
-        target = self._target(rel)
+        norm, target = self._target(rel)
         if target.exists():
             raise Conflict("Already exists")
         if not target.parent.is_dir():
             raise NotFound("Parent directory does not exist")
-        suffix = target.suffix.lower()
-        content = PIPELINE_TEMPLATE if target.name.lower() in PIPELINE_NAMES else TEMPLATES[suffix]
+        name = posixpath.basename(norm).lower()
+        content = PIPELINE_TEMPLATE if name in PIPELINE_NAMES else TEMPLATES[posixpath.splitext(name)[1]]
         self._store._atomic_write(target, content)
-        return self._describe(target, content, False)
+        return self._describe(norm, target, content, False)
