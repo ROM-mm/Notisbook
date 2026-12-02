@@ -138,6 +138,11 @@ class NotebookStore:
         if self.is_hidden(self.clean(rel).split("/")):
             raise InvalidPath("Hidden paths cannot be renamed")
 
+    def _require_visible_parent(self, parent: Path) -> None:
+        """Recusa pasta-pai real oculta (ex.: link visível apontando para `.git`); a raiz é visível."""
+        if self.is_hidden(parent.relative_to(self.root).parts):
+            raise InvalidPath("Hidden paths cannot be modified")
+
     @staticmethod
     def _require_notebook_name(target: Path) -> None:
         if target.suffix != NOTEBOOK_SUFFIX:
@@ -218,6 +223,8 @@ class NotebookStore:
             raise NotFound(rel)
         self._require_visible(rel)
         self._require_visible(new_rel)
+        self._require_visible_parent(source.parent)
+        self._require_visible_parent(dest.parent)
         if dest.exists():
             raise Conflict("Destination already exists")
         if not dest.parent.is_dir():
@@ -250,6 +257,7 @@ class NotebookStore:
         if self.is_hidden(norm.split("/")):
             raise InvalidPath("Hidden paths cannot be deleted")
         parent = self.resolve(posixpath.dirname(norm))
+        self._require_visible_parent(parent)
         target = parent / posixpath.basename(norm)
         if not os.path.lexists(target):
             raise NotFound(rel)
