@@ -5,8 +5,8 @@
  * a aba do editor e nos demais (ex.: `.csv`) só seleciona. O ícone de arquivo comum vem do mapeamento
  * único `fileFormatIcon` (genérico quando o formato não tem ícone); a extensão aparece uma vez só, no
  * próprio nome.
- * Menu de contexto: em pasta e na área vazia, New folder / New file… / New notebook; em qualquer item,
- * Rename / Delete. Foco por roving tabindex. Rename e rascunhos de nova pasta/arquivo usam `NameInput` inline.
+ * Menu de contexto: em pasta e na área vazia, New folder / New file… / New notebook; só em pasta (nunca em
+ * arquivo nem na área vazia), SDP deploy; em qualquer item, Rename / Delete. Foco por roving tabindex. Rename e rascunhos de nova pasta/arquivo usam `NameInput` inline.
  */
 import { type KeyboardEvent, type MouseEvent, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type ContentEntry, isTextFilePath, NEW_FILE_HINT } from "../../api";
@@ -40,6 +40,10 @@ export interface NotebookTreeProps {
   onCancelDraft: () => void;
   onStartRename: (entry: ContentEntry) => void;
   onDelete: (entry: ContentEntry) => void;
+  /** Publica o projeto SDP da pasta (menu de contexto de pasta: SDP deploy). Sem ele, o item não aparece. */
+  onSdpDeploy?: (entry: ContentEntry) => void;
+  /** Deploy SDP em andamento: o item fica desabilitado até terminar. */
+  sdpDeployBusy?: boolean;
   /** Chamado após o commit em que o texto das linhas pode ter mudado de largura. */
   onContentChange?: () => void;
 }
@@ -105,6 +109,8 @@ export function NotebookTree({
   onCancelDraft,
   onStartRename,
   onDelete,
+  onSdpDeploy,
+  sdpDeployBusy = false,
   onContentChange,
 }: NotebookTreeProps) {
   const dirs = useNotebookTree((s) => s.dirs);
@@ -183,6 +189,15 @@ export function NotebookTree({
         { label: "New file…", onSelect: () => onStartCreate(dir, "file") },
         { label: "New notebook", onSelect: () => onNewNotebook(dir) },
       );
+    }
+    // Só no menu de uma pasta da árvore: arquivo (`entry.type !== "dir"`) e área vazia (`entry === null`) ficam sem ele.
+    if (entry !== null && entry.type === "dir" && onSdpDeploy) {
+      items.push("separator", {
+        label: "SDP deploy",
+        disabled: sdpDeployBusy,
+        testId: "files-sdp-deploy",
+        onSelect: () => onSdpDeploy(entry),
+      });
     }
     if (entry !== null) {
       if (items.length > 0) items.push("separator");

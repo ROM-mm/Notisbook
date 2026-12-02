@@ -9,6 +9,9 @@
  * passam ao caminho novo sem fechar; só um documento aberto não pode virar um formato que o editor não abre. Excluir vale com o item
  * aberto ou não: um diálogo do app confirma uma vez, avisando as abas que fecham (alteração não salva perdida,
  * kernel e terminais encerrados); confirmado, fecha as abas sob o caminho e só então pede o DELETE.
+ * "SDP deploy" (menu de pasta) publica o projeto SDP da pasta (`POST /api/sdp/deploy`) e mostra o job no corpo do
+ * cartão: barra por fase pelo WS de eventos, com recurso ao `GET /api/jobs/{id}` se o stream cair; erro síncrono e
+ * falha do job aparecem com o texto do backend como veio e, no sucesso, a linha final (destino e contagens).
  * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto
  * (de notebook ou da raiz), a cada `AUTO_REFRESH_MS` — arquivos criados no shell aparecem sem Reload.
  */
@@ -20,7 +23,9 @@ import {
   createTextFile,
   deleteEntry,
   errorMessage,
+  getJob,
   isTextFilePath,
+  type Job,
   NEW_FILE_HINT,
   newFileKind,
   renameEntry,
@@ -28,6 +33,7 @@ import {
 } from "../../api";
 import { chooseDirectory } from "../../api/files";
 import { putNotebooksRoot, validateNotebooksRoot } from "../../api/notebooksRoot";
+import { deploySdpProject } from "../../api/sdp";
 import { basename, dirname, joinPath, NOTEBOOK_EXT } from "../../lib/paths";
 import { useLayout } from "../../state/layout";
 import { selectTargetDir, useNotebookTree } from "../../state/notebookTree";
@@ -51,11 +57,14 @@ import {
   useWorkspace,
 } from "../../state/workspace";
 import dlg from "../../styles/dialog.module.css";
+import { JobStream } from "../../ws/jobs";
 import { ConfirmDialog } from "../shell/ConfirmDialog";
 import { FolderIcon, PlusIcon, RefreshIcon } from "../shell/icons";
 import { CardTitle } from "../data/CardTitle";
 import { DirectoryPicker } from "../data/DirectoryPicker";
 import cardStyles from "../data/DataPanel.module.css";
+import { type JobLabels, JobProgress } from "../spark/JobProgress";
+import type { InstallJob } from "../spark/useSparkData";
 import styles from "./FileBrowser.module.css";
 import { type CreateEntryKind, type Draft, NotebookTree } from "./NotebookTree";
 
@@ -76,6 +85,82 @@ const IN_USE_DETAIL = "Path is in use by a running session";
 const IN_USE_RETRIES = 10;
 const IN_USE_RETRY_MS = 500;
 const DELETE_DIALOG_TEST_ID = "files-delete-dialog";
+
+/** Intervalo da consulta ao job de deploy SDP quando o stream de eventos cai. */
+const SDP_POLL_MS = 1000;
+
+/** Fases do job de deploy SDP (`phases` do 202) → texto do estado enquanto roda. */
+const SDP_PHASE_LABEL: Record<string, string> = {
+  validate: "Validating project",
+  buckets: "Creating buckets",
+  upload: "Uploading files",
+  cleanup: "Removing leftovers",
+};
+
+/** Deploy SDP de uma pasta: POST em voo (`job` e `error` nulos), erro síncrono (`error`) ou job acompanhado (`job`). */
+interface SdpDeploy {
+  /** Nome da pasta do projeto (o caminho relativo à raiz vai só no POST). */
+  name: string;
+  /** Erro síncrono do POST (422/409/4xx/503), com o texto do backend como veio. */
+  error: string | null;
+  job: InstallJob | null;
+}
+
+function isSdpDeployRunning(deploy: SdpDeploy | null): boolean {
+  return deploy !== null && deploy.error === null && (deploy.job === null || deploy.job.status === "running");
+}
+
+/** Estado do job lido por `GET /api/jobs/{id}` (o log inclui o evento `done`, que não é linha de fase). */
+function sdpJobPatch(job: Job): Partial<InstallJob> {
+  const lines = job.log.filter((l) => l.phase !== "done");
+  const progress = lines.reduce((p, l) => (typeof l.progress === "number" ? Math.max(p, l.progress) : p), 0);
+  if (job.state === "succeeded") return { lines, phase: lines[lines.length - 1]?.phase ?? null, progress: 1, status: "succeeded", message: "succeeded" };
+  if (job.state === "failed") return { lines, phase: lines[lines.length - 1]?.phase ?? null, progress, status: "failed", message: job.error ?? "failed" };
+  return { lines, phase: lines[lines.length - 1]?.phase ?? null, progress, status: "running" };
+}
+
+/** Painel do deploy SDP no corpo do cartão: aguardando o POST, erro síncrono ou o job (barra, log e linha final). */
+function SdpDeployPanel({ deploy, onDismiss }: { deploy: SdpDeploy; onDismiss: () => void }) {
+  if (deploy.error !== null) {
+    return (
+      <div className={styles.error} role="alert" data-testid="files-sdp-deploy-error">
+        <strong>
+          SDP deploy · <code>{deploy.name || "/"}</code>
+        </strong>
+        <span data-testid="files-sdp-deploy-error-text">{deploy.error}</span>
+        <button type="button" className="btn" onClick={onDismiss}>
+          Close
+        </button>
+      </div>
+    );
+  }
+  const { job } = deploy;
+  if (job === null) {
+    return (
+      <p className={styles.notice} role="status" data-testid="files-sdp-deploy-starting">
+        Starting SDP deploy of <code>{deploy.name || "/"}</code>…
+      </p>
+    );
+  }
+  const labels: JobLabels = {
+    running: job.phase ? (SDP_PHASE_LABEL[job.phase] ?? job.phase) : "Starting…",
+    succeeded: "Deploy complete",
+    failed: "Deploy failed",
+    log: "SDP deploy log",
+  };
+  // A última linha do job de sucesso é "Deploy concluído em <alvo>: N arquivo(s) enviado(s), M sobra(s) removida(s)".
+  const summary = job.status === "succeeded" ? (job.lines[job.lines.length - 1]?.line ?? null) : null;
+  return (
+    <div data-testid="files-sdp-deploy-panel">
+      <JobProgress job={job} title={`SDP deploy · ${deploy.name || "/"}`} labels={labels} onDismiss={onDismiss} />
+      {summary ? (
+        <p className={styles.notice} role="status" data-testid="files-sdp-deploy-summary">
+          {summary}
+        </p>
+      ) : null}
+    </div>
+  );
+}
 
 /** Exclusão pendente de confirmação e o que ela fecha (abas sob o caminho, com o que se perde em cada uma). */
 interface PendingDelete {
@@ -172,6 +257,11 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
   const [deleting, setDeleting] = useState<PendingDelete | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [sdpDeploy, setSdpDeploy] = useState<SdpDeploy | null>(null);
+  /** Identifica o deploy corrente: respostas de um deploy dispensado ou substituído são ignoradas. */
+  const sdpRun = useRef(0);
+  const sdpStream = useRef<JobStream | null>(null);
+  const sdpPoll = useRef<number | undefined>(undefined);
   const sectionRef = useRef<HTMLElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const widthManual = useLayout((s) => s.rightPanelWidthManual);
@@ -241,6 +331,16 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
   }, []);
 
   useTreeAutoRefresh();
+
+  // Desmontar o cartão encerra o acompanhamento do deploy (o job segue no backend).
+  useEffect(
+    () => () => {
+      sdpRun.current += 1;
+      sdpStream.current?.close();
+      window.clearTimeout(sdpPoll.current);
+    },
+    [],
+  );
 
   // Diálogo de exclusão: o `showModal` (efeito do filho, roda antes) foca o primeiro botão (✕); leva o foco
   // ao Cancel, para Enter/Espaço por engano nunca excluírem.
@@ -508,6 +608,87 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     await tree.reload(dirname(entry.path));
   }
 
+  function stopSdpTracking() {
+    sdpStream.current?.close();
+    sdpStream.current = null;
+    window.clearTimeout(sdpPoll.current);
+    sdpPoll.current = undefined;
+  }
+
+  function patchSdpJob(run: number, patch: (job: InstallJob) => Partial<InstallJob>) {
+    if (run !== sdpRun.current) return;
+    setSdpDeploy((d) => (d && d.job ? { ...d, job: { ...d.job, ...patch(d.job) } } : d));
+  }
+
+  /** Recurso quando o stream cai sem `done`: consulta o job até ele terminar. */
+  function pollSdpJob(run: number, jobId: string, reason: string) {
+    getJob(jobId)
+      .then((job) => {
+        if (run !== sdpRun.current) return;
+        patchSdpJob(run, (j) => {
+          const patch = sdpJobPatch(job);
+          // O GET nunca regride o que o stream já mostrou.
+          return patch.lines && patch.lines.length < j.lines.length ? { ...patch, lines: j.lines } : patch;
+        });
+        if (job.state === "queued" || job.state === "running") {
+          sdpPoll.current = window.setTimeout(() => pollSdpJob(run, jobId, reason), SDP_POLL_MS);
+        }
+      })
+      .catch((err: unknown) => patchSdpJob(run, () => ({ status: "lost", message: `${reason}: ${errorMessage(err)}` })));
+  }
+
+  /** Falha do job: `job.error` traz o texto pronto; sem ele, fica a linha final do stream ("failed: <causa>"). */
+  function finishSdpFailure(run: number, jobId: string) {
+    getJob(jobId)
+      .then((job) => {
+        if (job.error) patchSdpJob(run, () => ({ message: job.error }));
+      })
+      .catch(() => undefined);
+  }
+
+  async function startSdpDeploy(entry: ContentEntry) {
+    if (isSdpDeployRunning(sdpDeploy)) return;
+    stopSdpTracking();
+    const run = ++sdpRun.current;
+    onExpand();
+    setSdpDeploy({ name: entry.name, error: null, job: null });
+    let jobId: string;
+    try {
+      jobId = (await deploySdpProject(entry.path)).job_id;
+    } catch (err) {
+      // `ApiError.message` já é o `detail.message` do backend, exibido como veio.
+      if (run === sdpRun.current) setSdpDeploy((d) => d && { ...d, error: errorMessage(err) });
+      return;
+    }
+    if (run !== sdpRun.current) return;
+    setSdpDeploy((d) => d && { ...d, job: { id: jobId, version: null, lines: [], phase: null, progress: 0, status: "running", message: null } });
+    sdpStream.current = new JobStream(jobId, {
+      // O servidor reenvia o log acumulado a cada (re)conexão.
+      onReset: () => patchSdpJob(run, () => ({ lines: [], phase: null })),
+      onEvent: (ev) =>
+        patchSdpJob(run, (j) => ({
+          lines: [...j.lines, ev],
+          phase: ev.phase,
+          progress: typeof ev.progress === "number" ? Math.max(j.progress, ev.progress) : j.progress,
+        })),
+      onDone: (succeeded, line) => {
+        sdpStream.current = null;
+        patchSdpJob(run, (j) => ({ status: succeeded ? "succeeded" : "failed", message: line, progress: succeeded ? 1 : j.progress }));
+        if (!succeeded) finishSdpFailure(run, jobId);
+      },
+      onAbort: (_info, reason) => {
+        sdpStream.current = null;
+        pollSdpJob(run, jobId, reason);
+      },
+    });
+  }
+
+  function dismissSdpDeploy() {
+    sdpRun.current += 1;
+    stopSdpTracking();
+    setSdpDeploy(null);
+  }
+
   return (
     <section
       className={`${cardStyles.section} ${collapsed ? cardStyles.sectionCollapsed : ""}`}
@@ -559,6 +740,8 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
             </p>
           ) : null}
 
+          {sdpDeploy ? <SdpDeployPanel deploy={sdpDeploy} onDismiss={dismissSdpDeploy} /> : null}
+
           {manual ? (
             <DirectoryPicker initialPath={root?.path ?? null} onSelect={(p) => void changeRoot(p)} onCancel={() => setManual(false)} />
           ) : null}
@@ -583,6 +766,8 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
               onCancelDraft={() => setDraft(null)}
               onStartRename={startRename}
               onDelete={startDelete}
+              onSdpDeploy={(entry) => void startSdpDeploy(entry)}
+              sdpDeployBusy={isSdpDeployRunning(sdpDeploy)}
             />
           </div>
         </>
