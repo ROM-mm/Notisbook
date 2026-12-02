@@ -31,6 +31,7 @@ from .kafka_admin import (
     validate_partitions,
     validate_topic_name,
 )
+from .kafka_produce import parse_jsonl, produce, read_input
 from .lock import LockBusyError, integration_lock
 
 _ACTIONS = ("deploy", "status", "enable", "disable", "remove")
@@ -374,5 +375,13 @@ def _topic_delete(integration: Integration, home: Path, args: argparse.Namespace
     return 0
 
 
-def _topic_produce(_integration: Integration, _home: Path, _args: argparse.Namespace) -> int:
-    raise CliError("produce ainda não está disponível")
+def _topic_produce(integration: Integration, home: Path, args: argparse.Namespace) -> int:
+    lines = parse_jsonl(read_input(integration, args.file, args.sample), args.key_field)
+    partitions = args.partitions if args.partitions is not None else TOPIC_DEFAULT_PARTITIONS
+    with _locked_ops(integration, home) as ops, _open_admin(integration, home, ops) as admin:
+        result = produce(
+            ops, admin, integrations_home.load_config(integration, home).port, args.name, lines,
+            keyed=args.key_field is not None, create=args.create, partitions=partitions,
+        )  # fmt: skip
+    print(f"{result.confirmed}/{result.sent} confirmadas no tópico {args.name}.")
+    return 0
