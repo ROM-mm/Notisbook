@@ -8,4 +8,5 @@ export * from "./notislake";
 export * from "./samples";
 export * from "./spark";
 export * from "./terminals";
+export * from "./textFiles";
 export * from "./types";
