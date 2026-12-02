@@ -186,6 +186,8 @@ class PtyProcess:
         self._closed = False
         self._terminating = False
         self._pending_write: asyncio.Future[None] | None = None
+        # Um escritor por vez: com o viewer substituído (4409) o antigo ainda pode estar esperando espaço no PTY.
+        self._write_lock = asyncio.Lock()
         self._loop.add_reader(master_fd, self._readable)
 
     @classmethod
@@ -273,17 +275,18 @@ class PtyProcess:
     async def write(self, data: bytes) -> None:
         """Entrega `data` ao processo, esperando o PTY ter espaço; levanta `PtyClosedError` se já fechou."""
         view = memoryview(data)
-        while view:
-            if self._closed:
-                raise PtyClosedError("terminal encerrado")
-            try:
-                written = os.write(self._fd, view)
-            except BlockingIOError:
-                await self._writable()
-                continue
-            except OSError as exc:
-                raise PtyClosedError("terminal encerrado") from exc
-            view = view[written:]
+        async with self._write_lock:
+            while view:
+                if self._closed:
+                    raise PtyClosedError("terminal encerrado")
+                try:
+                    written = os.write(self._fd, view)
+                except BlockingIOError:
+                    await self._writable()
+                    continue
+                except OSError as exc:
+                    raise PtyClosedError("terminal encerrado") from exc
+                view = view[written:]
 
     async def _writable(self) -> None:
         future: asyncio.Future[None] = self._loop.create_future()
@@ -297,9 +300,10 @@ class PtyProcess:
         try:
             await future
         finally:
-            self._pending_write = None
-            if not self._closed:
-                self._loop.remove_writer(self._fd)
+            if self._pending_write is future:
+                self._pending_write = None
+                if not self._closed:
+                    self._loop.remove_writer(self._fd)
 
     def resize(self, rows: int, cols: int) -> None:
         """Ajusta o tamanho (TIOCSWINSZ); o kernel avisa o grupo em primeiro plano com SIGWINCH."""
