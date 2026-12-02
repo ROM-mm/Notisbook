@@ -109,15 +109,21 @@ export interface TerminalResizeFrame {
 }
 export type TerminalClientFrame = TerminalResizeFrame;
 
-/** Primeiro frame de toda conexão; em seguida vem o replay binário do ring buffer. */
+/**
+ * Primeiro frame de toda conexão; em seguida vem o replay binário do ring buffer. O shell da raiz
+ * do FILES não pertence a notebook nem ativa runtime: nele `notebook`, `kernel_name` e `runtime`
+ * chegam `null`.
+ */
 export interface TerminalAttachedFrame {
   type: "attached";
   id: string;
-  notebook: string;
-  kernel_name: string;
-  /** Rótulo do runtime, ex.: `spark-4.1.4`. */
-  runtime: string;
+  notebook: string | null;
+  kernel_name: string | null;
+  /** Rótulo do runtime, ex.: `spark-4.1.4`; `null` no shell da raiz. */
+  runtime: string | null;
   cwd: string;
+  /** Shell local lançado (`zsh`, `bash`); ausente quando o backend não sabe (Glue: shell do container). */
+  shell?: string;
 }
 /** O shell foi relançado no runtime novo (mesmo id); o ring foi zerado. */
 export interface TerminalRestartedFrame {
@@ -143,7 +149,10 @@ export function parseTerminalFrame(raw: unknown): TerminalServerFrame | null {
   const f = raw as Record<string, unknown>;
   switch (f.type) {
     case "attached":
-      return typeof f.id === "string" && typeof f.runtime === "string" && typeof f.cwd === "string"
+      // `runtime` nulo é o shell da raiz: descartá-lo deixaria a sessão em "Connecting…" e sem resize.
+      return typeof f.id === "string" &&
+        (f.runtime === null || typeof f.runtime === "string") &&
+        typeof f.cwd === "string"
         ? (raw as TerminalAttachedFrame)
         : null;
     case "restarted":

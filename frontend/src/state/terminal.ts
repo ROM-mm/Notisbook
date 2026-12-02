@@ -288,12 +288,6 @@ function sameRuntime(a: string | null, b: string | null): boolean {
   return a === b || (a === "duckdb" && b.startsWith("duckdb")) || (b === "duckdb" && a.startsWith("duckdb"));
 }
 
-/** `shell` do frame `attached` (o mesmo `info` do POST), lido sem depender do tipo do protocolo. */
-function frameShell(frame: object): string | null {
-  const shell = (frame as { shell?: unknown }).shell;
-  return typeof shell === "string" ? shell : null;
-}
-
 /**
  * Notebook: as sessões seguem o runtime do `kernel`. Raiz: sem kernel, sem env e sem restart;
  * `newTerminal` cria na hora.
@@ -426,7 +420,7 @@ export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | 
             runtime: frame.runtime,
             kernelName: frame.kernel_name,
             cwd: frame.cwd,
-            shell: frameShell(frame),
+            shell: frame.shell ?? null,
             status: "open",
             notice: null,
           });
