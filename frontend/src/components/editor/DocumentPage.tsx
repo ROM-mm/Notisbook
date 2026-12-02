@@ -8,12 +8,9 @@
  * - Barra com "Save" (grava por cima; desabilitado em só leitura, salvando ou sem alteração) e
  *   "Cancel" (fecha a aba por `closeTab`, que já pede confirmação com alteração pendente).
  * - ⌘S/Ctrl+S salva enquanto a aba está montada (só a aba ativa monta), como no notebook.
- * - Só leitura (D7: não UTF-8 ou acima de 2 MiB): aviso, editor não editável e Save desabilitado.
- * - Highlight por extensão: `.py`/`.sql` com a mesma linguagem e papéis das células; `.yaml`/`.yml`
- *   e `.json` com lang-yaml/lang-json; `.txt` sem linguagem. Tema e paleta são os das células
- *   (`notebookEditorTheme`, `--sx-code-*`).
- * - Fontes (D13): arquivos de código usam `--font-code` (Appearance › código); `.txt` usa
- *   `--font-sans` (Appearance › interface). Ver `--doc-font` em DocumentPage.module.css.
+ * - Só leitura (não UTF-8 ou acima de 2 MiB): aviso, editor não editável e Save desabilitado.
+ * - Highlight e tema são os das células (`notebookEditorTheme`, `--sx-code-*`); fonte de código
+ *   ou da interface conforme o tipo de arquivo (`--doc-font` em DocumentPage.module.css).
  */
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
@@ -21,7 +18,7 @@ import { json } from "@codemirror/lang-json";
 import { SQLDialect, sql } from "@codemirror/lang-sql";
 import { yaml } from "@codemirror/lang-yaml";
 import { bracketMatching, HighlightStyle, indentOnInput, indentUnit, syntaxHighlighting } from "@codemirror/language";
-import { EditorState, type Extension, Prec } from "@codemirror/state";
+import { EditorState, type Extension, Prec, type Text } from "@codemirror/state";
 import { drawSelection, EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
@@ -39,7 +36,10 @@ import styles from "./DocumentPage.module.css";
 
 type DocLanguage = "python" | "sql" | "yaml" | "json" | "text";
 
-/** Linguagem pela extensão (as extensões que abrem como documento, D8). */
+/**
+ * Linguagem pela extensão, entre as que abrem como documento: `.py`/`.sql` com a mesma linguagem e
+ * papéis das células, `.yaml`/`.yml` e `.json` com lang-yaml/lang-json, o resto (`.txt`) sem linguagem.
+ */
 function languageOf(path: string): DocLanguage {
   const name = basename(path).toLowerCase();
   if (name.endsWith(".py")) return "python";
@@ -95,6 +95,21 @@ const documentTheme = Prec.high(
     "&.cm-editor .cm-lineNumbers .cm-gutterElement": { padding: "0 var(--space-2) 0 var(--space-3)" },
   }),
 );
+
+/**
+ * `\r\n` quando é a única quebra do arquivo. Sem isso o CodeMirror normaliza para `\n`: o Save
+ * trocaria as quebras do arquivo inteiro e desfazer tudo nunca voltaria a "sem alteração". Arquivo
+ * com quebras misturadas fica no padrão (o separador do CodeMirror é um só). Com o separador fixo,
+ * só ele quebra linha: texto colado ou arrastado tem as quebras convertidas para não deixar `\n`
+ * solto dentro de uma linha.
+ */
+function lineSeparatorOf(text: string): Extension {
+  if (!text.includes("\r\n") || /(?<!\r)\n/.test(text)) return [];
+  return [
+    EditorState.lineSeparator.of("\r\n"),
+    EditorView.clipboardInputFilter.of((input) => input.replace(/\r\n?|\n/g, "\r\n")),
+  ];
+}
 
 const READONLY_NOTICE =
   "Read-only: this file is not valid UTF-8 or is larger than 2 MiB, so it opens without editing. Save is disabled.";
@@ -153,6 +168,7 @@ export function DocumentPage({ entry }: { entry: DocumentEntry }) {
     );
   }
 
+  // Código usa a fonte de código do Appearance; `.txt` é prosa e usa a fonte da interface.
   return (
     <div className={styles.page} data-font={language === "text" ? "ui" : "code"} data-testid="document-page">
       <div className={styles.bar}>
@@ -189,7 +205,8 @@ export function DocumentPage({ entry }: { entry: DocumentEntry }) {
 /**
  * CodeMirror do documento. Monta com o documento já carregado (`status === "ready"`); um novo
  * `load()` passa por "loading" e remonta, então o conteúdo só precisa ser lido na criação.
- * A rolagem fica em `entry.view.scrollTop` entre trocas de aba.
+ * Enquanto montado é o dono do texto em edição (`bindEditor`). A rolagem fica em
+ * `entry.view.scrollTop` entre trocas de aba.
  */
 function DocumentEditor({
   entry,
@@ -208,28 +225,45 @@ function DocumentEditor({
     const host = hostRef.current;
     if (!host) return;
     const store = entry.document;
-    const view = new EditorView({
-      parent: host,
-      state: EditorState.create({
-        doc: store.getState().content,
-        extensions: [
-          drawSelection({ drawRangeCursor: false }),
-          history(),
-          indentOnInput(),
-          bracketMatching(),
-          closeBrackets(),
-          lineNumbers(),
-          keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
-          languageExtension(language),
-          notebookEditorTheme,
-          documentTheme,
-          readonly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
-          EditorView.contentAttributes.of({ "aria-label": `Contents of ${name}` }),
-          EditorView.updateListener.of((u) => {
-            if (u.docChanged) store.getState().setContent(u.state.doc.toString());
-          }),
-        ],
-      }),
+    const { content, original } = store.getState();
+    // `dirty` compara a árvore de texto com a do disco (`Text.eq`), sem gerar a string a cada tecla;
+    // partindo do próprio documento inicial, a comparação pula os trechos que não mudaram.
+    let lastRead: { doc: Text; text: string } | null = null;
+    const state = EditorState.create({
+      doc: content,
+      extensions: [
+        lineSeparatorOf(content),
+        drawSelection({ drawRangeCursor: false }),
+        history(),
+        indentOnInput(),
+        bracketMatching(),
+        closeBrackets(),
+        lineNumbers(),
+        keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
+        languageExtension(language),
+        notebookEditorTheme,
+        documentTheme,
+        readonly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
+        EditorView.contentAttributes.of({ "aria-label": `Contents of ${name}` }),
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged) store.getState().markEdited(!u.state.doc.eq(savedDoc));
+        }),
+      ],
+    });
+    let savedDoc = content === original ? state.doc : state.toText(original);
+    const view = new EditorView({ parent: host, state });
+    const unbind = store.getState().bindEditor({
+      // `sliceDoc` junta as linhas com o separador do estado; o `Text` sozinho usaria sempre `\n`.
+      read: () => {
+        const doc = view.state.doc;
+        const text = view.state.sliceDoc();
+        lastRead = { doc, text };
+        return text;
+      },
+      saved: (text) => {
+        savedDoc = lastRead?.text === text ? lastRead.doc : view.state.toText(text);
+        return !view.state.doc.eq(savedDoc);
+      },
     });
     // Restaura depois do primeiro layout; só grava a rolagem de volta se ela chegou a ser restaurada.
     let restored = false;
@@ -241,6 +275,7 @@ function DocumentEditor({
     return () => {
       cancelAnimationFrame(frame);
       if (restored) entry.view.scrollTop = view.scrollDOM.scrollTop;
+      unbind();
       view.destroy();
     };
   }, [entry, language, readonly, name]);

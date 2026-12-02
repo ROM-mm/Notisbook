@@ -4,7 +4,8 @@
  * (`DocumentEntry`). A página do editor lê e escreve só por aqui.
  *
  * - `original`: conteúdo como está no disco (último GET ou último PUT bem-sucedido).
- * - `content`: conteúdo em edição; `dirty` = `content !== original`.
+ * - Com o editor montado, o texto em edição vive nele (`bindEditor`) e só vira string no save
+ *   e ao desmontar: remontar 2 MiB a cada tecla pesaria. `content` guarda o texto sem editor.
  * - `readonly` (do backend): não UTF-8 ou acima de 2 MiB → `save` recusa sem request.
  * - `save`: PUT grava por cima (última escrita vence). Edições feitas durante o PUT continuam
  *   `dirty` em relação ao que foi gravado.
@@ -17,6 +18,14 @@ import { ApiError, errorMessage } from "../api/http";
 import { getTextFile, saveTextFile } from "../api/textFiles";
 import type { LoadStatus } from "./notebook";
 
+/** Editor montado, dono do texto em edição enquanto existe. */
+export interface DocumentEditorBinding {
+  /** Texto atual, com as quebras de linha do arquivo. */
+  read: () => string;
+  /** `text` acabou de ser gravado no disco; devolve se o editor ainda difere dele. */
+  saved: (text: string) => boolean;
+}
+
 export interface DocumentState {
   /** Caminho do documento desta instância (fixo, relativo à raiz). */
   path: string;
@@ -27,7 +36,7 @@ export interface DocumentState {
 
   /** Conteúdo no disco (último carregamento ou último save). */
   original: string;
-  /** Conteúdo em edição. */
+  /** Conteúdo em edição sem editor montado; com editor, vale o do editor (`bindEditor`). */
   content: string;
   dirty: boolean;
   readonly: boolean;
@@ -40,7 +49,10 @@ export interface DocumentState {
 
   /** (Re)carrega do disco, descartando a edição em memória. */
   load: () => Promise<void>;
-  setContent: (content: string) => void;
+  /** Liga o editor montado; o retorno desliga e guarda o texto dele em `content`. */
+  bindEditor: (editor: DocumentEditorBinding) => () => void;
+  /** O editor mudou o texto; `dirty` é calculado por ele contra o conteúdo no disco. */
+  markEdited: (dirty: boolean) => void;
   /** PUT do conteúdo atual. Resolve `true` se gravou. */
   save: () => Promise<boolean>;
 }
@@ -66,6 +78,8 @@ export function createDocumentStore(path: string): DocumentStore {
   return createStore<DocumentState>((set, get) => {
     /** Descarta respostas de `load` que chegam depois de outro `load`. */
     let loadToken = 0;
+    /** Fora do estado reativo: trocar de editor não deve re-renderizar quem assina o store. */
+    let editor: DocumentEditorBinding | null = null;
 
     return {
       ...INITIAL,
@@ -73,6 +87,8 @@ export function createDocumentStore(path: string): DocumentStore {
 
       load: async () => {
         const token = ++loadToken;
+        // O texto do editor atual é descartado: ao desmontar ele não deve sobrescrever o recarregado.
+        editor = null;
         set({ ...INITIAL, status: "loading" });
         try {
           const file = await getTextFile(path);
@@ -96,27 +112,38 @@ export function createDocumentStore(path: string): DocumentStore {
         }
       },
 
-      setContent: (content) => {
+      bindEditor: (bound) => {
+        editor = bound;
+        return () => {
+          if (editor !== bound) return;
+          editor = null;
+          if (get().status === "ready") set({ content: bound.read() });
+        };
+      },
+
+      markEdited: (dirty) => {
         const s = get();
-        if (s.status !== "ready" || s.readonly || s.content === content) return;
-        set({ content, dirty: content !== s.original, saveError: null });
+        if (s.status !== "ready" || s.readonly) return;
+        if (s.dirty !== dirty || s.saveError !== null) set({ dirty, saveError: null });
       },
 
       save: async () => {
         const s = get();
         if (s.status !== "ready" || s.readonly || s.saving) return false;
-        const sent = s.content;
+        const sent = editor ? editor.read() : s.content;
         set({ saving: true, saveError: null });
         try {
           const file = await saveTextFile(path, sent);
-          set((cur) => ({
+          // O editor pode ter desmontado (troca de aba) ou mudado durante o PUT.
+          const dirty = editor ? editor.saved(sent) : get().content !== sent;
+          set({
             saving: false,
             lastSavedAt: Date.now(),
             original: sent,
-            dirty: cur.content !== sent,
+            dirty,
             size: file.size,
             mtime: file.mtime,
-          }));
+          });
           return true;
         } catch (err) {
           const msg =
