@@ -7,6 +7,10 @@ Enviado pelo stdin de `docker exec -i`; nunca importado pelo app. Modos (argv ap
   kill <tag>             SIGKILL no grupo do kernel de <tag> (validando PID+starttime)
   sweep                  `kill` para todas as tags registradas
   packages               JSON com a versão do Python e as distribuições instaladas
+  term-prepare <tag> <label>
+                         grava o rc do shell do terminal em /run/notisbook/term-<tag>.rc e imprime o caminho; o rc
+                         registra PID+starttime do shell em term-<tag>.pid e prefixa o prompt com (<label>)
+  term-kill <tag>        SIGKILL na sessão inteira do terminal <tag> e remove seus arquivos em /run/notisbook
 Saída 0 em sucesso; 2 uso inválido; 3 falha ao preparar o processo; 4 conn file inválido.
 """
 
@@ -28,6 +32,9 @@ TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 CONN_PORTS = ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")
 KILL_WAIT_S = 5.0
 RUN_OPTIONS = {"--cwd", "--s3a-closed", "--glue-uri"}
+# Terminais usam as tags `term-<tag>`: o mesmo registro `.pid` dos kernels, então `sweep` e `kill_tag` os alcançam.
+TERM_PREFIX = "term-"
+TERM_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,40}")
 # Raiz do bucket reservado; espelha `notislake.locations.MANAGED_ROOT` (o incontainer não importa `notisbook.*`). É o
 # warehouse do `glue_catalog`, que cria `<banco>/<tabela>` abaixo dela (ou usa o LocationUri do banco, quando existe).
 GLUE_ROOT_URI = "s3a://notisbook-managed"
@@ -256,6 +263,10 @@ def _conn_path(tag: str) -> str:
     return os.path.join(RUN_DIR, f"{tag}.json")
 
 
+def _rc_path(tag: str) -> str:
+    return os.path.join(RUN_DIR, f"{tag}.rc")
+
+
 def _stat_fields(pid: int) -> list[str] | None:
     """Campos de /proc/<pid>/stat a partir do estado (campo 3); o nome do comando pode conter espaços e ')'."""
     try:
@@ -271,6 +282,23 @@ def _start_time(pid: int) -> int | None:
     if fields is None or len(fields) < 20 or fields[0] == "Z":
         return None
     return int(fields[19])  # campo 22 de /proc/<pid>/stat
+
+
+def _session_members(leader: int) -> list[int]:
+    """PIDs da sessão cujo líder é `leader` (inclui jobs em grupos próprios); vazio se `leader` não lidera uma sessão."""
+    try:
+        if os.getsid(leader) != leader:
+            return []
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    members = []
+    for name in names:
+        if name.isdigit() and int(name) != leader:
+            fields = _stat_fields(int(name))
+            if fields is not None and len(fields) > 3 and fields[3] == str(leader):
+                members.append(int(name))
+    return members
 
 
 def _read_record(tag: str) -> tuple[int, int] | None:
@@ -305,12 +333,16 @@ def _unlink(path: str) -> None:
 
 
 def kill_tag(tag: str) -> bool:
-    """Mata o grupo do kernel de `tag` se PID+starttime ainda conferem; devolve True se havia kernel vivo."""
+    """Mata o grupo do kernel de `tag` se PID+starttime ainda conferem; devolve True se havia kernel vivo.
+
+    Tag de terminal (`term-`) mata a sessão inteira: jobs de um shell interativo têm grupo de processos próprio.
+    """
     record = _read_record(tag)
     killed = False
     if record is not None:
         pid, start = record
         if _start_time(pid) == start:
+            members = _session_members(pid) if tag.startswith(TERM_PREFIX) else []
             try:
                 target_is_leader = os.getpgid(pid) == pid
                 if target_is_leader:
@@ -320,6 +352,11 @@ def kill_tag(tag: str) -> bool:
                 killed = True
             except ProcessLookupError:
                 pass
+            for member in members:
+                try:
+                    os.kill(member, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             deadline = time.monotonic() + KILL_WAIT_S
             while _start_time(pid) == start and time.monotonic() < deadline:
                 time.sleep(0.02)
@@ -328,6 +365,7 @@ def kill_tag(tag: str) -> bool:
     _unlink(_pid_path(tag))
     _unlink(_conn_path(tag))
     _unlink(_credentials_path(tag))
+    _unlink(_rc_path(tag))
     return killed
 
 
@@ -411,6 +449,29 @@ def cmd_run(tag: str, options: dict[str, str]) -> None:
         _fail(3, f"exec do ipykernel falhou: {type(exc).__name__}")
 
 
+def _term_rc(tag: str, label: str) -> str:
+    """rc do `bash --rcfile` do terminal: rc do usuário, registro de PID+starttime do shell e prefixo do prompt."""
+    pid_file = _pid_path(tag)
+    return f"""\
+# Gerado pelo Notisbook (term-prepare): shell do terminal no runtime {label}.
+[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+__nb_stat=$(cat /proc/$$/stat)
+__nb_stat=${{__nb_stat##*) }}
+read -r -a __nb_fields <<< "$__nb_stat"
+( umask 077; printf '%s %s\\n' "$$" "${{__nb_fields[19]}}" > {shlex.quote(pid_file + ".tmp")} ) && mv {shlex.quote(pid_file + ".tmp")} {shlex.quote(pid_file)}
+unset __nb_stat __nb_fields
+PS1={shlex.quote(f"({label}) ")}"$PS1"
+"""
+
+
+def cmd_term_prepare(tag: str, label: str) -> None:
+    term_tag = TERM_PREFIX + tag
+    kill_tag(term_tag)  # reinício com o mesmo id: nada do shell anterior sobra
+    os.makedirs(RUN_DIR, exist_ok=True)
+    _write_atomic(_rc_path(term_tag), _term_rc(term_tag, label))
+    sys.stdout.write(_rc_path(term_tag) + "\n")
+
+
 def cmd_packages() -> None:
     packages = {}
     for dist in metadata.distributions():
@@ -449,11 +510,15 @@ def main(argv: list[str]) -> None:
         sys.stdout.write(f"{sum(kill_tag(tag) for tag in _tags())}\n")
     elif mode == "packages" and len(argv) == 1:
         cmd_packages()
+    elif mode == "term-prepare" and len(argv) == 3 and TERM_LABEL_RE.fullmatch(argv[2]):
+        cmd_term_prepare(_valid_tag(TERM_PREFIX + argv[1])[len(TERM_PREFIX) :], argv[2])
+    elif mode == "term-kill" and len(argv) == 2:
+        sys.stdout.write("killed\n" if kill_tag(_valid_tag(TERM_PREFIX + argv[1])) else "none\n")
     else:
         _fail(
             2,
             "uso: run <tag> --glue-uri URI [--cwd DIR] [--s3a-closed JSON]"
-            " | kill <tag> | sweep | packages",
+            " | kill <tag> | sweep | packages | term-prepare <tag> <label> | term-kill <tag>",
         )
 
 
