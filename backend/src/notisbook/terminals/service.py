@@ -177,17 +177,21 @@ class TerminalService:
         self._session_parent = session_parent
         self._base_env = base_env
         self._sessions: dict[str, TerminalSession] = {}
+        # Criações em andamento (id -> (notebook, kernel_name)): contam para limites, `has_any` e `has_session`.
+        self._reserved: dict[str, tuple[str, str]] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._shutting_down = False
 
 
     def has_any(self) -> bool:
         """True quando há terminal aberto ou abrindo (conta como sessão para as travas do app)."""
-        return bool(self._sessions)
+        return bool(self._sessions or self._reserved)
 
     def has_session(self, kernel_name: str) -> bool:
         """True quando um terminal usa o runtime `kernel_name` (já resolvido)."""
-        return any(s.runtime.kernel_name == kernel_name for s in self._sessions.values())
+        return any(s.runtime.kernel_name == kernel_name for s in self._sessions.values()) or any(
+            name == kernel_name for _, name in self._reserved.values()
+        )
 
     def list_terminals(self, notebook: str | None = None) -> list[dict[str, str]]:
         return [
@@ -207,15 +211,22 @@ class TerminalService:
         self, notebook: str, kernel_name: str, cwd: Path, rows: int = DEFAULT_ROWS, cols: int = DEFAULT_COLS
     ) -> dict[str, str]:
         """Abre um terminal em `cwd` (raiz do FILES). Levanta `TerminalLimit`, `TerminalUnavailable`,
-        `TerminalDockerError` e os erros de `KernelService.terminal_runtime`."""
+        `TerminalDockerError`, `DockerRuntimeError` e os erros de `KernelService.terminal_runtime`."""
         if self._shutting_down:
             raise TerminalUnavailable(SHUTTING_DOWN_CODE, 503, "O backend está encerrando")
+        # Recusa Docker, limites e reserva sem await entre si (e o chamador faz as recusas de packages antes, também
+        # sem await): `has_session` enxerga o runtime desde já, como `_starting` no `KernelService.create`.
+        kernel_name = self._kernels.refuse_terminal_if_mutating(kernel_name)
         self._check_limits(notebook)
-        runtime = await self._kernels.terminal_runtime(kernel_name)
-        # Registro síncrono (sem await desde o check de limites): o limite e as travas do app o enxergam já.
-        self._check_limits(notebook)
-        session = TerminalSession(uuid.uuid4().hex, notebook, kernel_name, cwd, runtime, rows=rows, cols=cols)
-        self._sessions[session.id] = session
+        reservation = uuid.uuid4().hex
+        self._reserved[reservation] = (notebook, kernel_name)
+        try:
+            runtime = await self._kernels.terminal_runtime(kernel_name)
+            session = TerminalSession(uuid.uuid4().hex, notebook, kernel_name, cwd, runtime, rows=rows, cols=cols)
+            self._sessions[session.id] = session
+        finally:
+            # Sem await entre registrar a sessão e soltar a reserva; qualquer falha também a solta.
+            self._reserved.pop(reservation, None)
         async with session.lock:
             try:
                 await self._launch(session)
@@ -229,9 +240,11 @@ class TerminalService:
         return session.info()
 
     def _check_limits(self, notebook: str) -> None:
-        if len(self._sessions) >= MAX_TERMINALS_TOTAL:
+        if len(self._sessions) + len(self._reserved) >= MAX_TERMINALS_TOTAL:
             raise TerminalLimit(f"Limite de {MAX_TERMINALS_TOTAL} terminais abertos atingido")
-        if sum(1 for s in self._sessions.values() if s.notebook == notebook) >= MAX_TERMINALS_PER_NOTEBOOK:
+        in_notebook = sum(1 for s in self._sessions.values() if s.notebook == notebook)
+        in_notebook += sum(1 for nb, _ in self._reserved.values() if nb == notebook)
+        if in_notebook >= MAX_TERMINALS_PER_NOTEBOOK:
             raise TerminalLimit(f"Limite de {MAX_TERMINALS_PER_NOTEBOOK} terminais por notebook atingido")
 
     async def restart(self, notebook: str, kernel_name: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
@@ -428,7 +441,8 @@ class TerminalService:
     async def write(self, terminal_id: str, data: bytes) -> None:
         """Entrega a entrada ao PTY; `TerminalNotFound` se a sessão sumiu, `PtyClosedError` se o PTY fechou.
 
-        Durante o relançamento (sem PTY e sem `closing`) a entrada é descartada e o canal segue aberto.
+        Durante o relançamento (sem PTY e sem `closing`) a entrada é descartada e o canal segue aberto; uma escrita
+        bloqueada que o relançamento interrompe também é descartada, pois a sessão segue viva.
         """
         session = self._live(terminal_id)
         pty = session.pty
@@ -436,7 +450,11 @@ class TerminalService:
             if session.closing:
                 raise PtyClosedError("terminal encerrado")
             return
-        await pty.write(data)
+        try:
+            await pty.write(data)
+        except PtyClosedError:
+            if session.closing or self._sessions.get(terminal_id) is not session:
+                raise
 
     def resize(self, terminal_id: str, rows: int, cols: int) -> None:
         """Levanta `ValueError` fora de 1..1000, `TerminalNotFound` ou `PtyClosedError`.

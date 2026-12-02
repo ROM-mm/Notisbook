@@ -1335,6 +1335,18 @@ class KernelService:
             return DUCKDB_KERNEL_NAME
         return managed[0].kernel_name
 
+    def refuse_terminal_if_mutating(self, kernel_name: str) -> str:
+        """Resolve o alias e aplica a recusa Docker do `create` (container em instalação/recriação); devolve o nome.
+
+        Síncrono de propósito: o chamador reserva a sessão de terminal sem await depois daqui.
+        Levanta `DockerRuntimeError` (409).
+        """
+        kernel_name = self.resolve_kernel_name(kernel_name)
+        docker_runtime = docker_catalog.by_kernel_name(kernel_name)
+        if docker_runtime is not None and self._docker is not None:
+            self._refuse_if_mutating(self._docker, docker_runtime)
+        return kernel_name
+
     async def terminal_runtime(self, kernel_name: str) -> TerminalRuntime:
         """Runtime que o terminal ativa para `kernel_name` (kernel.json do Spark/DuckDB, ou o Glue); nada é iniciado.
 

@@ -22,6 +22,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 
 from ..kernels.service import (
+    DockerRuntimeError,
     RUNTIME_NOT_INSTALLED_CODE,
     RUNTIME_NOT_INSTALLED_MESSAGE,
     KernelNotFound,
@@ -97,12 +98,21 @@ def _http_error(exc: Exception) -> HTTPException:
         return HTTPException(409, _detail(RUNTIME_NOT_INSTALLED_CODE, RUNTIME_NOT_INSTALLED_MESSAGE))
     if isinstance(exc, TerminalLimit):
         return HTTPException(409, _detail(LIMIT_CODE, exc.message))
+    if isinstance(exc, DockerRuntimeError):
+        return HTTPException(exc.status_code, exc.message)
     if isinstance(exc, (TerminalDockerError, TerminalUnavailable)):
         return HTTPException(exc.status_code, _detail(exc.code, exc.message))
     raise exc
 
 
-_SERVICE_ERRORS = (KernelNotFound, RuntimeNotInstalled, TerminalLimit, TerminalDockerError, TerminalUnavailable)
+_SERVICE_ERRORS = (
+    KernelNotFound,
+    RuntimeNotInstalled,
+    DockerRuntimeError,
+    TerminalLimit,
+    TerminalDockerError,
+    TerminalUnavailable,
+)
 
 
 @router.get("/terminals")
@@ -119,6 +129,7 @@ async def create_terminal(
 ) -> dict[str, str]:
     check_root_generation(request, x_notisbook_root_generation)
     _check_notebook(body.notebook)
+    # Sem await entre esta recusa e a reserva que `create` faz em seguida: nenhuma troca de pacotes passa no intervalo.
     _refuse_mutating(request, body.kernel_name)
     try:
         return await terminals.create(body.notebook, body.kernel_name, request.app.state.store.root, body.rows, body.cols)
