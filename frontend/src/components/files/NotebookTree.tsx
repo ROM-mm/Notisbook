@@ -299,6 +299,7 @@ export function NotebookTree({
                         )
                       : ""
                   }
+                  allowUnchanged
                   onSubmit={(name) => onCreate(row.dir, row.entry, name)}
                   onCancel={onCancelDraft}
                 />
