@@ -141,7 +141,7 @@ def _kafka_jars() -> list[str]:
     return jars
 
 
-_SPARK_JARS_LINE = re.compile(r"spark\.jars[=:\s]\s*(.*)$")
+_SPARK_JARS_LINE = re.compile(r"spark\.jars(?:\s*[=:]\s*|\s+)(.*)$")
 
 
 def _defaults_spark_jars(path: str = SPARK_DEFAULTS_PATH) -> list[str]:
@@ -156,7 +156,7 @@ def _defaults_spark_jars(path: str = SPARK_DEFAULTS_PATH) -> list[str]:
                     value = match.group(1).strip()
     except OSError:
         return []
-    return [entry for entry in value.split(",") if entry]
+    return [entry.strip() for entry in value.split(",") if entry.strip()]
 
 
 def _submit_args(glue_uri: str, s3a_closed: dict[str, str] | None = None) -> str:
