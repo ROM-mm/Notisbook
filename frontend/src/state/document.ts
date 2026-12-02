@@ -149,9 +149,13 @@ export function createDocumentStore(path: string): DocumentStore {
           const msg =
             err instanceof ApiError && err.status === 422
               ? "This file is read-only and cannot be saved."
-              : err instanceof ApiError && err.status === 413
-                ? "The file is too large to save (limit: 2 MiB)."
-                : `Failed to save: ${errorMessage(err)}`;
+              : err instanceof ApiError && err.status === 400
+                ? err.detail != null && err.detail !== ""
+                  ? err.message
+                  : "The text contains invalid characters and cannot be saved."
+                : err instanceof ApiError && err.status === 413
+                  ? "The file is too large to save (limit: 2 MiB)."
+                  : `Failed to save: ${errorMessage(err)}`;
           set({ saving: false, saveError: msg });
           return false;
         }
