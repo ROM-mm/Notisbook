@@ -5,7 +5,9 @@
  * (inline) e Delete. "New file…" aceita só as extensões de texto (`newFileKind`); `.ipynb` cria notebook.
  * Clicar num notebook abre/foca a aba (`/notebooks/<path>`); num arquivo de texto, a aba do editor (`/edit/<path>`).
  * Trocar a raiz fecha todas as abas antes. Renomear um arquivo aberto em aba é bloqueado (a aba — e, no
- * notebook, a sessão do kernel — apontam para o caminho antigo): feche a aba antes; excluir segue a mesma regra.
+ * notebook, a sessão do kernel — apontam para o caminho antigo): feche a aba antes. Excluir vale com o item
+ * aberto ou não: um diálogo do app confirma uma vez, avisando as abas que fecham (alteração não salva perdida,
+ * kernel e terminais encerrados); confirmado, fecha as abas sob o caminho e só então pede o DELETE.
  * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto,
  * a cada `AUTO_REFRESH_MS` — arquivos criados no shell aparecem sem Reload.
  */
@@ -23,13 +25,26 @@ import {
 } from "../../api";
 import { chooseDirectory } from "../../api/files";
 import { putNotebooksRoot, validateNotebooksRoot } from "../../api/notebooksRoot";
-import { dirname, joinPath, NOTEBOOK_EXT } from "../../lib/paths";
+import { basename, dirname, joinPath, NOTEBOOK_EXT } from "../../lib/paths";
 import { useLayout } from "../../state/layout";
 import { selectTargetDir, useNotebookTree } from "../../state/notebookTree";
 import { useRecent } from "../../state/recent";
 import { openDocument, openNotebook } from "../../state/router";
 import { selectHasLiveSessions, type TerminalStore } from "../../state/terminal";
-import { closeAllTabs, createUntitledNotebook, getEntry, isOpenUnder, reloadSamples, useWorkspace } from "../../state/workspace";
+import {
+  closeAllTabs,
+  createUntitledNotebook,
+  discardTabs,
+  getEntry,
+  getTab,
+  isOpenUnder,
+  isTabDirty,
+  openTabsUnder,
+  reloadSamples,
+  useWorkspace,
+} from "../../state/workspace";
+import dlg from "../../styles/dialog.module.css";
+import { ConfirmDialog } from "../shell/ConfirmDialog";
 import { FolderIcon, PlusIcon, RefreshIcon } from "../shell/icons";
 import { CardTitle } from "../data/CardTitle";
 import { DirectoryPicker } from "../data/DirectoryPicker";
@@ -44,6 +59,57 @@ const RESIZE_DEBOUNCE_MS = 150;
 
 /** Intervalo da recarga automática da árvore enquanto houver terminal aberto (o shell cria arquivos por fora). */
 const AUTO_REFRESH_MS = 5000;
+
+/**
+ * Recusa do backend ao excluir com sessão de kernel viva sob o caminho. Fechar a aba encerra a sessão
+ * em segundo plano, então o DELETE logo em seguida pode encontrá-la ainda registrada: repete por um tempo curto.
+ */
+const IN_USE_DETAIL = "Path is in use by a running session";
+const IN_USE_RETRIES = 10;
+const IN_USE_RETRY_MS = 500;
+const DELETE_DIALOG_TEST_ID = "files-delete-dialog";
+
+/** Exclusão pendente de confirmação e o que ela fecha (abas sob o caminho, com o que se perde em cada uma). */
+interface PendingDelete {
+  entry: ContentEntry;
+  /** Abas abertas sob o caminho (o próprio item ou arquivos dentro da pasta). */
+  tabs: string[];
+  /** Dessas, as com alteração não salva (descartada ao fechar). */
+  dirty: string[];
+  /** Notebooks com kernel ou terminal ativo (encerrados ao fechar). */
+  running: string[];
+}
+
+function describeDelete(entry: ContentEntry): PendingDelete {
+  const tabs = openTabsUnder(entry.path);
+  const dirty = tabs.filter((p) => {
+    const tab = getTab(p);
+    return tab !== undefined && isTabDirty(tab);
+  });
+  const running = tabs.filter((p) => {
+    const nb = getEntry(p);
+    return nb !== undefined && (nb.kernel.getState().phase !== "none" || selectHasLiveSessions(nb.terminal.getState()));
+  });
+  return { entry, tabs, dirty, running };
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/** Lista de nomes para o texto do diálogo ("a.sql", "a.sql and b.py", "a.sql, b.py and c.yaml"). */
+function NameList({ paths }: { paths: string[] }) {
+  return (
+    <>
+      {paths.map((p, i) => (
+        <span key={p}>
+          {i === 0 ? "" : i === paths.length - 1 ? " and " : ", "}
+          <code>{basename(p)}</code>
+        </span>
+      ))}
+    </>
+  );
+}
 
 function withNotebookExt(name: string): string {
   return name.toLowerCase().endsWith(NOTEBOOK_EXT) ? name : `${name}${NOTEBOOK_EXT}`;
@@ -98,6 +164,9 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
   const [notice, setNotice] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
   const [manual, setManual] = useState(false);
+  const [deleting, setDeleting] = useState<PendingDelete | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const widthManual = useLayout((s) => s.rightPanelWidthManual);
@@ -171,6 +240,16 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
   }, []);
 
   useTreeAutoRefresh();
+
+  // Diálogo de exclusão: o `showModal` (efeito do filho, roda antes) foca o primeiro botão (✕); leva o foco
+  // ao Cancel, para Enter/Espaço por engano nunca excluírem.
+  const deletingPath = deleting?.entry.path ?? null;
+  useEffect(() => {
+    const foot = dlg.foot;
+    if (deletingPath === null || !foot) return;
+    // Primeiro botão do rodapé do `ConfirmDialog` = Cancel.
+    document.querySelector<HTMLButtonElement>(`[data-testid="${DELETE_DIALOG_TEST_ID}"] .${CSS.escape(foot)} button`)?.focus();
+  }, [deletingPath]);
 
   // Com a seleção ativa e sem edição inline, o Esc a limpa, mas só com o foco na árvore
   // (Esc de menu/diálogo fora dela não pode apagar a pasta-alvo).
@@ -318,23 +397,61 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     setDraft({ kind: "rename", path: entry.path });
   }
 
-  async function handleDelete(entry: ContentEntry) {
-    if (isOpenUnder(entry.path)) {
-      showNotice(`Close the tab for “${entry.name}” (or for files inside it) before deleting.`);
+  function startDelete(entry: ContentEntry) {
+    setDeleteError(null);
+    setDeleteBusy(false);
+    setDeleting(describeDelete(entry));
+  }
+
+  function cancelDelete() {
+    setDeleting(null);
+    setDeleteError(null);
+  }
+
+  /** DELETE; com notebook recém-fechado, a sessão do kernel pode ainda constar como viva → repete no 409 "in use". */
+  async function deleteWhenFree(path: string, retries: number) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await deleteEntry(path);
+      } catch (err) {
+        const inUse = err instanceof ApiError && err.status === 409 && err.detail === IN_USE_DETAIL;
+        if (!inUse || attempt >= retries) throw err;
+        await new Promise((resolve) => setTimeout(resolve, IN_USE_RETRY_MS));
+      }
+    }
+  }
+
+  /**
+   * Confirmado no diálogo: fecha as abas sob o caminho sem perguntar de novo (a confirmação já citou o que
+   * se perde), aguarda os terminais e então exclui. Erro da API fica no diálogo, que segue aberto.
+   */
+  async function confirmDelete() {
+    if (!deleting || deleteBusy) return;
+    const { entry } = deleting;
+    const tree = useNotebookTree.getState();
+    setDeleteBusy(true);
+    setDeleteError(null);
+    // Relido agora: é o estado das abas no momento da exclusão.
+    const tabs = openTabsUnder(entry.path);
+    const hadNotebook = tabs.some((p) => getEntry(p) !== undefined);
+    try {
+      await discardTabs(tabs);
+      await deleteWhenFree(entry.path, hadNotebook ? IN_USE_RETRIES : 0);
+    } catch (err) {
+      // As abas podem já ter fechado: o diálogo passa a descrever o estado atual.
+      setDeleting(describeDelete(entry));
+      setDeleteError(errorMessage(err));
+      setDeleteBusy(false);
+      await tree.reload(dirname(entry.path));
       return;
     }
-    const suffix = entry.type === "dir" ? " and everything in it" : "";
-    if (!window.confirm(`Delete “${entry.name}”${suffix}? This cannot be undone.`)) return;
-    const tree = useNotebookTree.getState();
-    try {
-      await deleteEntry(entry.path);
-      useRecent.getState().removeUnder(entry.path);
-      reloadSamples();
-      tree.forget(entry.path);
-      showNotice(`“${entry.name}” deleted.`);
-    } catch (err) {
-      showNotice(errorMessage(err));
-    }
+    useRecent.getState().removeUnder(entry.path);
+    reloadSamples();
+    tree.forget(entry.path);
+    setDeleting(null);
+    setDeleteBusy(false);
+    const closed = tabs.length > 0 ? ` Closed ${plural(tabs.length, "tab", "tabs")}.` : "";
+    showNotice(`“${entry.name}” deleted.${closed}`);
     await tree.reload(dirname(entry.path));
   }
 
@@ -412,11 +529,46 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
               onRename={handleRename}
               onCancelDraft={() => setDraft(null)}
               onStartRename={startRename}
-              onDelete={(entry) => void handleDelete(entry)}
+              onDelete={startDelete}
             />
           </div>
         </>
       )}
+
+      {deleting ? (
+        <ConfirmDialog
+          title={deleting.entry.type === "dir" ? "Delete folder" : "Delete file"}
+          confirmLabel="Delete"
+          busyLabel="Deleting…"
+          danger
+          busy={deleteBusy}
+          error={deleteError}
+          onConfirm={() => void confirmDelete()}
+          onCancel={cancelDelete}
+          testId={DELETE_DIALOG_TEST_ID}
+        >
+          <p>
+            Delete <code>{deleting.entry.name}</code>
+            {deleting.entry.type === "dir" ? " and everything in it" : ""}? This cannot be undone.
+          </p>
+          {deleting.tabs.length > 0 ? (
+            <p>
+              {deleting.tabs.length === 1 ? "The open tab " : `The ${deleting.tabs.length} open tabs `}
+              <NameList paths={deleting.tabs} /> will be closed.
+            </p>
+          ) : null}
+          {deleting.dirty.length > 0 ? (
+            <p className={styles.dialogWarning}>
+              Unsaved changes in <NameList paths={deleting.dirty} /> will be lost.
+            </p>
+          ) : null}
+          {deleting.running.length > 0 ? (
+            <p>
+              The kernel and terminals of <NameList paths={deleting.running} /> will be shut down.
+            </p>
+          ) : null}
+        </ConfirmDialog>
+      ) : null}
     </section>
   );
 }

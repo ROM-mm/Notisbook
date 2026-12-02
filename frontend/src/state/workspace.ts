@@ -7,7 +7,8 @@
  * abas, por path) é reativo. A aba ATIVA é a da rota (`/notebooks/<path>` ou `/edit/<path>`);
  * abrir a rota cria a aba se preciso. Trocar de aba preserva tudo (células, saídas, sessão,
  * scroll, edição do documento). Fechar, trocar a raiz e sair da página com alteração não salva
- * pedem confirmação, para os dois tipos.
+ * pedem confirmação, para os dois tipos; excluir o arquivo (`discardTabs`) já confirma antes e
+ * fecha sem perguntar de novo.
  */
 import { create } from "zustand";
 import { createEntry, listDir } from "../api/contents";
@@ -94,6 +95,11 @@ export function isTabDirty(entry: TabEntry): boolean {
 export function openTab(path: string, opts?: { replace?: boolean }): void {
   if (entries.get(path)?.kind === "document") openDocument(path, opts);
   else openNotebook(path, opts);
+}
+
+/** Paths das abas abertas (notebook ou documento) que são `path` ou estão sob o diretório `path`, na ordem das abas. */
+export function openTabsUnder(path: string): string[] {
+  return useWorkspace.getState().tabs.filter((p) => p === path || p.startsWith(`${path}/`));
 }
 
 /** Algum arquivo aberto em aba (notebook ou documento) é `path` ou está sob o diretório `path`? */
@@ -321,32 +327,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     if (!entry) return true;
     const message = entry.kind === "notebook" ? UNSAVED_MESSAGE : UNSAVED_DOCUMENT_MESSAGE;
     if (isTabDirty(entry) && !window.confirm(message)) return false;
-    const { tabs } = get();
-    const i = tabs.indexOf(path);
-    const rest = tabs.filter((p) => p !== path);
-    // Fechando a aba ativa: ativa a vizinha (ou o meio vazio, sem Home: ela é só da entrada).
-    if (activeTabPath(useRouter.getState().route) === path) {
-      const next = rest[Math.min(i, rest.length - 1)];
-      if (next) openTab(next, { replace: true });
-      else openHome({ replace: true });
-    }
-    entries.delete(path);
-    if (entry.kind === "document") {
-      set({ tabs: rest });
-      return true;
-    }
-    const mru = notebookMru.indexOf(path);
-    if (mru >= 0) notebookMru.splice(mru, 1);
-    entry.kernel.getState().close();
-    // Só as sessões desta janela: as `replaced` estão em uso em outra janela e continuam.
-    const own = entry.terminal
-      .getState()
-      .sessions.filter((t) => t.status !== "replaced")
-      .map((t) => t.id);
-    entry.terminal.getState().dispose();
-    // keepalive: o DELETE sobrevive mesmo se a página navegar logo em seguida; 404 (já encerrada) é ignorado.
-    for (const id of own) void deleteTerminal(id, { keepalive: true }).catch(() => undefined);
-    set({ tabs: rest, lastNotebook: notebookMru[0] ?? null });
+    void dropTab(path);
     return true;
   },
 
@@ -377,6 +358,53 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   setShortcutsOpen: (open) => set({ shortcutsOpen: open }),
   setAboutOpen: (open) => set({ aboutOpen: open }),
 }));
+
+/**
+ * Fecha a aba sem perguntar nada (alteração não salva é descartada). Notebook: encerra a sessão
+ * do kernel e os terminais desta janela. A aba ativa passa para a vizinha fora de `closing` (as
+ * demais abas que estão sendo fechadas junto), ou para o meio vazio. Resolve quando os DELETEs
+ * dos terminais terminam; o do kernel parte de `kernel.close()` e não é aguardável daqui.
+ */
+function dropTab(path: string, closing: ReadonlySet<string> = new Set()): Promise<void> {
+  const entry = entries.get(path);
+  if (!entry) return Promise.resolve();
+  const { tabs } = useWorkspace.getState();
+  const rest = tabs.filter((p) => p !== path);
+  // Fechando a aba ativa: ativa a vizinha (ou o meio vazio, sem Home: ela é só da entrada).
+  if (activeTabPath(useRouter.getState().route) === path) {
+    const pool = rest.filter((p) => !closing.has(p));
+    const next = pool[Math.min(tabs.indexOf(path), pool.length - 1)];
+    if (next) openTab(next, { replace: true });
+    else openHome({ replace: true });
+  }
+  entries.delete(path);
+  if (entry.kind === "document") {
+    useWorkspace.setState({ tabs: rest });
+    return Promise.resolve();
+  }
+  const mru = notebookMru.indexOf(path);
+  if (mru >= 0) notebookMru.splice(mru, 1);
+  entry.kernel.getState().close();
+  // Só as sessões desta janela: as `replaced` estão em uso em outra janela e continuam.
+  const own = entry.terminal
+    .getState()
+    .sessions.filter((t) => t.status !== "replaced")
+    .map((t) => t.id);
+  entry.terminal.getState().dispose();
+  useWorkspace.setState({ tabs: rest, lastNotebook: notebookMru[0] ?? null });
+  // keepalive: o DELETE sobrevive mesmo se a página navegar logo em seguida; 404 (já encerrada) é ignorado.
+  return Promise.all(own.map((id) => deleteTerminal(id, { keepalive: true }).catch(() => undefined))).then(() => undefined);
+}
+
+/**
+ * Fecha as abas `paths` sem confirmação (quem chama já confirmou, ex.: exclusão do arquivo) e
+ * aguarda o encerramento dos terminais. A sessão do kernel é encerrada em segundo plano: quem vai
+ * mexer no arquivo em seguida deve tolerar um "em uso" passageiro.
+ */
+export async function discardTabs(paths: string[]): Promise<void> {
+  const closing = new Set(paths);
+  await Promise.all(paths.map((p) => dropTab(p, closing)));
+}
 
 /**
  * Fecha todas as abas (notebooks com seus kernels e documentos), as com alterações primeiro;
