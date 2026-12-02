@@ -4,7 +4,8 @@
  *
  * Conteúdo por rota (`state/router.ts`):
  * - "files"      → Home limpa (marca, Get started sem runtime, Examples, ações, Your notebooks),
- *                  SEM `AppShell`, só na entrada da sessão; depois, `AppShell` com o meio vazio
+ *                  SEM `AppShell`, só na primeira abertura da aba do navegador (o reload não a
+ *                  repete); depois, `AppShell` com o meio vazio
  * - "notebook"   → aba do notebook (abre se preciso) com components/kernel/NotebookPage
  * - "document"   → aba do documento de texto (abre se preciso) com components/editor/DocumentPage;
  *                  sem kernel nem terminal próprios: o dock mostra o do último notebook ativo
@@ -30,6 +31,7 @@ import {
   createUntitledNotebook,
   getDocumentEntry,
   getEntry,
+  markHomeSeen,
   useWorkspace,
 } from "./state/workspace";
 
@@ -140,6 +142,11 @@ function Home({ dir }: { dir: string }) {
   // Exemplos vêm do workspace, a mesma busca que preenche `samplePaths` (sem corrida com o filtro).
   const samples = useWorkspace((s) => s.samples);
   const { specs, specsFailed } = useKernelspecs();
+
+  // A Home é só da primeira abertura nesta aba do navegador: vista uma vez, o reload já não a repete.
+  useEffect(() => {
+    markHomeSeen();
+  }, []);
 
   // Só decide o layout com as duas respostas em mãos (sem piscar o "Get started").
   const ready = samples !== null && specs !== null;
@@ -332,8 +339,9 @@ function Workspace({ route }: { route: Route }) {
     if (initial.view === "files" && initial.dir) useNotebookTree.getState().expandTo(initial.dir);
   }, []);
 
-  // Home (sem AppShell) só na entrada da sessão, em `/` ou `/tree/<dir>`; abrir uma aba ou usar Browse
-  // a dispensa (`homeDismissed`) e ela não volta: daí em diante `/` é o AppShell com o meio vazio.
+  // Home (sem AppShell) só na primeira abertura da aba do navegador, em `/` ou `/tree/<dir>`; abrir uma
+  // aba, usar Browse ou recarregar a página a dispensa (`homeDismissed`) e ela não volta: daí em diante
+  // `/` é o AppShell com o meio vazio.
   if (route.view === "files" && !homeDismissed) return <Home dir={route.dir} />;
 
   const entry = route.view === "notebook" && tabs.includes(route.path) ? (getEntry(route.path) ?? null) : null;

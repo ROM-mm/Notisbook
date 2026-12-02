@@ -103,6 +103,31 @@ export function isOpenUnder(path: string): boolean {
 }
 
 /**
+ * Marca, por aba do navegador, de que a Home já apareceu ou foi deixada: recarregar a página
+ * não a mostra de novo (as abas não são restauradas, então o meio volta vazio com os painéis).
+ * `sessionStorage` morre com a aba do navegador, então uma aba nova recomeça pela Home.
+ */
+const HOME_SEEN_KEY = "notisbook.homeSeen";
+
+function readHomeSeen(): boolean {
+  try {
+    return window.sessionStorage.getItem(HOME_SEEN_KEY) === "1";
+  } catch {
+    // Armazenamento bloqueado: comporta-se como primeira abertura.
+    return false;
+  }
+}
+
+/** Grava a marca da Home vista nesta aba do navegador; não altera `homeDismissed` (a Home atual continua). */
+export function markHomeSeen(): void {
+  try {
+    window.sessionStorage.setItem(HOME_SEEN_KEY, "1");
+  } catch {
+    // Sem armazenamento, o reload volta a mostrar a Home; nada a fazer.
+  }
+}
+
+/**
  * Relê `GET /api/kernelspecs` e atualiza a lista de TODAS as abas abertas
  * (após instalar/remover um ambiente Spark ou ao abrir o seletor de ambiente).
  */
@@ -182,10 +207,11 @@ interface WorkspaceState {
   /** Lateral direita (Notebooks) aberta; começa aberta. */
   rightOpen: boolean;
   /**
-   * A Home (tela inicial sem chrome) já foi deixada nesta sessão: vira `true` ao abrir a
-   * primeira aba ou ao usar "Browse notebooks…" e nunca volta a `false` (só em memória;
-   * recarregar a página recomeça pela Home). Com `true`, a rota `/` mostra o AppShell com
-   * o meio vazio. Independe das laterais e do modo foco: nenhum toggle traz a Home de volta.
+   * A Home (tela inicial sem chrome) já foi deixada: vira `true` ao abrir a primeira aba ou
+   * ao usar "Browse notebooks…" e nunca volta a `false`. Começa `true` quando a Home já foi
+   * vista nesta aba do navegador (`markHomeSeen`), então recarregar a página não a repete.
+   * Com `true`, a rota `/` mostra o AppShell com o meio vazio. Independe das laterais e do
+   * modo foco: nenhum toggle traz a Home de volta.
    */
   homeDismissed: boolean;
   /** Modo foco: oculta as duas laterais sem alterar `leftOpen`/`rightOpen`. */
@@ -237,7 +263,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   lastNotebook: null,
   leftOpen: true,
   rightOpen: true,
-  homeDismissed: false,
+  homeDismissed: readHomeSeen(),
   focusMode: false,
   root: null,
   samples: null,
@@ -387,6 +413,11 @@ export async function createUntitledNotebook(dir: string): Promise<string> {
   openNotebook(path);
   return path;
 }
+
+// Deixar a Home (abrir aba, Browse) também vale como "vista" para os próximos reloads desta aba do navegador.
+useWorkspace.subscribe((s, prev) => {
+  if (s.homeDismissed && !prev.homeDismissed) markHomeSeen();
+});
 
 // Página: aviso de alterações não salvas (notebooks e documentos) e encerramento das sessões.
 window.addEventListener("beforeunload", (e) => {
