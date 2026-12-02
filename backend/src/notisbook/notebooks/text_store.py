@@ -67,7 +67,7 @@ class TextFileStore:
 
         Devolve o caminho pedido normalizado e o arquivo real (symlink seguido), já revalidado.
         """
-        norm = self._store._clean(rel)
+        norm = self._store.clean(rel)
         if norm == "." or any(part.startswith(".") for part in norm.split("/")):
             raise InvalidPath("Hidden or empty paths are not allowed")
         target = self._store.resolve(norm)
@@ -121,7 +121,7 @@ class TextFileStore:
             target.read_bytes().decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ReadOnlyFile("File is read-only (not UTF-8)") from exc
-        self._store._atomic_write(target, content)
+        self._store.atomic_write(target, content)
         return self._describe(norm, target, content, False)
 
     def create(self, rel: str) -> TextFile:
@@ -132,5 +132,5 @@ class TextFileStore:
             raise NotFound("Parent directory does not exist")
         name = posixpath.basename(norm).lower()
         content = PIPELINE_TEMPLATE if name in PIPELINE_NAMES else TEMPLATES[posixpath.splitext(name)[1]]
-        self._store._atomic_write(target, content)
+        self._store.atomic_write(target, content)
         return self._describe(norm, target, content, False)
