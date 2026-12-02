@@ -420,6 +420,16 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
         `“${entry.name}” is open in the editor, which only edits ${TEXT_FILE_EXTENSIONS.join(", ")} files. Keep one of these extensions or close the tab first.`,
       );
     }
+    // Aba ainda aberta no destino (ex.: de um arquivo apagado por fora): o rename a sobreporia com a
+    // aba movida, deixando dois editores para um caminho e o kernel/terminais da antiga sem encerrar.
+    const blocking = target === entry.path ? [] : openTabsUnder(target);
+    if (blocking.length > 0) {
+      throw new Error(
+        blocking.includes(target)
+          ? `Close the tab for “${name}” first — it is still open.`
+          : `Close the tabs inside “${name}” first — they are still open.`,
+      );
+    }
     const hold = await beginRename(entry.path);
     try {
       await renameWhenFree(entry.path, target);

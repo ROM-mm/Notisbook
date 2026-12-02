@@ -493,6 +493,15 @@ export function rebaseTabs(from: string, to: string): void {
     const next = movedPath(p, from, to);
     if (next !== null) renamed.set(p, next);
   }
+  // Já existe aba no destino (ex.: aba antiga de um arquivo apagado por fora): sobrescrever a entrada
+  // deixaria os stores dela sem dono (kernel e terminais sem encerrar) e o caminho duplicado em `tabs`.
+  // Quem renomeia recusa antes; aqui a aba em conflito só não é movida.
+  for (const [old, next] of renamed) {
+    if (entries.has(next) || tabs.includes(next)) {
+      console.warn(`rebaseTabs: a tab is already open at "${next}"; keeping "${old}" where it is.`);
+      renamed.delete(old);
+    }
+  }
   if (renamed.size === 0) return;
   for (const [old, next] of renamed) {
     const entry = entries.get(old);
