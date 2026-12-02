@@ -332,7 +332,11 @@ class PtyProcess:
         Se o filho já saiu, só fecha o PTY (o grupo pode ter sido reaproveitado).
         """
         if self._terminating:
-            return await self._process.wait()
+            # Mesmo teto da 1ª chamada: sem ele, uma 1ª que estourou o prazo deixaria esta presa (e o lock do chamador).
+            try:
+                return await asyncio.wait_for(self._process.wait(), timeout=grace + 5.0)
+            except TimeoutError:
+                return self._process.returncode
         self._terminating = True
         try:
             if self._process.returncode is None:

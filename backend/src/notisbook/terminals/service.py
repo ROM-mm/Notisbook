@@ -419,9 +419,9 @@ class TerminalService:
                 return
             session.closing = True
             self._cancel_ttl(session)
-            code = await session.pty.terminate()
+            pty = session.pty
             await self._release(session)
-            self._finish_viewer(session, code)
+            self._finish_viewer(session, pty.returncode)
             self._sessions.pop(session.id, None)
 
     @staticmethod
