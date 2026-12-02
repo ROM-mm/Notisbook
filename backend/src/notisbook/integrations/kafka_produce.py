@@ -158,7 +158,18 @@ def produce(
     command = [_PRODUCER, "--bootstrap-server", f"127.0.0.1:{port}", "--topic", topic]
     if keyed:
         command += ["--reader-property", "parse.key=true"]
-    result = ops.exec_in_container(command, timeout=PRODUCE_TIMEOUT_S, input_text="\n".join(lines) + "\n")
+    try:
+        result = ops.exec_in_container(command, timeout=PRODUCE_TIMEOUT_S, input_text="\n".join(lines) + "\n")
+    except IntegrationError as exc:
+        # O produtor pode ter publicado parte antes de falhar; os offsets são a única fonte da contagem.
+        try:
+            partial = str(_summed_end(admin, topic) - before)
+        except IntegrationError:
+            partial = "desconhecida"
+        raise IntegrationError(
+            f"carga incompleta: {partial}/{len(lines)} confirmadas no tópico {topic} ({exc}); "
+            "reexecutar pode duplicar registros"
+        ) from exc
     confirmed = _summed_end(admin, topic) - before
     if result.returncode != 0 or confirmed != len(lines):
         raise IntegrationError(f"carga incompleta: {confirmed}/{len(lines)} confirmadas no tópico {topic}")

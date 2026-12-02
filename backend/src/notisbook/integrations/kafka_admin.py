@@ -52,10 +52,6 @@ class TopicInfo:
     def messages(self) -> int:
         return sum(p.end - p.start for p in self.partitions)
 
-    @property
-    def end_total(self) -> int:
-        return sum(p.end for p in self.partitions)
-
 
 def validate_topic_name(name: str) -> str:
     """Devolve `name` se válido: `[A-Za-z0-9._-]{1,249}`, sem `.`/`..`, sem `-` ou `__` iniciais."""

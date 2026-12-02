@@ -141,15 +141,19 @@ def _kafka_jars() -> list[str]:
     return jars
 
 
+_SPARK_JARS_LINE = re.compile(r"spark\.jars[=:\s]\s*(.*)$")
+
+
 def _defaults_spark_jars(path: str = SPARK_DEFAULTS_PATH) -> list[str]:
     """Entradas do `spark.jars` do `spark-defaults.conf` (a última ocorrência vale); `[]` se ausente ou ilegível."""
     value = ""
     try:
         with open(path, encoding="utf-8") as handle:
             for line in handle:
-                key, _, rest = line.strip().replace("\t", " ").partition(" ")
-                if key == "spark.jars":
-                    value = rest.strip()
+                if line.lstrip().startswith(("#", "!")):
+                    continue
+                if match := _SPARK_JARS_LINE.match(line.strip()):
+                    value = match.group(1).strip()
     except OSError:
         return []
     return [entry for entry in value.split(",") if entry]
