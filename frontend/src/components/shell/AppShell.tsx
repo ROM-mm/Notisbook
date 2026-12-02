@@ -67,9 +67,9 @@ export function AppShell({ entry, children }: { entry: NotebookEntry | null; chi
   const showLeft = !focusMode && leftOpen;
   const showRight = !focusMode && rightOpen;
 
-  // Listener global (também com foco no editor/inputs e no terminal): Cmd/Ctrl+. (modo foco),
-  // Cmd/Ctrl+B (lateral esquerda), Alt+Cmd/Ctrl+B (lateral direita) e Ctrl+` (dock de
-  // terminal, ⌃` também no macOS; tecla física, independente do layout do teclado).
+  // Listener global (também no editor/inputs): Cmd/Ctrl+. (modo foco), Cmd/Ctrl+B (lateral
+  // esquerda), Alt+Cmd/Ctrl+B (lateral direita); fora do macOS cedem ao shell no xterm.
+  // Ctrl+` (dock de terminal) vale sempre, ⌃` também no macOS (tecla física).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === "Backquote") {
@@ -81,6 +81,7 @@ export function AppShell({ entry, children }: { entry: NotebookEntry | null; chi
       }
       const mod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       if (!mod || e.shiftKey) return;
+      if (!IS_MAC && (e.target as Element | null)?.closest?.('[data-testid="terminal-screen"]')) return;
       // Com Alt, e.key de "B" pode vir como "∫" no macOS: nesse caso vale a tecla física.
       const isB = e.key.toLowerCase() === "b" || (e.altKey && e.code === "KeyB");
       const isDot = e.key === ".";
