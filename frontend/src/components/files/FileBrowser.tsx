@@ -6,6 +6,8 @@
  * Clicar num notebook abre/foca a aba (`/notebooks/<path>`); num arquivo de texto, a aba do editor (`/edit/<path>`).
  * Trocar a raiz fecha todas as abas antes. Renomear um arquivo aberto em aba é bloqueado (a aba — e, no
  * notebook, a sessão do kernel — apontam para o caminho antigo): feche a aba antes; excluir segue a mesma regra.
+ * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto,
+ * a cada `AUTO_REFRESH_MS` — arquivos criados no shell aparecem sem Reload.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -26,7 +28,8 @@ import { useLayout } from "../../state/layout";
 import { selectTargetDir, useNotebookTree } from "../../state/notebookTree";
 import { useRecent } from "../../state/recent";
 import { openDocument, openNotebook } from "../../state/router";
-import { closeAllTabs, createUntitledNotebook, isOpenUnder, reloadSamples, useWorkspace } from "../../state/workspace";
+import { selectHasLiveSessions, type TerminalStore } from "../../state/terminal";
+import { closeAllTabs, createUntitledNotebook, getEntry, isOpenUnder, reloadSamples, useWorkspace } from "../../state/workspace";
 import { FolderIcon, PlusIcon, RefreshIcon } from "../shell/icons";
 import { CardTitle } from "../data/CardTitle";
 import { DirectoryPicker } from "../data/DirectoryPicker";
@@ -39,8 +42,49 @@ const SESSIONS_RETRY_MS = 500;
 /** Espera após o último `resize` da janela antes de remedir a largura do painel. */
 const RESIZE_DEBOUNCE_MS = 150;
 
+/** Intervalo da recarga automática da árvore enquanto houver terminal aberto (D12). */
+const AUTO_REFRESH_MS = 5000;
+
 function withNotebookExt(name: string): string {
   return name.toLowerCase().endsWith(NOTEBOOK_EXT) ? name : `${name}${NOTEBOOK_EXT}`;
+}
+
+/**
+ * Há terminal aberto? Alguma aba de notebook com sessão de shell viva (não `exited`) — o dock pode
+ * estar escondido, mas o shell segue podendo criar arquivos. Só lê os stores de terminal (assina cada um).
+ */
+function useTerminalOpen(): boolean {
+  const tabs = useWorkspace((s) => s.tabs);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const stores = tabs.map((p) => getEntry(p)?.terminal).filter((t): t is TerminalStore => t !== undefined);
+    const update = () => setOpen(stores.some((t) => selectHasLiveSessions(t.getState())));
+    update();
+    const unsubscribe = stores.map((t) => t.subscribe(update));
+    return () => unsubscribe.forEach((off) => off());
+  }, [tabs]);
+  return open;
+}
+
+/**
+ * Recarga automática das pastas abertas (D12): ao focar a janela e a cada `AUTO_REFRESH_MS` enquanto houver
+ * terminal aberto. `refreshOpen` não sobrepõe recargas nem perde expansão/seleção; o intervalo para sem terminal
+ * e pula voltas com a aba do navegador oculta.
+ */
+function useTreeAutoRefresh(): void {
+  const terminalOpen = useTerminalOpen();
+  useEffect(() => {
+    const onFocus = () => void useNotebookTree.getState().refreshOpen();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
+  useEffect(() => {
+    if (!terminalOpen) return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") void useNotebookTree.getState().refreshOpen();
+    }, AUTO_REFRESH_MS);
+    return () => window.clearInterval(id);
+  }, [terminalOpen]);
 }
 
 export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: boolean; onToggle: () => void; onExpand: () => void }) {
@@ -125,6 +169,8 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
   useEffect(() => {
     useNotebookTree.getState().ensureRoot();
   }, []);
+
+  useTreeAutoRefresh();
 
   // Com a seleção ativa e sem edição inline, o Esc a limpa, mas só com o foco na árvore
   // (Esc de menu/diálogo fora dela não pode apagar a pasta-alvo).
