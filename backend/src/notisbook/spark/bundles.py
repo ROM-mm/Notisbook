@@ -5,6 +5,7 @@ release that fits a line can depend on the patch). Every jar carries a pinned sh
 verify downloads; bump `revision` whenever an entry changes (`key` is its unique identity, recorded in the kernelspec) so that installed
 environments are reported as `outdated`. Versions without an entry have no bundle.
 The S3A jars do not depend on the bundle: they follow the Hadoop that ships inside the pyspark wheel (`S3A_BY_HADOOP`).
+The Kafka connector jars do not depend on it either: they follow the exact pyspark version (`KAFKA_BY_SPARK`).
 """
 
 import os
@@ -154,6 +155,101 @@ def installed_hadoop(env_dir: Path) -> str | None:
         return None
     match = _HADOOP_CLIENT_API.fullmatch(jars[0].name)
     return match.group(1) if match else None
+
+
+@dataclass(frozen=True)
+class KafkaSet:
+    """Kafka connector jars for one exact pyspark version; independent of the formats bundle."""
+
+    spark: str
+    # Scala line of the pyspark build (`2.12` for Spark 3.5, `2.13` for 4.x); checked against the env before use.
+    scala: str
+    revision: int
+    artifacts: tuple[Artifact, ...]
+
+
+def _kafka_set(spark: str, scala: str, jars: tuple[tuple[str, str, str, str], ...]) -> KafkaSet:
+    return KafkaSet(spark, scala, 1, tuple(Artifact(group, name, version, sha) for group, name, version, sha in jars))
+
+
+# Only the jars pyspark does not ship: the connector, its token provider, `kafka-clients` and `commons-pool2`.
+# The other transitives (jsr305, spark-tags, hadoop-client-runtime, scala-parallel-collections, zstd-jni, lz4-java,
+# snappy-java, slf4j-api) are verified in the 4.1.4 wheel only; for the other versions the install smoke is the proof.
+_APACHE_SPARK = "org.apache.spark"
+_APACHE_KAFKA = "org.apache.kafka"
+_APACHE_POOL = "org.apache.commons"
+KAFKA_BY_SPARK: dict[str, KafkaSet] = {
+    "3.5.10": _kafka_set(
+        "3.5.10",
+        "2.12",
+        (
+            (_APACHE_SPARK, "spark-sql-kafka-0-10_2.12", "3.5.10", "090dfdc381fd65861e79a49fd7fa5ab4c6aea08487adf440433b697368604a32"),
+            (_APACHE_SPARK, "spark-token-provider-kafka-0-10_2.12", "3.5.10", "a95a4be3347284932ca19a9fceaef7e8b86773871899ad0cd2c91de28feb8c7e"),
+            (_APACHE_KAFKA, "kafka-clients", "3.4.1", "9d0a9058c8ede79db6e54ae378ed16fe8d1bead2894635a4aa6aa0b7981668c6"),
+            (_APACHE_POOL, "commons-pool2", "2.11.1", "ea0505ee7515e58b1ac0e686e4d1a5d9f7d808e251a61bc371aa0595b9963f83"),
+        ),
+    ),
+    "4.0.5": _kafka_set(
+        "4.0.5",
+        "2.13",
+        (
+            (_APACHE_SPARK, "spark-sql-kafka-0-10_2.13", "4.0.5", "01b7d9f88a3b8c7ea5420c5ef590a63766d46054440049c8cddd07eb9e77255d"),
+            (_APACHE_SPARK, "spark-token-provider-kafka-0-10_2.13", "4.0.5", "c3bb84a40564bebb5c21bdcd0d75687fcdfc419ce5aae03bd19e6707b01009a6"),
+            (_APACHE_KAFKA, "kafka-clients", "3.9.1", "7568b998572d256f0b7bc0afdc1b7a2588b8b08415c62ce314c864a6851ae9d9"),
+            (_APACHE_POOL, "commons-pool2", "2.12.0", "6d3bd18df8410f3e31b031aca582cc109342358a62a2759ebd0c4cdf30d06f8b"),
+        ),
+    ),
+    "4.1.4": _kafka_set(
+        "4.1.4",
+        "2.13",
+        (
+            (_APACHE_SPARK, "spark-sql-kafka-0-10_2.13", "4.1.4", "94f9514f64b319aa31c3b2061bf2fb75700f82e14845fda71337a13696855710"),
+            (_APACHE_SPARK, "spark-token-provider-kafka-0-10_2.13", "4.1.4", "b641257bf720279865206a9cd8d69691c8004bc18e653829c6e1aa1d748c6716"),
+            (_APACHE_KAFKA, "kafka-clients", "3.9.1", "7568b998572d256f0b7bc0afdc1b7a2588b8b08415c62ce314c864a6851ae9d9"),
+            (_APACHE_POOL, "commons-pool2", "2.12.1", "5273c8bc8c0dca2211175c0d27efbd7228efae99689aac001a8e1ef8e872e9ef"),
+        ),
+    ),
+    "4.2.1": _kafka_set(
+        "4.2.1",
+        "2.13",
+        (
+            (_APACHE_SPARK, "spark-sql-kafka-0-10_2.13", "4.2.1", "ea37e79382c7be77156f86862a37a305e050a2ddb7415f60e785bd62ca2dd1df"),
+            (_APACHE_SPARK, "spark-token-provider-kafka-0-10_2.13", "4.2.1", "930fd5a3460dce68e9560c5f90437400b357764a51830d1aaa000a3ef71a3dd7"),
+            (_APACHE_KAFKA, "kafka-clients", "3.9.2", "014b4ef36884478a932641818b080c36a8f8e2e92dc771e800c9d2694f4f83d8"),
+            (_APACHE_POOL, "commons-pool2", "2.13.1", "f77a5060d6936a9144023584232f9de3f2248f1abfe156e9d31795f18770674f"),
+        ),
+    ),
+    "4.3.0": _kafka_set(
+        "4.3.0",
+        "2.13",
+        (
+            (_APACHE_SPARK, "spark-sql-kafka-0-10_2.13", "4.3.0", "3e458fbf575e8bcdb58f2f3b1a6c51b60e47a75c627f242bc6911fb04de6939b"),
+            (_APACHE_SPARK, "spark-token-provider-kafka-0-10_2.13", "4.3.0", "e36eeca0a3950518567fa8d744e9948880fdc79a478baadad00e305d145d97c9"),
+            (_APACHE_KAFKA, "kafka-clients", "3.9.2", "014b4ef36884478a932641818b080c36a8f8e2e92dc771e800c9d2694f4f83d8"),
+            (_APACHE_POOL, "commons-pool2", "2.13.1", "f77a5060d6936a9144023584232f9de3f2248f1abfe156e9d31795f18770674f"),
+        ),
+    ),
+}
+
+_SPARK_CORE = re.compile(r"spark-core_(\d+\.\d+)-\d+\.\d+\.\d+\.jar", re.ASCII)
+
+
+def installed_scala(env_dir: Path) -> str | None:
+    """Scala line of the pyspark installed in `env_dir`, read from the name of its `spark-core` jar.
+
+    None when the env has no such jar or more than one (ambiguous): the caller refuses to guess.
+    """
+    jars = list(env_dir.glob("lib/python*/site-packages/pyspark/jars/spark-core_*.jar"))
+    if len(jars) != 1:
+        return None
+    match = _SPARK_CORE.fullmatch(jars[0].name)
+    return match.group(1) if match else None
+
+
+def kafka_for(env_dir: Path, version: str) -> KafkaSet | None:
+    """Connector set for the exact pyspark version, only when its Scala line matches the env's pyspark."""
+    entry = KAFKA_BY_SPARK.get(version)
+    return entry if entry is not None and installed_scala(env_dir) == entry.scala else None
 
 
 MATRIX: dict[str, Bundle] = {
@@ -329,8 +425,17 @@ def catalog_conf(home: Path) -> list[tuple[str, str]]:
     ]
 
 
-def render_spark_defaults(bundle: Bundle | None, s3a: S3aSet, resolve_path: Callable[[Artifact], Path], home: Path) -> str:
+def render_spark_defaults(
+    bundle: Bundle | None,
+    s3a: S3aSet,
+    resolve_path: Callable[[Artifact], Path],
+    home: Path,
+    kafka: KafkaSet | None = None,
+) -> str:
     """Content of `spark-defaults.conf`: S3A and the safety warehouse always, the formats only with a bundle.
+
+    The Kafka jars (when `kafka` is given) go into `spark.jars` after the bundle's, never into the driver classpath.
+    `spark.jars.packages` is a different key, so a user's `packages` coexists with them.
 
     `resolve_path` maps each jar to its location (shared cache or the legacy per-env folder). With a bundle it
     also wires the three formats and the Iceberg catalog; without one no `spark.sql.extensions` is written.
@@ -345,10 +450,13 @@ def render_spark_defaults(bundle: Bundle | None, s3a: S3aSet, resolve_path: Call
     class_path = (*(bundle.driver_artifacts if bundle else ()), *s3a.artifacts)
     # JVM classpath, not a Spark list: entries are separated by the platform path separator, unlike `spark.jars`.
     driver_jars = os.pathsep.join(str(resolve_path(artifact)) for artifact in class_path)
+    listed = (*(bundle.artifacts if bundle else ()), *(kafka.artifacts if kafka else ()))
+    jars = ",".join(str(resolve_path(artifact)) for artifact in listed)
     if bundle is None:
+        if jars:
+            lines.append(f"spark.jars {jars}")
         lines.append(f"spark.driver.extraClassPath {driver_jars}")
         return "\n".join(lines) + "\n"
-    jars = ",".join(str(resolve_path(artifact)) for artifact in bundle.artifacts)
     extensions = f"{EXT_ICEBERG},{EXT_DELTA},{EXT_HUDI}"
     lines += [
         f"spark.jars {jars}",
