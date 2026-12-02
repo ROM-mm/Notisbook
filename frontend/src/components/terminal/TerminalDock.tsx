@@ -121,11 +121,12 @@ function Dock({ entry }: { entry: NotebookEntry }) {
     return () => cancelAnimationFrame(frame);
   }, [store, maximized]);
 
-  const kill = (id?: string) => {
-    const st = store.getState();
-    void st.kill(id);
+  const kill = async (id?: string) => {
+    await store.getState().kill(id);
     // Sem sessão restante, o dock vazio não tem uso: esconde (o toggle abre outra).
-    if (store.getState().sessions.length === 0 && !store.getState().error) st.hide();
+    // Com falha no DELETE, fica aberto para o banner de erro aparecer.
+    const st = store.getState();
+    if (st.sessions.length === 0 && !st.creating && !st.error) st.hide();
   };
 
   const activate = (id: string) => {
@@ -179,7 +180,7 @@ function Dock({ entry }: { entry: NotebookEntry }) {
                     className={styles.tabClose}
                     aria-label={`Close ${label}`}
                     title="Kill terminal"
-                    onClick={() => kill(s.id)}
+                    onClick={() => void kill(s.id)}
                   >
                     <CloseIcon size={11} />
                   </button>
@@ -229,7 +230,7 @@ function Dock({ entry }: { entry: NotebookEntry }) {
               aria-label="Kill process"
               title="Kill process"
               disabled={!active}
-              onClick={() => kill()}
+              onClick={() => void kill()}
             >
               <TrashIcon size={14} />
             </button>

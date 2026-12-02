@@ -266,6 +266,10 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
     /** `show()` sem runtime conhecido: abre a 1ª sessão quando o kernel definir o nome. */
     let createWhenKernelKnown = false;
     let syncing = false;
+    /** Erro do último `kill` (DELETE falhou): fica no banner até o Dismiss ou outro erro. */
+    let killError: TerminalError | null = null;
+    /** Limpa o erro exibido, exceto o de um `kill` (o dock pode ter estado escondido). */
+    const clearedError = (s: TerminalState): TerminalError | null => (s.error !== null && s.error === killError ? s.error : null);
 
     const currentKernel = (): string | null => kernel.getState().kernelName;
 
@@ -497,7 +501,7 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
                 notice: TERMINAL_ERROR_MESSAGES[failure.code] ?? `Could not restart the terminal (${failure.code}).`,
               });
             }
-            set({ error: null });
+            set((s) => ({ error: clearedError(s) }));
           } catch (err) {
             if (disposed) return;
             // Nada foi tocado no backend (erros de runtime/Docker vêm antes): as sessões seguem no env anterior.
@@ -568,7 +572,7 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
         }
         const active = runtimes.get(get().activeId ?? "");
         const dims = active?.term ? { rows: active.term.rows, cols: active.term.cols } : {};
-        set({ creating: true, error: null });
+        set((s) => ({ creating: true, error: clearedError(s) }));
         try {
           const info = await createTerminal({ notebook, kernelName, ...dims });
           if (disposed) {
@@ -601,7 +605,9 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
           await deleteTerminal(target);
         } catch (err) {
           if (err instanceof ApiError && err.code === "terminal_not_found") return;
-          if (!disposed) set({ error: terminalError(err) });
+          if (disposed) return;
+          killError = terminalError(err);
+          set({ error: killError });
         }
       },
 
