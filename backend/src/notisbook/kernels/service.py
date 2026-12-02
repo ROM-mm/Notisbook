@@ -921,6 +921,12 @@ class KernelService:
         if self._docker is not None:
             self._sweep_task = asyncio.ensure_future(self._sweep_docker_orphans())
 
+    async def wait_docker_sweep(self) -> None:
+        """Espera a varredura de órfãos do boot, se ainda em curso (limitada por `DOCKER_SWEEP_WAIT`)."""
+        sweep = self._sweep_task
+        if sweep is not None and not sweep.done():
+            await asyncio.shield(sweep)
+
     async def _sweep_docker_orphans(self) -> None:
         try:
             await asyncio.wait_for(self._sweep_running_containers(), DOCKER_SWEEP_WAIT)
@@ -992,9 +998,7 @@ class KernelService:
         docker = self._docker
         if docker is None:
             raise DockerRuntimeError(503, "Runtime Docker indisponível neste servidor")
-        sweep = self._sweep_task
-        if sweep is not None and not sweep.done():
-            await asyncio.shield(sweep)
+        await self.wait_docker_sweep()
         engine = await asyncio.to_thread(docker.engines.resolve)
         if engine is not None and engine.id == "other":
             raise DockerRuntimeError(409, ENGINE_UNSUPPORTED_MESSAGE)

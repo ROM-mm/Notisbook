@@ -33,6 +33,7 @@ from .environment import (
 from .pty import (
     DEFAULT_COLS,
     DEFAULT_ROWS,
+    MAX_DIMENSION,
     PtyClosedError,
     PtyError,
     PtyProcess,
@@ -179,7 +180,6 @@ class TerminalService:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._shutting_down = False
 
-    # ---- consultas ----------------------------------------------------------------------------------------------
 
     def has_any(self) -> bool:
         """True quando há terminal aberto ou abrindo (conta como sessão para as travas do app)."""
@@ -202,7 +202,6 @@ class TerminalService:
             raise TerminalNotFound(terminal_id)
         return session
 
-    # ---- criação / reinício ---------------------------------------------------------------------------------------
 
     async def create(
         self, notebook: str, kernel_name: str, cwd: Path, rows: int = DEFAULT_ROWS, cols: int = DEFAULT_COLS
@@ -282,7 +281,6 @@ class TerminalService:
         if session.viewer is not None:
             session.viewer.push_json({"type": "restarted", "runtime": runtime.label})
 
-    # ---- lançamento / encerramento de recursos ----------------------------------------------------------------------
 
     async def _launch(self, session: TerminalSession) -> None:
         generation = session.generation
@@ -321,6 +319,7 @@ class TerminalService:
 
     async def _preflight_glue(self, runtime: TerminalRuntime, cwd: Path) -> Engine:
         assert runtime.docker is not None
+        await self._kernels.wait_docker_sweep()
         engine = await asyncio.to_thread(self._engines.resolve)
         await asyncio.to_thread(glue_preflight, runtime.docker, engine, cwd)
         assert engine is not None
@@ -367,7 +366,6 @@ class TerminalService:
             if local is not None:
                 await asyncio.to_thread(local.cleanup)
 
-    # ---- saída do PTY ------------------------------------------------------------------------------------------------
 
     def _data_handler(self, session: TerminalSession, generation: int) -> Callable[[bytes], None]:
         def on_data(chunk: bytes) -> None:
@@ -405,7 +403,6 @@ class TerminalService:
             viewer.push_json({"type": "exit", "code": code})
             viewer.push_close(WS_NORMAL)
 
-    # ---- viewer ------------------------------------------------------------------------------------------------------
 
     def attach(self, terminal_id: str) -> TerminalViewer:
         """Torna o chamador o viewer único: o anterior recebe close 4409; entrega `attached` e o replay do ring."""
@@ -429,22 +426,34 @@ class TerminalService:
                 self._arm_ttl(session)
 
     async def write(self, terminal_id: str, data: bytes) -> None:
-        """Entrega a entrada ao PTY; `TerminalNotFound` se a sessão sumiu, `PtyClosedError` se o PTY fechou."""
+        """Entrega a entrada ao PTY; `TerminalNotFound` se a sessão sumiu, `PtyClosedError` se o PTY fechou.
+
+        Durante o relançamento (sem PTY e sem `closing`) a entrada é descartada e o canal segue aberto.
+        """
         session = self._live(terminal_id)
         pty = session.pty
         if pty is None:
-            raise PtyClosedError("terminal encerrado")
+            if session.closing:
+                raise PtyClosedError("terminal encerrado")
+            return
         await pty.write(data)
 
     def resize(self, terminal_id: str, rows: int, cols: int) -> None:
-        """Levanta `ValueError` fora de 1..1000, `TerminalNotFound` ou `PtyClosedError`."""
+        """Levanta `ValueError` fora de 1..1000, `TerminalNotFound` ou `PtyClosedError`.
+
+        Durante o relançamento (sem PTY e sem `closing`) só guarda o tamanho, que o novo PTY usa ao nascer.
+        """
         session = self._live(terminal_id)
         if session.pty is None:
-            raise PtyClosedError("terminal encerrado")
+            if session.closing:
+                raise PtyClosedError("terminal encerrado")
+            if not (1 <= rows <= MAX_DIMENSION and 1 <= cols <= MAX_DIMENSION):
+                raise ValueError(f"dimensões do terminal fora de 1..{MAX_DIMENSION}")
+            session.rows, session.cols = rows, cols
+            return
         session.pty.resize(rows, cols)
         session.rows, session.cols = rows, cols
 
-    # ---- TTL sem viewer -----------------------------------------------------------------------------------------------
 
     def _arm_ttl(self, session: TerminalSession) -> None:
         self._cancel_ttl(session)
@@ -467,7 +476,6 @@ class TerminalService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    # ---- remoção --------------------------------------------------------------------------------------------------------
 
     async def _remove(self, session: TerminalSession) -> None:
         async with session.lock:
