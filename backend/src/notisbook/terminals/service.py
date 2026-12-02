@@ -177,8 +177,9 @@ class TerminalService:
         self._session_parent = session_parent
         self._base_env = base_env
         self._sessions: dict[str, TerminalSession] = {}
-        # Criações em andamento (id -> (notebook, kernel_name)): contam para limites, `has_any` e `has_session`.
-        self._reserved: dict[str, tuple[str, str]] = {}
+        # Criações e restarts em andamento (id -> (notebook, kernel_name, conta_nos_limites)): todos contam para
+        # `has_any` e `has_session`; só as criações contam nos limites (o restart não abre sessão nova).
+        self._reserved: dict[str, tuple[str, str, bool]] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._shutting_down = False
 
@@ -190,7 +191,7 @@ class TerminalService:
     def has_session(self, kernel_name: str) -> bool:
         """True quando um terminal usa o runtime `kernel_name` (já resolvido)."""
         return any(s.runtime.kernel_name == kernel_name for s in self._sessions.values()) or any(
-            name == kernel_name for _, name in self._reserved.values()
+            name == kernel_name for _, name, _ in self._reserved.values()
         )
 
     def list_terminals(self, notebook: str | None = None) -> list[dict[str, str]]:
@@ -219,7 +220,7 @@ class TerminalService:
         kernel_name = self._kernels.refuse_terminal_if_mutating(kernel_name)
         self._check_limits(notebook)
         reservation = uuid.uuid4().hex
-        self._reserved[reservation] = (notebook, kernel_name)
+        self._reserved[reservation] = (notebook, kernel_name, True)
         try:
             runtime = await self._kernels.terminal_runtime(kernel_name)
             session = TerminalSession(uuid.uuid4().hex, notebook, kernel_name, cwd, runtime, rows=rows, cols=cols)
@@ -240,10 +241,11 @@ class TerminalService:
         return session.info()
 
     def _check_limits(self, notebook: str) -> None:
-        if len(self._sessions) + len(self._reserved) >= MAX_TERMINALS_TOTAL:
+        opening = [nb for nb, _, counts in self._reserved.values() if counts]
+        if len(self._sessions) + len(opening) >= MAX_TERMINALS_TOTAL:
             raise TerminalLimit(f"Limite de {MAX_TERMINALS_TOTAL} terminais abertos atingido")
         in_notebook = sum(1 for s in self._sessions.values() if s.notebook == notebook)
-        in_notebook += sum(1 for nb, _ in self._reserved.values() if nb == notebook)
+        in_notebook += sum(1 for nb in opening if nb == notebook)
         if in_notebook >= MAX_TERMINALS_PER_NOTEBOOK:
             raise TerminalLimit(f"Limite de {MAX_TERMINALS_PER_NOTEBOOK} terminais por notebook atingido")
 
@@ -258,6 +260,19 @@ class TerminalService:
         targets = [s for s in self._sessions.values() if s.notebook == notebook and s.ready and not s.closing]
         if not targets:
             return [], []
+        # Como no `create`: recusa Docker e reserva sem await antes, para `has_session(<runtime novo>)` valer durante
+        # toda a janela de awaits abaixo (o `session.runtime` só muda no `_relaunch`). Não conta nos limites.
+        kernel_name = self._kernels.refuse_terminal_if_mutating(kernel_name)
+        reservation = uuid.uuid4().hex
+        self._reserved[reservation] = (notebook, kernel_name, False)
+        try:
+            return await self._restart_targets(targets, kernel_name)
+        finally:
+            self._reserved.pop(reservation, None)
+
+    async def _restart_targets(
+        self, targets: list[TerminalSession], kernel_name: str
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
         runtime = await self._kernels.terminal_runtime(kernel_name)
         if runtime.kind == "glue":
             await self._preflight_glue(runtime, targets[0].cwd)
