@@ -263,6 +263,8 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
     let disposed = false;
     /** Runtime (nome do kernel no front) em que as sessões deste notebook estão. */
     let appliedKernel: string | null = null;
+    /** Alvo cujo `restartNotebookTerminals` falhou: não é retentado enquanto o `kernelName` não mudar. */
+    let failedTarget: string | null = null;
     /** `show()` sem runtime conhecido: abre a 1ª sessão quando o kernel definir o nome. */
     let createWhenKernelKnown = false;
     let syncing = false;
@@ -481,7 +483,13 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
       try {
         for (;;) {
           const target = currentKernel();
-          if (disposed || target === null || sameRuntime(target, appliedKernel)) return;
+          if (disposed || target === null) return;
+          if (sameRuntime(target, appliedKernel)) {
+            failedTarget = null;
+            return;
+          }
+          if (sameRuntime(target, failedTarget)) return;
+          failedTarget = null;
           const live = get().sessions.filter((t) => t.status !== "exited");
           if (live.length === 0) {
             appliedKernel = target;
@@ -506,7 +514,7 @@ export function createTerminalStore(notebook: string, kernel: KernelStore): Term
             if (disposed) return;
             // Nada foi tocado no backend (erros de runtime/Docker vêm antes): as sessões seguem no env anterior.
             set({ error: terminalError(err) });
-            appliedKernel = target; // não insiste em loop; a próxima troca tenta de novo
+            failedTarget = target; // não insiste em loop; a próxima troca tenta de novo
             return;
           } finally {
             if (!disposed) set({ restarting: false });
