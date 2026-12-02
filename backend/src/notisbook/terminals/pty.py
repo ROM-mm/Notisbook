@@ -20,7 +20,6 @@ import subprocess
 import sys
 import termios
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
 
 DEFAULT_ROWS = 24
 DEFAULT_COLS = 80
@@ -118,25 +117,34 @@ def _set_winsize(fd: int, rows: int, cols: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def _descendants(root: int) -> list[int]:
-    """PIDs descendentes de `root` (qualquer grupo), via `ps`; vazio se a consulta falhar. Bloqueante."""
+def _process_table() -> dict[int, tuple[int, str]]:
+    """`pid -> (ppid, início)` de todos os processos, via `ps`; vazio se a consulta falhar. Bloqueante."""
     try:
         out = subprocess.run(
-            ["ps", "-Ao", "pid=,ppid="], capture_output=True, text=True, timeout=_PS_TIMEOUT_S, check=False
+            ["ps", "-Ao", "pid=,ppid=,lstart="], capture_output=True, text=True, timeout=_PS_TIMEOUT_S, check=False
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        return []
-    children: dict[int, list[int]] = {}
+        return {}
+    table: dict[int, tuple[int, str]] = {}
     for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            children.setdefault(int(parts[1]), []).append(int(parts[0]))
-    found: list[int] = []
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2].strip())
+    return table
+
+
+def _descendants(root: int) -> dict[int, str]:
+    """Descendentes de `root` (qualquer grupo) como `pid -> início`; o início identifica o processo contra PID reciclado."""
+    table = _process_table()
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _start) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    found: dict[int, str] = {}
     queue = collections.deque([root])
     while queue:
         for child in children.get(queue.popleft(), ()):
             if child not in found:
-                found.append(child)
+                found[child] = table[child][1]
                 queue.append(child)
     return found
 
@@ -177,6 +185,7 @@ class PtyProcess:
         self._loop = asyncio.get_running_loop()
         self._closed = False
         self._terminating = False
+        self._pending_write: asyncio.Future[None] | None = None
         self._loop.add_reader(master_fd, self._readable)
 
     @classmethod
@@ -278,6 +287,7 @@ class PtyProcess:
 
     async def _writable(self) -> None:
         future: asyncio.Future[None] = self._loop.create_future()
+        self._pending_write = future
 
         def ready() -> None:
             if not future.done():
@@ -287,6 +297,7 @@ class PtyProcess:
         try:
             await future
         finally:
+            self._pending_write = None
             if not self._closed:
                 self._loop.remove_writer(self._fd)
 
@@ -312,7 +323,8 @@ class PtyProcess:
         """Encerra o processo e todos os descendentes e fecha o PTY; idempotente. Devolve o código de saída.
 
         Alcança o grupo do filho, o grupo em primeiro plano do tty (jobs de um shell interativo têm grupo próprio) e
-        a árvore de descendentes lida antes do primeiro sinal. SIGHUP e SIGCONT primeiro; SIGKILL após `grace`.
+        a árvore de descendentes lida antes do primeiro sinal. SIGHUP e SIGCONT primeiro; SIGKILL após `grace`,
+        só nos descendentes que seguem com o mesmo início.
         Se o filho já saiu, só fecha o PTY (o grupo pode ter sido reaproveitado).
         """
         if self._terminating:
@@ -342,8 +354,11 @@ class PtyProcess:
             await asyncio.wait_for(self._process.wait(), timeout=grace)
         for group in groups:
             _signal_group(group, signal.SIGKILL)
-        for child in descendants:
-            _signal_pid(child, signal.SIGKILL)
+        # Descendentes órfãos já não estão sob `pid`; o início do processo impede matar um PID reciclado.
+        current = await asyncio.to_thread(_process_table)
+        for child, started in descendants.items():
+            if child in current and current[child][1] == started:
+                _signal_pid(child, signal.SIGKILL)
 
     def close(self) -> None:
         """Remove os leitores e fecha o descritor mestre; idempotente."""
@@ -352,6 +367,9 @@ class PtyProcess:
         self._loop.remove_reader(self._fd)
         self._loop.remove_writer(self._fd)
         self._closed = True
+        pending = self._pending_write
+        if pending is not None and not pending.done():
+            pending.set_exception(PtyClosedError("terminal encerrado"))
         try:
             os.close(self._fd)
         except OSError as exc:
