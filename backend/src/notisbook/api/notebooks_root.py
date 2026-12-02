@@ -89,6 +89,8 @@ async def put_root(body: RootBody, request: Request, dry_run: bool = False) -> d
         return {"path": str(resolved), "name": resolved.name or "/"}
     kernels: KernelService = state.kernels
     new_store, staged = await run_in_threadpool(_prepare, resolved, state)
+    # Terminal sem viewer não trava a troca: encerra antes; só o que tem viewer cai no 409 abaixo.
+    await kernels.close_detached_terminals()
     # Do último check ao swap não há await: nenhuma sessão nasce no meio (o registro em
     # KernelService.create e o check de geração em POST /api/sessions também são síncronos).
     if kernels.has_any_session():

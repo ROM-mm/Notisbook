@@ -6,6 +6,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from ..kernels.service import KernelService
 from ..runtimes.docker import catalog, cli
 from ..runtimes.docker.service import (
     ENGINE_UNSUPPORTED_MESSAGE,
@@ -31,7 +32,12 @@ def get_service(request: Request) -> DockerRuntimes:
     return request.app.state.docker
 
 
+def get_kernels(request: Request) -> KernelService:
+    return request.app.state.kernels
+
+
 Service = Annotated[DockerRuntimes, Depends(get_service)]
+Kernels = Annotated[KernelService, Depends(get_kernels)]
 ConnectionsDir = Annotated[str | None, Query(max_length=MAX_PATH_LENGTH)]
 
 
@@ -120,5 +126,7 @@ async def runtime_details(key: str, service: Service, connections_dir: Connectio
 
 
 @router.delete("/runtimes/{key}", status_code=204)
-async def remove_runtime(key: str, service: Service) -> None:
-    await _guarded(service.remove, _runtime(key))
+async def remove_runtime(key: str, service: Service, kernels: Kernels) -> None:
+    runtime = _runtime(key)
+    await kernels.close_detached_terminals({runtime.kernel_name})
+    await _guarded(service.remove, runtime)

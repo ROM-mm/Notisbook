@@ -12,7 +12,7 @@ import os
 import shutil
 import sys
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
@@ -911,6 +911,10 @@ class KernelService:
     def bind_terminals(self, terminals: "TerminalService") -> None:
         """Liga o serviço de terminais: terminal aberto conta como sessão nas travas `has_session`/`has_any_session`."""
         self._terminals = terminals
+
+    async def close_detached_terminals(self, kernel_names: Collection[str] | None = None) -> int:
+        """Encerra os terminais sem viewer (de `kernel_names`, ou todos) antes das travas de troca de raiz/remoção."""
+        return 0 if self._terminals is None else await self._terminals.close_detached(kernel_names)
 
     def bind_notislake(self, notislake: NotislakeSupervisor | None) -> None:
         """Liga o supervisor do storage; sem ele (testes, uso embutido) `create` não consulta o estado."""

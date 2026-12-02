@@ -105,6 +105,7 @@ async def remove_version(version: str, installer: Installer, kernels: Kernels) -
     if not is_valid_version(version):
         raise HTTPException(422, "version must look like 3.5.9")
     name = kernel_name(version)
+    await kernels.close_detached_terminals({name})
     if kernels.has_session(name):
         raise HTTPException(409, f"Spark {version} has an active kernel session")
     try:

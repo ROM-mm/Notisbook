@@ -10,7 +10,7 @@ import collections
 import contextlib
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -510,9 +510,9 @@ class TerminalService:
         task.add_done_callback(self._tasks.discard)
 
 
-    async def _remove(self, session: TerminalSession) -> None:
+    async def _remove(self, session: TerminalSession, *, only_detached: bool = False) -> None:
         async with session.lock:
-            if session.closing:
+            if session.closing or (only_detached and session.viewer is not None):
                 return
             session.closing = True
             self._cancel_ttl(session)
@@ -533,6 +533,27 @@ class TerminalService:
         """Encerra todos os terminais de `notebook` (inclusive os ainda abrindo); devolve quantos."""
         targets = [s for s in self._sessions.values() if s.notebook == notebook and not s.closing]
         await asyncio.gather(*(self._remove(s) for s in targets), return_exceptions=True)
+        return len(targets)
+
+    async def close_detached(self, kernel_names: Collection[str] | None = None) -> int:
+        """Encerra os terminais sem viewer (de `kernel_names`, ou todos) e devolve quantos foram encerrados.
+
+        Não toca em sessão ainda abrindo nem nas de um notebook em restart; as já em encerramento são aguardadas,
+        para `has_session`/`has_any` não as enxergarem ao retornar. Terminal com viewer permanece.
+        """
+        restarting = {nb for nb, _, counts in self._reserved.values() if not counts}
+        targets = [
+            s
+            for s in self._sessions.values()
+            if s.viewer is None
+            and s.ready
+            and s.notebook not in restarting
+            and (kernel_names is None or s.runtime.kernel_name in kernel_names)
+        ]
+        await asyncio.gather(*(self._remove(s, only_detached=True) for s in targets), return_exceptions=True)
+        for session in targets:
+            async with session.lock:
+                pass
         return len(targets)
 
     async def shutdown_all(self) -> None:
