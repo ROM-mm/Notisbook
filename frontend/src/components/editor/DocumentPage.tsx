@@ -1,0 +1,249 @@
+/**
+ * Página do editor de arquivo de texto (aba de documento, rota `/edit/<path>`).
+ *
+ * Carregada só por `import()` dinâmico (`lazy` em App.tsx): o CodeMirror e as linguagens
+ * YAML/JSON entram num chunk próprio, baixado ao abrir o primeiro documento.
+ *
+ * - Lê e escreve só pelo store do documento (`entry.document`, state/document.ts).
+ * - Barra com "Save" (grava por cima; desabilitado em só leitura, salvando ou sem alteração) e
+ *   "Cancel" (fecha a aba por `closeTab`, que já pede confirmação com alteração pendente).
+ * - ⌘S/Ctrl+S salva enquanto a aba está montada (só a aba ativa monta), como no notebook.
+ * - Só leitura (D7: não UTF-8 ou acima de 2 MiB): aviso, editor não editável e Save desabilitado.
+ * - Highlight por extensão: `.py`/`.sql` com a mesma linguagem e papéis das células; `.yaml`/`.yml`
+ *   e `.json` com lang-yaml/lang-json; `.txt` sem linguagem. Tema e paleta são os das células
+ *   (`notebookEditorTheme`, `--sx-code-*`).
+ * - Fontes (D13): arquivos de código usam `--font-code` (Appearance › código); `.txt` usa
+ *   `--font-sans` (Appearance › interface). Ver `--doc-font` em DocumentPage.module.css.
+ */
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { json } from "@codemirror/lang-json";
+import { SQLDialect, sql } from "@codemirror/lang-sql";
+import { yaml } from "@codemirror/lang-yaml";
+import { bracketMatching, HighlightStyle, indentOnInput, indentUnit, syntaxHighlighting } from "@codemirror/language";
+import { EditorState, type Extension, Prec } from "@codemirror/state";
+import { drawSelection, EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { tags as t } from "@lezer/highlight";
+import { useEffect, useRef } from "react";
+import { useStore } from "zustand";
+import { basename } from "../../lib/paths";
+import type { DocumentEntry } from "../../state/workspace";
+import { useWorkspace } from "../../state/workspace";
+import {
+  notebookEditorTheme,
+  pythonNotebookLanguage,
+  pythonRoleHighlight,
+  sqlRoleHighlight,
+} from "../notebook/editorTheme";
+import styles from "./DocumentPage.module.css";
+
+type DocLanguage = "python" | "sql" | "yaml" | "json" | "text";
+
+/** Linguagem pela extensão (as extensões que abrem como documento, D8). */
+function languageOf(path: string): DocLanguage {
+  const name = basename(path).toLowerCase();
+  if (name.endsWith(".py")) return "python";
+  if (name.endsWith(".sql")) return "sql";
+  if (name.endsWith(".yaml") || name.endsWith(".yml")) return "yaml";
+  if (name.endsWith(".json")) return "json";
+  return "text";
+}
+
+// Mesmo dialeto das células SQL (CodeEditor.tsx): Spark SQL aceita crase como aspas de identificador.
+const sparkSqlDialect = SQLDialect.define({ identifierQuotes: '`"' });
+
+/**
+ * Chave de YAML/JSON (`definition(propertyName)` / `propertyName`) na cor de função da paleta das
+ * células; sem esta regra cairia no texto neutro de variável. Só entra nessas duas linguagens
+ * (em Python, `propertyName` é atributo e deve continuar neutro).
+ */
+const dataKeyHighlight = Prec.high(
+  syntaxHighlighting(HighlightStyle.define([{ tag: [t.propertyName, t.definition(t.propertyName)], color: "var(--syntax-function)" }])),
+);
+
+function languageExtension(language: DocLanguage): Extension {
+  switch (language) {
+    case "python":
+      return [pythonNotebookLanguage(), indentUnit.of("    "), pythonRoleHighlight];
+    case "sql":
+      return [sql({ dialect: sparkSqlDialect }), indentUnit.of("  "), sqlRoleHighlight];
+    case "yaml":
+      return [yaml(), indentUnit.of("  "), dataKeyHighlight];
+    case "json":
+      return [json(), indentUnit.of("  "), dataKeyHighlight];
+    case "text":
+      return EditorView.lineWrapping;
+  }
+}
+
+/**
+ * Ajustes do tema das células para um arquivo inteiro: ocupa a altura da página, fonte por
+ * `--doc-font` e gutter de números de linha com linha de 1px. O prefixo `&.cm-editor` sobe a
+ * especificidade acima das regras claro/escuro do tema base (`&light .cm-gutters`).
+ */
+const documentTheme = Prec.high(
+  EditorView.theme({
+    "&": { height: "100%" },
+    ".cm-scroller": { fontFamily: "var(--doc-font)" },
+    ".cm-content": { fontFamily: "var(--doc-font)", padding: "var(--space-3) 0 var(--space-16)" },
+    ".cm-line": { padding: "0 var(--space-4)" },
+    "&.cm-editor .cm-gutters": {
+      backgroundColor: "var(--color-bg)",
+      color: "var(--color-text-subtle)",
+      borderRight: "1px solid var(--color-border)",
+    },
+    "&.cm-editor .cm-lineNumbers .cm-gutterElement": { padding: "0 var(--space-2) 0 var(--space-3)" },
+  }),
+);
+
+const READONLY_NOTICE =
+  "Read-only: this file is not valid UTF-8 or is larger than 2 MiB, so it opens without editing. Save is disabled.";
+
+export function DocumentPage({ entry }: { entry: DocumentEntry }) {
+  const store = entry.document;
+  const status = useStore(store, (s) => s.status);
+  const loadError = useStore(store, (s) => s.loadError);
+  const loadErrorStatus = useStore(store, (s) => s.loadErrorStatus);
+  const readonly = useStore(store, (s) => s.readonly);
+  const dirty = useStore(store, (s) => s.dirty);
+  const saving = useStore(store, (s) => s.saving);
+  const saveError = useStore(store, (s) => s.saveError);
+  const lastSavedAt = useStore(store, (s) => s.lastSavedAt);
+
+  const language = languageOf(entry.path);
+  const name = basename(entry.path);
+  const canSave = status === "ready" && !readonly && !saving && dirty;
+
+  // ⌘S/Ctrl+S: salva (inclusive com o foco no editor) e nunca abre o "salvar página" do navegador.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.altKey || e.shiftKey || e.key.toLowerCase() !== "s") return;
+      e.preventDefault();
+      if (e.repeat) return;
+      const s = store.getState();
+      if (s.status === "ready" && !s.readonly && s.dirty) void s.save();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [store]);
+
+  let state = "";
+  if (status === "ready") {
+    if (saving) state = "Saving…";
+    else if (dirty) state = "Unsaved changes";
+    else if (lastSavedAt !== null) state = "Saved";
+  }
+
+  let body;
+  if (status === "ready") {
+    body = <DocumentEditor entry={entry} language={language} readonly={readonly} name={name} />;
+  } else if (status === "error") {
+    const reason = loadErrorStatus === 404 ? "The file was not found." : (loadError ?? "Could not open the file.");
+    body = (
+      <p className={`${styles.message} ${styles.messageError}`} role="alert">
+        {reason}
+      </p>
+    );
+  } else {
+    body = (
+      <p className={styles.message} role="status">
+        Opening file…
+      </p>
+    );
+  }
+
+  return (
+    <div className={styles.page} data-font={language === "text" ? "ui" : "code"} data-testid="document-page">
+      <div className={styles.bar}>
+        <span className={styles.name} title={entry.path}>
+          {name}
+        </span>
+        <span className={styles.state} aria-live="polite">
+          {state}
+        </span>
+        <div className={styles.buttons}>
+          <button type="button" className="btn" onClick={() => useWorkspace.getState().closeTab(entry.path)}>
+            Cancel
+          </button>
+          <button type="button" className="btn btn-primary" disabled={!canSave} onClick={() => void store.getState().save()}>
+            Save
+          </button>
+        </div>
+      </div>
+      {status === "ready" && readonly ? (
+        <p className={`${styles.notice} ${styles.noticeReadonly}`} role="note" data-testid="document-readonly">
+          {READONLY_NOTICE}
+        </p>
+      ) : null}
+      {saveError ? (
+        <p className={`${styles.notice} ${styles.noticeError}`} role="alert">
+          {saveError}
+        </p>
+      ) : null}
+      <div className={styles.body}>{body}</div>
+    </div>
+  );
+}
+
+/**
+ * CodeMirror do documento. Monta com o documento já carregado (`status === "ready"`); um novo
+ * `load()` passa por "loading" e remonta, então o conteúdo só precisa ser lido na criação.
+ * A rolagem fica em `entry.view.scrollTop` entre trocas de aba.
+ */
+function DocumentEditor({
+  entry,
+  language,
+  readonly,
+  name,
+}: {
+  entry: DocumentEntry;
+  language: DocLanguage;
+  readonly: boolean;
+  name: string;
+}) {
+  const hostRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const store = entry.document;
+    const view = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: store.getState().content,
+        extensions: [
+          drawSelection({ drawRangeCursor: false }),
+          history(),
+          indentOnInput(),
+          bracketMatching(),
+          closeBrackets(),
+          lineNumbers(),
+          keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
+          languageExtension(language),
+          notebookEditorTheme,
+          documentTheme,
+          readonly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
+          EditorView.contentAttributes.of({ "aria-label": `Contents of ${name}` }),
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged) store.getState().setContent(u.state.doc.toString());
+          }),
+        ],
+      }),
+    });
+    // Restaura depois do primeiro layout; só grava a rolagem de volta se ela chegou a ser restaurada.
+    let restored = false;
+    const frame = requestAnimationFrame(() => {
+      view.scrollDOM.scrollTop = entry.view.scrollTop;
+      restored = true;
+      if (!readonly) view.focus();
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      if (restored) entry.view.scrollTop = view.scrollDOM.scrollTop;
+      view.destroy();
+    };
+  }, [entry, language, readonly, name]);
+
+  return <div ref={hostRef} className={styles.editor} />;
+}

@@ -8,14 +8,13 @@
  *                abrir uma aba ou usar Browse, a Home não volta: `AppShell` com as laterais e o meio vazio
  * - "notebook" → aba do notebook (abre se preciso) com components/kernel/NotebookPage
  * - "document" → aba do documento de texto (abre se preciso; sem kernel nem terminal próprios).
- *                Ponto de encaixe da página do editor: `DocumentView` abaixo. O `AppShell` recebe
+ *                Página: components/editor/DocumentPage (chunk próprio, via `import()`). O `AppShell` recebe
  *                o último notebook ativo como `entry`, para o dock e o ⌃` mostrarem o terminal dele;
  *                o Banner/MenuBar ignoram esse notebook para kernel, Save e Export na aba de documento
  * - "settings" → components/settings/SettingsPage ("Runtimes")
  * - "appearance" → components/appearance/AppearancePage (fontes; ⌘, abre de qualquer tela)
  */
 import { lazy, Suspense, useEffect, useState } from "react";
-import { useStore } from "zustand";
 import { bootstrapAuth, errorMessage, type Kernelspec, listKernelspecs, type Sample } from "./api";
 import { isMac } from "./components/shell/platform";
 import { AppShell } from "./components/shell/AppShell";
@@ -24,7 +23,7 @@ import { HomeBrandMark } from "./components/shell/icons";
 import { Placeholder, StatusScreen } from "./components/shell/StatusScreen";
 import { AppearancePage } from "./components/appearance/AppearancePage";
 import { SettingsPage } from "./components/settings/SettingsPage";
-import { basename, joinPath, NOTEBOOK_EXT, notebookTitle } from "./lib/paths";
+import { joinPath, NOTEBOOK_EXT, notebookTitle } from "./lib/paths";
 import { useRecent } from "./state/recent";
 import { useFiles } from "./state/files";
 import { useNotebookTree } from "./state/notebookTree";
@@ -32,7 +31,6 @@ import { openAppearance, openNotebook, openSettings, type Route, useRouter } fro
 import { useSystemResources } from "./state/systemResources";
 import {
   createUntitledNotebook,
-  type DocumentEntry,
   getDocumentEntry,
   getEntry,
   useWorkspace,
@@ -41,6 +39,11 @@ import {
 /** Editor (CodeMirror + markdown + saídas/kernel) em chunk separado: só carrega ao abrir um notebook. */
 const NotebookPage = lazy(() =>
   import("./components/kernel/NotebookPage").then((m) => ({ default: m.NotebookPage })),
+);
+
+/** Editor de arquivo de texto (CodeMirror + YAML/JSON/SQL/Python) em chunk separado: só carrega ao abrir um documento. */
+const DocumentPage = lazy(() =>
+  import("./components/editor/DocumentPage").then((m) => ({ default: m.DocumentPage })),
 );
 
 type Boot = { status: "loading" } | { status: "ready" } | { status: "unauthorized" } | { status: "error"; message: string };
@@ -310,20 +313,6 @@ function Home({ dir }: { dir: string }) {
   );
 }
 
-/**
- * Conteúdo provisório da aba de documento. T5 troca o corpo por
- * `components/editor/DocumentPage.tsx` (carregado por `import()`), recebendo o mesmo `entry`.
- */
-function DocumentView({ entry }: { entry: DocumentEntry }) {
-  const status = useStore(entry.document, (s) => s.status);
-  const loadError = useStore(entry.document, (s) => s.loadError);
-  const readonly = useStore(entry.document, (s) => s.readonly);
-  let text = "Opening file…";
-  if (status === "error") text = loadError ?? "Could not open the file.";
-  else if (status === "ready") text = readonly ? "Read-only file." : "File loaded.";
-  return <Placeholder title={basename(entry.path)}>{text}</Placeholder>;
-}
-
 function Workspace({ route }: { route: Route }) {
   const ensureTab = useWorkspace((s) => s.ensureTab);
   const ensureDocumentTab = useWorkspace((s) => s.ensureDocumentTab);
@@ -362,7 +351,11 @@ function Workspace({ route }: { route: Route }) {
   } else if (route.view === "files") {
     content = null;
   } else if (route.view === "document") {
-    content = doc ? <DocumentView key={doc.path} entry={doc} /> : null;
+    content = doc ? (
+      <Suspense fallback={<Placeholder title="Notisbook">Opening editor…</Placeholder>}>
+        <DocumentPage key={doc.path} entry={doc} />
+      </Suspense>
+    ) : null;
   } else {
     content = entry ? (
       <Suspense fallback={<Placeholder title="Notisbook">Opening editor…</Placeholder>}>
