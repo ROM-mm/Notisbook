@@ -1,0 +1,516 @@
+"""`TerminalService`: sessões de terminal por notebook (PTY, ring buffer, viewer único, TTL sem viewer).
+
+Tudo roda no event loop. O conteúdo do terminal (entrada e saída) nunca é registrado em log.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import logging
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from ..runtimes.docker.engine import Engine, EngineResolver
+from .docker import (
+    DockerLaunch,
+    TerminalDockerError,
+    build_docker_launch,
+    glue_preflight,
+    terminal_kill,
+    terminal_prepare,
+)
+from .environment import (
+    LocalShell,
+    TerminalEnvError,
+    TerminalRuntime,
+    prepare_local_shell,
+)
+from .pty import (
+    DEFAULT_COLS,
+    DEFAULT_ROWS,
+    PtyClosedError,
+    PtyError,
+    PtyProcess,
+    RingBuffer,
+)
+
+if TYPE_CHECKING:
+    from ..kernels.service import KernelService
+
+log = logging.getLogger(__name__)
+
+MAX_TERMINALS_PER_NOTEBOOK = 8
+MAX_TERMINALS_TOTAL = 32
+RING_BUFFER_BYTES = 262144
+DETACHED_TTL_S = 1800
+MAX_INPUT_FRAME = 65536
+MAX_NOTEBOOK_LENGTH = 4096
+# Saída acumulada para um viewer lento; acima disso ele é desconectado e o reattach refaz o replay do ring.
+MAX_PENDING_BYTES = 4 * RING_BUFFER_BYTES
+REPLAY_FRAME = 65536
+SHUTDOWN_BUDGET_S = 20.0
+
+WS_REPLACED = 4409
+WS_NORMAL = 1000
+WS_TRY_AGAIN = 1013
+
+LIMIT_CODE = "terminal_limit"
+SHUTTING_DOWN_CODE = "terminal_shutting_down"
+UNAVAILABLE_CODE = "terminal_unavailable"
+
+
+class TerminalNotFound(Exception):
+    """Terminal inexistente (ou já encerrado)."""
+
+
+class TerminalLimit(Exception):
+    """Limite de terminais por notebook ou total atingido."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class TerminalUnavailable(Exception):
+    """Não foi possível abrir o terminal (ambiente, PTY) ou o serviço está encerrando; `code` é estável para a API."""
+
+    def __init__(self, code: str, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+        self.message = message
+
+
+class TerminalViewer:
+    """Fila ordenada do que o viewer atual deve receber: bytes, controle JSON e um único close final."""
+
+    def __init__(self) -> None:
+        self._queue: collections.deque[tuple[str, Any]] = collections.deque()
+        self._ready = asyncio.Event()
+        self._pending = 0
+        self._closed = False
+
+    def push_bytes(self, data: bytes) -> None:
+        if self._closed:
+            return
+        self._pending += len(data)
+        if self._pending > MAX_PENDING_BYTES:
+            self._queue.clear()
+            self._pending = 0
+            self.push_close(WS_TRY_AGAIN)
+            return
+        self._put(("bin", data))
+
+    def push_json(self, message: dict[str, Any]) -> None:
+        if not self._closed:
+            self._put(("json", message))
+
+    def push_close(self, code: int) -> None:
+        if not self._closed:
+            self._closed = True
+            self._put(("close", code))
+
+    def _put(self, item: tuple[str, Any]) -> None:
+        self._queue.append(item)
+        self._ready.set()
+
+    async def next(self) -> tuple[str, Any]:
+        while not self._queue:
+            self._ready.clear()
+            await self._ready.wait()
+        kind, payload = self._queue.popleft()
+        if kind == "bin":
+            self._pending -= len(payload)
+        return kind, payload
+
+
+@dataclass(eq=False)
+class TerminalSession:
+    id: str
+    notebook: str
+    kernel_name: str
+    cwd: Path
+    runtime: TerminalRuntime
+    ring: RingBuffer = field(default_factory=lambda: RingBuffer(RING_BUFFER_BYTES))
+    pty: PtyProcess | None = None
+    viewer: TerminalViewer | None = None
+    local: LocalShell | None = None
+    docker: DockerLaunch | None = None
+    engine: Engine | None = None
+    rows: int = DEFAULT_ROWS
+    cols: int = DEFAULT_COLS
+    ready: bool = False
+    closing: bool = False
+    generation: int = 0
+    ttl: asyncio.TimerHandle | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def info(self) -> dict[str, str]:
+        return {
+            "id": self.id,
+            "notebook": self.notebook,
+            "kernel_name": self.runtime.kernel_name,
+            "runtime": self.runtime.label,
+            "cwd": str(self.cwd),
+        }
+
+
+class TerminalService:
+    def __init__(
+        self,
+        kernels: KernelService,
+        engines: EngineResolver,
+        *,
+        detached_ttl: float = DETACHED_TTL_S,
+        session_parent: Path | None = None,
+        base_env: dict[str, str] | None = None,
+    ) -> None:
+        self._kernels = kernels
+        self._engines = engines
+        self._detached_ttl = detached_ttl
+        self._session_parent = session_parent
+        self._base_env = base_env
+        self._sessions: dict[str, TerminalSession] = {}
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._shutting_down = False
+
+    # ---- consultas ----------------------------------------------------------------------------------------------
+
+    def has_any(self) -> bool:
+        """True quando há terminal aberto ou abrindo (conta como sessão para as travas do app)."""
+        return bool(self._sessions)
+
+    def has_session(self, kernel_name: str) -> bool:
+        """True quando um terminal usa o runtime `kernel_name` (já resolvido)."""
+        return any(s.runtime.kernel_name == kernel_name for s in self._sessions.values())
+
+    def list_terminals(self, notebook: str | None = None) -> list[dict[str, str]]:
+        return [
+            s.info()
+            for s in self._sessions.values()
+            if s.ready and not s.closing and (notebook is None or s.notebook == notebook)
+        ]
+
+    def _live(self, terminal_id: str) -> TerminalSession:
+        session = self._sessions.get(terminal_id)
+        if session is None or not session.ready or session.closing:
+            raise TerminalNotFound(terminal_id)
+        return session
+
+    # ---- criação / reinício ---------------------------------------------------------------------------------------
+
+    async def create(
+        self, notebook: str, kernel_name: str, cwd: Path, rows: int = DEFAULT_ROWS, cols: int = DEFAULT_COLS
+    ) -> dict[str, str]:
+        """Abre um terminal em `cwd` (raiz do FILES). Levanta `TerminalLimit`, `TerminalUnavailable`,
+        `TerminalDockerError` e os erros de `KernelService.terminal_runtime`."""
+        if self._shutting_down:
+            raise TerminalUnavailable(SHUTTING_DOWN_CODE, 503, "O backend está encerrando")
+        self._check_limits(notebook)
+        runtime = await self._kernels.terminal_runtime(kernel_name)
+        # Registro síncrono (sem await desde o check de limites): o limite e as travas do app o enxergam já.
+        self._check_limits(notebook)
+        session = TerminalSession(uuid.uuid4().hex, notebook, kernel_name, cwd, runtime, rows=rows, cols=cols)
+        self._sessions[session.id] = session
+        async with session.lock:
+            try:
+                await self._launch(session)
+            except BaseException:
+                session.closing = True
+                await self._release(session)
+                self._sessions.pop(session.id, None)
+                raise
+            session.ready = True
+            self._arm_ttl(session)
+        return session.info()
+
+    def _check_limits(self, notebook: str) -> None:
+        if len(self._sessions) >= MAX_TERMINALS_TOTAL:
+            raise TerminalLimit(f"Limite de {MAX_TERMINALS_TOTAL} terminais abertos atingido")
+        if sum(1 for s in self._sessions.values() if s.notebook == notebook) >= MAX_TERMINALS_PER_NOTEBOOK:
+            raise TerminalLimit(f"Limite de {MAX_TERMINALS_PER_NOTEBOOK} terminais por notebook atingido")
+
+    async def restart(self, notebook: str, kernel_name: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        """Reinicia os terminais de `notebook` no runtime `kernel_name`, mantendo os ids.
+
+        Erros de runtime/Docker são levantados antes de tocar em qualquer sessão. Devolve `(reiniciados, falhas)`;
+        uma sessão cujo relançamento falha é encerrada (o viewer recebe `exit`).
+        """
+        if self._shutting_down:
+            raise TerminalUnavailable(SHUTTING_DOWN_CODE, 503, "O backend está encerrando")
+        targets = [s for s in self._sessions.values() if s.notebook == notebook and s.ready and not s.closing]
+        if not targets:
+            return [], []
+        runtime = await self._kernels.terminal_runtime(kernel_name)
+        if runtime.kind == "glue":
+            await self._preflight_glue(runtime, targets[0].cwd)
+        restarted: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+        for session in targets:
+            async with session.lock:
+                if session.closing:
+                    continue
+                try:
+                    await self._relaunch(session, runtime)
+                except (TerminalDockerError, TerminalUnavailable) as exc:
+                    code = exc.code
+                    failed.append({"id": session.id, "code": code})
+                except Exception as exc:  # noqa: BLE001 - cada sessão falha isolada e é encerrada abaixo
+                    log.warning("terminal restart failed (%s)", type(exc).__name__)
+                    failed.append({"id": session.id, "code": UNAVAILABLE_CODE})
+                else:
+                    restarted.append(session.info())
+                    continue
+                session.closing = True
+                await self._release(session)
+                self._finish_viewer(session, None)
+                self._sessions.pop(session.id, None)
+        return restarted, failed
+
+    async def _relaunch(self, session: TerminalSession, runtime: TerminalRuntime) -> None:
+        session.generation += 1
+        await self._release(session)
+        session.runtime = runtime
+        session.kernel_name = runtime.kernel_name
+        session.ring.clear()
+        await self._launch(session)
+        if session.viewer is not None:
+            session.viewer.push_json({"type": "restarted", "runtime": runtime.label})
+
+    # ---- lançamento / encerramento de recursos ----------------------------------------------------------------------
+
+    async def _launch(self, session: TerminalSession) -> None:
+        generation = session.generation
+        on_data = self._data_handler(session, generation)
+        on_eof = self._eof_handler(session, generation)
+        runtime = session.runtime
+        if runtime.kind == "glue":
+            await self._launch_glue(session, on_data, on_eof)
+            return
+        try:
+            shell = await asyncio.to_thread(
+                prepare_local_shell, runtime, session.cwd, base_env=self._base_env, session_parent=self._session_parent
+            )
+        except TerminalEnvError as exc:
+            raise TerminalUnavailable(UNAVAILABLE_CODE, 500, "Não foi possível preparar o ambiente do terminal") from exc
+        session.local = shell
+        session.pty = await self._spawn(
+            shell.argv, shell.cwd, shell.env, session, on_data, on_eof
+        )
+
+    async def _launch_glue(
+        self, session: TerminalSession, on_data: Callable[[bytes], None], on_eof: Callable[[], None]
+    ) -> None:
+        runtime = session.runtime
+        assert runtime.docker is not None
+        engine = await self._preflight_glue(runtime, session.cwd)
+        session.engine = engine
+        try:
+            rc_path = await asyncio.to_thread(terminal_prepare, runtime.docker, engine, session.id)
+            launch = build_docker_launch(runtime.docker, engine, self._engines, session.cwd, rc_path, self._base_env)
+        except BaseException:
+            await self._kill_in_container(session)
+            raise
+        session.docker = launch
+        session.pty = await self._spawn(launch.argv, session.cwd, launch.env, session, on_data, on_eof)
+
+    async def _preflight_glue(self, runtime: TerminalRuntime, cwd: Path) -> Engine:
+        assert runtime.docker is not None
+        engine = await asyncio.to_thread(self._engines.resolve)
+        await asyncio.to_thread(glue_preflight, runtime.docker, engine, cwd)
+        assert engine is not None
+        return engine
+
+    @staticmethod
+    async def _spawn(
+        argv: list[str],
+        cwd: Path,
+        env: dict[str, str],
+        session: TerminalSession,
+        on_data: Callable[[bytes], None],
+        on_eof: Callable[[], None],
+    ) -> PtyProcess:
+        try:
+            return await PtyProcess.spawn(
+                argv, cwd=cwd, env=env, rows=session.rows, cols=session.cols, on_data=on_data, on_eof=on_eof
+            )
+        except (PtyError, ValueError) as exc:
+            raise TerminalUnavailable(UNAVAILABLE_CODE, 500, "Não foi possível iniciar o terminal") from exc
+
+    async def _kill_in_container(self, session: TerminalSession) -> None:
+        runtime, engine = session.runtime.docker, session.engine
+        if runtime is None or engine is None:
+            return
+        try:
+            await asyncio.to_thread(terminal_kill, runtime, engine, session.id)
+        except TerminalDockerError as exc:
+            log.warning("terminal kill in container failed (%s)", exc.code)
+
+    async def _release(self, session: TerminalSession) -> None:
+        """Encerra o processo e libera o que a sessão segura (diretório do shell, container, fixação da engine)."""
+        pty, session.pty = session.pty, None
+        local, session.local = session.local, None
+        docker, session.docker = session.docker, None
+        try:
+            if pty is not None:
+                await pty.terminate()
+            if docker is not None:
+                await self._kill_in_container(session)
+        finally:
+            if docker is not None:
+                docker.release()
+            if local is not None:
+                await asyncio.to_thread(local.cleanup)
+
+    # ---- saída do PTY ------------------------------------------------------------------------------------------------
+
+    def _data_handler(self, session: TerminalSession, generation: int) -> Callable[[bytes], None]:
+        def on_data(chunk: bytes) -> None:
+            if session.generation != generation:
+                return
+            session.ring.append(chunk)
+            if session.viewer is not None:
+                session.viewer.push_bytes(chunk)
+
+        return on_data
+
+    def _eof_handler(self, session: TerminalSession, generation: int) -> Callable[[], None]:
+        def on_eof() -> None:
+            if session.generation == generation and not session.closing:
+                self._spawn_task(self._on_exit(session))
+
+        return on_eof
+
+    async def _on_exit(self, session: TerminalSession) -> None:
+        """O shell terminou por conta própria: avisa o viewer com o código de saída e remove a sessão."""
+        async with session.lock:
+            if session.closing or session.pty is None:
+                return
+            session.closing = True
+            self._cancel_ttl(session)
+            code = await session.pty.terminate()
+            await self._release(session)
+            self._finish_viewer(session, code)
+            self._sessions.pop(session.id, None)
+
+    @staticmethod
+    def _finish_viewer(session: TerminalSession, code: int | None) -> None:
+        viewer, session.viewer = session.viewer, None
+        if viewer is not None:
+            viewer.push_json({"type": "exit", "code": code})
+            viewer.push_close(WS_NORMAL)
+
+    # ---- viewer ------------------------------------------------------------------------------------------------------
+
+    def attach(self, terminal_id: str) -> TerminalViewer:
+        """Torna o chamador o viewer único: o anterior recebe close 4409; entrega `attached` e o replay do ring."""
+        session = self._live(terminal_id)
+        if session.viewer is not None:
+            session.viewer.push_close(WS_REPLACED)
+        self._cancel_ttl(session)
+        viewer = TerminalViewer()
+        session.viewer = viewer
+        viewer.push_json({"type": "attached", **session.info()})
+        snapshot = session.ring.snapshot()
+        for start in range(0, len(snapshot), REPLAY_FRAME):
+            viewer.push_bytes(snapshot[start : start + REPLAY_FRAME])
+        return viewer
+
+    def detach(self, terminal_id: str, viewer: TerminalViewer) -> None:
+        session = self._sessions.get(terminal_id)
+        if session is not None and session.viewer is viewer:
+            session.viewer = None
+            if not session.closing:
+                self._arm_ttl(session)
+
+    async def write(self, terminal_id: str, data: bytes) -> None:
+        """Entrega a entrada ao PTY; `TerminalNotFound` se a sessão sumiu, `PtyClosedError` se o PTY fechou."""
+        session = self._live(terminal_id)
+        pty = session.pty
+        if pty is None:
+            raise PtyClosedError("terminal encerrado")
+        await pty.write(data)
+
+    def resize(self, terminal_id: str, rows: int, cols: int) -> None:
+        """Levanta `ValueError` fora de 1..1000, `TerminalNotFound` ou `PtyClosedError`."""
+        session = self._live(terminal_id)
+        if session.pty is None:
+            raise PtyClosedError("terminal encerrado")
+        session.pty.resize(rows, cols)
+        session.rows, session.cols = rows, cols
+
+    # ---- TTL sem viewer -----------------------------------------------------------------------------------------------
+
+    def _arm_ttl(self, session: TerminalSession) -> None:
+        self._cancel_ttl(session)
+        session.ttl = asyncio.get_running_loop().call_later(self._detached_ttl, self._expired, session)
+
+    @staticmethod
+    def _cancel_ttl(session: TerminalSession) -> None:
+        if session.ttl is not None:
+            session.ttl.cancel()
+            session.ttl = None
+
+    def _expired(self, session: TerminalSession) -> None:
+        session.ttl = None
+        if session.viewer is None and not session.closing:
+            log.info("terminal %s expired without viewer", session.id)
+            self._spawn_task(self._remove(session))
+
+    def _spawn_task(self, coro: Any) -> None:
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # ---- remoção --------------------------------------------------------------------------------------------------------
+
+    async def _remove(self, session: TerminalSession) -> None:
+        async with session.lock:
+            if session.closing:
+                return
+            session.closing = True
+            self._cancel_ttl(session)
+            session.generation += 1
+            try:
+                await self._release(session)
+            finally:
+                self._finish_viewer(session, None)
+                self._sessions.pop(session.id, None)
+
+    async def delete(self, terminal_id: str) -> None:
+        session = self._sessions.get(terminal_id)
+        if session is None or session.closing:
+            raise TerminalNotFound(terminal_id)
+        await self._remove(session)
+
+    async def delete_notebook(self, notebook: str) -> int:
+        """Encerra todos os terminais de `notebook` (inclusive os ainda abrindo); devolve quantos."""
+        targets = [s for s in self._sessions.values() if s.notebook == notebook and not s.closing]
+        await asyncio.gather(*(self._remove(s) for s in targets), return_exceptions=True)
+        return len(targets)
+
+    async def shutdown_all(self) -> None:
+        """Encerra todos os terminais (processo, árvore e sessão no container); nada novo abre depois."""
+        self._shutting_down = True
+        targets = [s for s in self._sessions.values() if not s.closing]
+        if not targets:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(self._remove(s) for s in targets), return_exceptions=True), SHUTDOWN_BUDGET_S
+            )
+        except TimeoutError:
+            log.warning("terminal shutdown budget exhausted")
+        for task in list(self._tasks):
+            task.cancel()
+        with contextlib.suppress(Exception):
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
+def valid_notebook(value: str) -> bool:
+    return bool(value) and len(value) <= MAX_NOTEBOOK_LENGTH and "\x00" not in value
