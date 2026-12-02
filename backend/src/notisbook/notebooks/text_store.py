@@ -64,7 +64,7 @@ class TextFileStore:
 
     def _target(self, rel: str) -> Path:
         """Resolve dentro da raiz e aceita só segmentos visíveis e extensões permitidas."""
-        norm = self._store._clean(rel)  # noqa: SLF001 - reaproveita a checagem de caminho do store
+        norm = self._store._clean(rel)
         if norm == "." or any(part.startswith(".") for part in norm.split("/")):
             raise InvalidPath("Hidden or empty paths are not allowed")
         target = self._store.resolve(norm)
@@ -82,7 +82,7 @@ class TextFileStore:
 
     def _describe(self, target: Path, content: str, readonly: bool) -> TextFile:
         st = target.stat()
-        return TextFile(self._store._relpath(target), content, readonly, st.st_size, st.st_mtime)  # noqa: SLF001
+        return TextFile(self._store._relpath(target), content, readonly, st.st_size, st.st_mtime)
 
     def read(self, rel: str) -> TextFile:
         target = self._existing(rel)
@@ -111,7 +111,7 @@ class TextFileStore:
             target.read_bytes().decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ReadOnlyFile("File is read-only (not UTF-8)") from exc
-        self._store._atomic_write(target, content)  # noqa: SLF001
+        self._store._atomic_write(target, content)
         return self._describe(target, content, False)
 
     def create(self, rel: str) -> TextFile:
@@ -122,5 +122,5 @@ class TextFileStore:
             raise NotFound("Parent directory does not exist")
         suffix = target.suffix.lower()
         content = PIPELINE_TEMPLATE if target.name.lower() in PIPELINE_NAMES else TEMPLATES[suffix]
-        self._store._atomic_write(target, content)  # noqa: SLF001
+        self._store._atomic_write(target, content)
         return self._describe(target, content, False)
