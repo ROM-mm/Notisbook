@@ -351,10 +351,14 @@ async def execute(job: Job, plan_: DeployPlan, connection: Connection, state: Ta
             "validate", f"Projeto validado: {plan_.spec_name} e {len(plan_.files) - 1} arquivo(s) de transformação", _PROGRESS["validate"]
         )
         await _create_buckets(job, plan_, connection)
-        await _write_manifest(job, plan_, connection, state.previous | plan_.keys, "upload", "Manifesto gravado com o envio e as sobras")
+        await _write_manifest(
+            job, plan_, connection, state.previous | plan_.keys, "upload", "Manifesto gravado com o envio e as sobras", _PROGRESS["buckets"]
+        )
         await _upload(job, plan_, connection)
         removed = await _cleanup(job, plan_, connection, state)
-        await _write_manifest(job, plan_, connection, plan_.keys, "cleanup", f"Manifesto {MANIFEST_NAME} atualizado")
+        await _write_manifest(
+            job, plan_, connection, plan_.keys, "cleanup", f"Manifesto {MANIFEST_NAME} atualizado", _PROGRESS["upload"]
+        )
         await job.emit(
             "cleanup",
             f"Deploy concluído em {plan_.target_uri}: {len(plan_.files)} arquivo(s) enviado(s), {removed} sobra(s) removida(s)",
@@ -467,12 +471,15 @@ async def _upload(job: Job, plan_: DeployPlan, connection: Connection) -> None:
 
 
 async def _write_manifest(
-    job: Job, plan_: DeployPlan, connection: Connection, keys: frozenset[str], phase: str, line: str
+    job: Job, plan_: DeployPlan, connection: Connection, keys: frozenset[str], phase: str, line: str, progress: float
 ) -> None:
-    """Grava o manifesto com `keys`: antes do upload (anterior ∪ envio) e depois da limpeza (só o envio)."""
+    """Grava o manifesto com `keys`: antes do upload (anterior ∪ envio) e depois da limpeza (só o envio).
+
+    `progress` é do chamador: a barra não pode saltar para o fim do upload antes de os arquivos serem enviados.
+    """
     manifest = json.dumps({"version": MANIFEST_VERSION, "files": sorted(keys)}).encode()
     await asyncio.to_thread(objectstore.put_object, connection, plan_.manifest_key, manifest, bucket=plan_.target_bucket)
-    await job.emit(phase, line, _PROGRESS["upload"])
+    await job.emit(phase, line, progress)
 
 
 async def _cleanup(job: Job, plan_: DeployPlan, connection: Connection, state: TargetState) -> int:

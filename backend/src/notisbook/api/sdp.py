@@ -36,7 +36,7 @@ class DeployBody(BaseModel):
 
     path: str = Field(max_length=4096)
     dry_run: bool = False
-    fingerprint: str | None = Field(default=None, max_length=128)
+    fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 def _error(status_code: int, code: str, message: str) -> HTTPException:
