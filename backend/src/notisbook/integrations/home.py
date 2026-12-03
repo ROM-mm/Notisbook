@@ -2,7 +2,7 @@
 
 `sync` copia os ativos empacotados: o Dockerfile é do app (trocado só se o sha256 difere), o `config.env` é do
 usuário (só criado se faltar) e `data/` só é criado, nunca tocado. `config.env` segue uma allowlist de chaves.
-`state.json` guarda `enabled` com gravação atômica. Exit de `run_sync`: 0 ok, 1 falha de cópia, 2 home impossível.
+`state.json` guarda `enabled` com gravação atômica. Exit de `run_sync`: 0 ok, 1 falha de cópia, 2 home impossível, 130 interrompido.
 """
 
 import hashlib

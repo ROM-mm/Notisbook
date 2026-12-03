@@ -7,6 +7,8 @@ Notisbook é runtime; por isso as integrações usam imagem `notisbook-integrati
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..runtimes.docker.service import glue_supported
+
 INTEGRATIONS_PACKAGE_DIR = Path(__file__).resolve().parent
 
 # Porta fixa do listener CONTROLLER do Kafka dentro do container; a porta pública do usuário não pode coincidir.
@@ -42,3 +44,8 @@ INTEGRATIONS: tuple[Integration, ...] = (
 
 def get(key: str) -> Integration | None:
     return next((integration for integration in INTEGRATIONS if integration.key == key), None)
+
+
+def integrations_supported() -> bool:
+    """Mesma regra do runtime Glue: só macOS Apple silicon."""
+    return glue_supported()

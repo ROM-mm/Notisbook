@@ -1,9 +1,10 @@
 /**
  * Roteamento mínimo por History API (sem biblioteca). A rota define o
  * conteúdo da área principal:
- *   /                      → início (nenhum notebook ativo)
- *   /tree/<dir>            → início; a árvore de Notebooks é expandida até <dir> (abertura direta e Browse)
+ *   /                      → nenhuma aba ativa (Home só na primeira abertura; ver `App.tsx`)
+ *   /tree/<dir>            → idem; a árvore de Notebooks é expandida até <dir> (abertura direta e Browse)
  *   /notebooks/<path>      → aba do notebook <path> ativa (abre a aba se preciso)
+ *   /edit/<path>           → aba do documento de texto <path> ativa (abre a aba se preciso; sem kernel)
  *   /settings/appearance   → Settings › Appearance (fontes)
  *   /settings              → Settings (gestão do Spark); `/spark` é alias legado
  *   /settings?runtime=<k>  → idem, rolando/destacando a seção do runtime <k> (local|docker|duckdb)
@@ -23,6 +24,7 @@ export function isRuntimeKind(value: unknown): value is RuntimeKind {
 export type Route =
   | { view: "files"; dir: string }
   | { view: "notebook"; path: string }
+  | { view: "document"; path: string }
   | { view: "settings"; runtime?: RuntimeKind }
   | { view: "appearance" };
 
@@ -57,6 +59,7 @@ function parseRuntime(search: string): RuntimeKind | undefined {
 
 export function parseRoute(pathname: string, search = ""): Route {
   if (pathname.startsWith("/notebooks/")) return { view: "notebook", path: decodeRest(pathname, "/notebooks/") };
+  if (pathname.startsWith("/edit/")) return { view: "document", path: decodeRest(pathname, "/edit/") };
   if (isUnder(pathname, "/settings/appearance")) return { view: "appearance" };
   if (isUnder(pathname, "/settings") || isUnder(pathname, "/spark")) {
     const runtime = parseRuntime(search);
@@ -70,6 +73,8 @@ export function routeToUrl(route: Route): string {
   switch (route.view) {
     case "notebook":
       return `/notebooks/${encodeRest(route.path)}`;
+    case "document":
+      return `/edit/${encodeRest(route.path)}`;
     case "settings":
       return route.runtime ? `/settings?runtime=${encodeURIComponent(route.runtime)}` : "/settings";
     case "appearance":
@@ -102,6 +107,9 @@ window.addEventListener("popstate", () => {
 export const openHome = (opts?: { replace?: boolean }) => useRouter.getState().navigate({ view: "files", dir: "" }, opts);
 export const openNotebook = (path: string, opts?: { replace?: boolean }) =>
   useRouter.getState().navigate({ view: "notebook", path }, opts);
+/** Abre o documento de texto `path` numa aba (cria a aba se preciso; não abre kernel nem terminal). */
+export const openDocument = (path: string, opts?: { replace?: boolean }) =>
+  useRouter.getState().navigate({ view: "document", path }, opts);
 /** Abre Runtimes; com `runtime`, a tela rola até a seção desse runtime e a destaca. */
 export const openSettings = (runtime?: RuntimeKind) =>
   // Valida em runtime: o item de menu pode repassar um argumento que não é RuntimeKind.
@@ -125,4 +133,14 @@ export function previousEntryIsApp(): boolean {
 /** Path do notebook ativo segundo a rota (ou null). */
 export function activeNotebookPath(route: Route): string | null {
   return route.view === "notebook" ? route.path : null;
+}
+
+/** Path do documento de texto ativo segundo a rota (ou null). */
+export function activeDocumentPath(route: Route): string | null {
+  return route.view === "document" ? route.path : null;
+}
+
+/** Path da aba ativa (notebook ou documento) segundo a rota (ou null). */
+export function activeTabPath(route: Route): string | null {
+  return route.view === "notebook" || route.view === "document" ? route.path : null;
 }

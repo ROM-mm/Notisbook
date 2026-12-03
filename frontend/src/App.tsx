@@ -3,11 +3,14 @@
  * (`AppShell`: header, abas, painel lateral, conteúdo).
  *
  * Conteúdo por rota (`state/router.ts`):
- * - "files"    → sem abas e fora de `browsing`: início limpo (marca, Get started sem runtime,
- *                Examples, ações, Your notebooks), SEM `AppShell`; `/tree/<dir>` idem. Com abas abertas: `AppShell`
- *                com o início no centro. `browsing` sem abas: `AppShell` com painel Notebooks e centro vazio
- * - "notebook" → aba do notebook (abre se preciso) com components/kernel/NotebookPage
- * - "settings" → components/settings/SettingsPage ("Runtimes")
+ * - "files"      → Home limpa (marca, Get started sem runtime, Examples, ações, Your notebooks),
+ *                  SEM `AppShell`, só na primeira abertura da aba do navegador (o reload não a
+ *                  repete); depois, `AppShell` com o meio vazio
+ * - "notebook"   → aba do notebook (abre se preciso) com components/kernel/NotebookPage
+ * - "document"   → aba do documento de texto (abre se preciso) com components/editor/DocumentPage;
+ *                  sem kernel nem terminal próprios: o dock mostra o do último notebook ativo
+ *                  ou, sem notebook aberto, o shell da raiz do FILES (`dockTerminal`)
+ * - "settings"   → components/settings/SettingsPage ("Runtimes")
  * - "appearance" → components/appearance/AppearancePage (fontes; ⌘, abre de qualquer tela)
  */
 import { lazy, Suspense, useEffect, useState } from "react";
@@ -19,17 +22,29 @@ import { HomeBrandMark } from "./components/shell/icons";
 import { Placeholder, StatusScreen } from "./components/shell/StatusScreen";
 import { AppearancePage } from "./components/appearance/AppearancePage";
 import { SettingsPage } from "./components/settings/SettingsPage";
-import { joinPath, notebookTitle } from "./lib/paths";
+import { basename, joinPath, NOTEBOOK_EXT, notebookTitle } from "./lib/paths";
 import { useRecent } from "./state/recent";
 import { useFiles } from "./state/files";
 import { useNotebookTree } from "./state/notebookTree";
 import { openAppearance, openNotebook, openSettings, type Route, useRouter } from "./state/router";
 import { useSystemResources } from "./state/systemResources";
-import { createUntitledNotebook, getEntry, useWorkspace } from "./state/workspace";
+import {
+  createUntitledNotebook,
+  dockTerminal,
+  getDocumentEntry,
+  getEntry,
+  markHomeSeen,
+  useWorkspace,
+} from "./state/workspace";
 
 /** Editor (CodeMirror + markdown + saídas/kernel) em chunk separado: só carrega ao abrir um notebook. */
 const NotebookPage = lazy(() =>
   import("./components/kernel/NotebookPage").then((m) => ({ default: m.NotebookPage })),
+);
+
+/** Editor de arquivo de texto (CodeMirror + YAML/JSON/SQL/Python) em chunk separado: só carrega ao abrir um documento. */
+const DocumentPage = lazy(() =>
+  import("./components/editor/DocumentPage").then((m) => ({ default: m.DocumentPage })),
 );
 
 type Boot = { status: "loading" } | { status: "ready" } | { status: "unauthorized" } | { status: "error"; message: string };
@@ -87,6 +102,17 @@ export function App() {
   }
 }
 
+/**
+ * Chave da página do documento: a aba (`id`, estável no rename) e a extensão. Renomear sem trocar a
+ * extensão mantém o editor montado, com o desfazer; trocar a extensão (`.yaml` → `.json`) remonta
+ * com a linguagem nova, e o texto em edição passa pelo store (`bindEditor`) sem se perder.
+ */
+function documentKey(id: string, path: string): string {
+  const name = basename(path).toLowerCase();
+  const dot = name.lastIndexOf(".");
+  return `${id}:${dot > 0 ? name.slice(dot) : ""}`;
+}
+
 /** `null` enquanto carrega; falha de rede vira `[]` (a seção some, a home segue de pé). */
 type Loaded<T> = T[] | null;
 
@@ -121,9 +147,7 @@ function useKernelspecs(): { specs: Loaded<Kernelspec>; specsFailed: boolean } {
   return { specs, specsFailed };
 }
 
-/** `embedded`: dentro do `<main>` do AppShell (evita `<main>` aninhado). */
-function Home({ dir, embedded = false }: { dir: string; embedded?: boolean }) {
-  const Root = embedded ? "div" : "main";
+function Home({ dir }: { dir: string }) {
   const recent = useRecent((s) => s.paths);
   const recentRoot = useRecent((s) => s.root);
   const samplePaths = useRecent((s) => s.samplePaths);
@@ -131,6 +155,11 @@ function Home({ dir, embedded = false }: { dir: string; embedded?: boolean }) {
   // Exemplos vêm do workspace, a mesma busca que preenche `samplePaths` (sem corrida com o filtro).
   const samples = useWorkspace((s) => s.samples);
   const { specs, specsFailed } = useKernelspecs();
+
+  // A Home é só da primeira abertura nesta aba do navegador: vista uma vez, o reload já não a repete.
+  useEffect(() => {
+    markHomeSeen();
+  }, []);
 
   // Só decide o layout com as duas respostas em mãos (sem piscar o "Get started").
   const ready = samples !== null && specs !== null;
@@ -153,7 +182,7 @@ function Home({ dir, embedded = false }: { dir: string; embedded?: boolean }) {
   };
 
   return (
-    <Root className={shellStyles.home}>
+    <main className={shellStyles.home}>
       <div className={shellStyles.homeBrand}>
         <HomeBrandMark size={112} />
         <div className={shellStyles.homeBrandText}>
@@ -297,19 +326,26 @@ function Home({ dir, embedded = false }: { dir: string; embedded?: boolean }) {
         Browse notebooks…
       </button>
       {error ? <p role="alert">{error}</p> : null}
-    </Root>
+    </main>
   );
 }
 
 function Workspace({ route }: { route: Route }) {
   const ensureTab = useWorkspace((s) => s.ensureTab);
+  const ensureDocumentTab = useWorkspace((s) => s.ensureDocumentTab);
   const tabs = useWorkspace((s) => s.tabs);
-  const browsing = useWorkspace((s) => s.browsing);
+  const homeDismissed = useWorkspace((s) => s.homeDismissed);
+  // Assinado para recalcular o dono do dock quando o último notebook ativo muda.
+  useWorkspace((s) => s.lastNotebook);
 
-  // A rota define a aba ativa (abre a aba se preciso).
+  // A rota define a aba ativa (abre a aba se preciso). `.ipynb` nunca abre como texto.
   useEffect(() => {
     if (route.view === "notebook") ensureTab(route.path);
-  }, [route, ensureTab]);
+    else if (route.view === "document") {
+      if (route.path.toLowerCase().endsWith(NOTEBOOK_EXT)) openNotebook(route.path, { replace: true });
+      else ensureDocumentTab(route.path);
+    }
+  }, [route, ensureTab, ensureDocumentTab]);
 
   // Abertura direta em `/tree/<dir>`: deixa a árvore expandida até `<dir>` (só no carregamento).
   useEffect(() => {
@@ -317,15 +353,15 @@ function Workspace({ route }: { route: Route }) {
     if (initial.view === "files" && initial.dir) useNotebookTree.getState().expandTo(initial.dir);
   }, []);
 
-  // `browsing` só vale na rota `files`; ao sair dela, não pode ficar preso.
-  useEffect(() => {
-    if (route.view !== "files" && browsing) useWorkspace.setState({ browsing: false });
-  }, [route.view, browsing]);
-
-  // Início limpo (sem AppShell) só sem abas e fora da navegação.
-  if (route.view === "files" && tabs.length === 0 && !browsing) return <Home dir={route.dir} />;
+  // Home (sem AppShell) só na primeira abertura da aba do navegador, em `/` ou `/tree/<dir>`; abrir uma
+  // aba, usar Browse ou recarregar a página a dispensa (`homeDismissed`) e ela não volta: daí em diante
+  // `/` é o AppShell com o meio vazio.
+  if (route.view === "files" && !homeDismissed) return <Home dir={route.dir} />;
 
   const entry = route.view === "notebook" && tabs.includes(route.path) ? (getEntry(route.path) ?? null) : null;
+  const doc = route.view === "document" && tabs.includes(route.path) ? (getDocumentEntry(route.path) ?? null) : null;
+  // Dock e toggle de terminal: notebook ativo → último notebook ativo → shell da raiz.
+  const terminal = dockTerminal(route);
 
   let content;
   if (route.view === "settings") {
@@ -333,14 +369,24 @@ function Workspace({ route }: { route: Route }) {
   } else if (route.view === "appearance") {
     content = <AppearancePage />;
   } else if (route.view === "files") {
-    content = tabs.length > 0 ? <Home dir={route.dir} embedded /> : null;
+    content = null;
+  } else if (route.view === "document") {
+    content = doc ? (
+      <Suspense fallback={<Placeholder title="Notisbook">Opening editor…</Placeholder>}>
+        <DocumentPage key={documentKey(doc.id, doc.path)} entry={doc} />
+      </Suspense>
+    ) : null;
   } else {
     content = entry ? (
       <Suspense fallback={<Placeholder title="Notisbook">Opening editor…</Placeholder>}>
-        <NotebookPage key={entry.path} entry={entry} />
+        <NotebookPage key={entry.id} entry={entry} />
       </Suspense>
     ) : null;
   }
 
-  return <AppShell entry={entry}>{content}</AppShell>;
+  return (
+    <AppShell entry={entry} terminal={terminal}>
+      {content}
+    </AppShell>
+  );
 }

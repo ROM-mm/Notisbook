@@ -17,9 +17,8 @@ from pathlib import Path
 from ..api import lifecycle
 from ..config import default_home
 from ..runtimes.docker.engine import Engine
-from ..runtimes.docker.service import glue_supported
 from . import home as integrations_home
-from .catalog import INTEGRATIONS, Integration, get
+from .catalog import INTEGRATIONS, Integration, get, integrations_supported
 from .docker_ops import DockerOps, IntegrationError
 from .home import ConfigError, MountRejected
 from .kafka_admin import (
@@ -45,10 +44,15 @@ class CliError(Exception):
     """Recusa ou falha esperada; a mensagem vai ao usuário (stderr) e o exit é 1."""
 
 
+class AppClosedError(CliError):
+    """Não há Notisbook aberto neste home."""
+
+
 def register(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     """Registra `integrations` no parser de comandos do `notisbook`."""
     root = commands.add_parser("integrations", help="manage local Docker integrations (Kafka)")
-    targets = root.add_subparsers(dest="integrations_target", metavar="{list,kafka}", required=True)
+    keys = ",".join(integration.key for integration in INTEGRATIONS)
+    targets = root.add_subparsers(dest="integrations_target", metavar="{list," + keys + "}", required=True)
     targets.add_parser("list", help="list the integrations").set_defaults(integration_key=None, action="list")
     for integration in INTEGRATIONS:
         node = targets.add_parser(integration.key, help=f"manage {integration.label}")
@@ -130,11 +134,6 @@ def _integration(key: str) -> Integration:
     return integration
 
 
-def integrations_supported() -> bool:
-    """Mesma regra do runtime Glue: só macOS Apple silicon."""
-    return glue_supported()
-
-
 def _require_platform() -> None:
     if not integrations_supported():
         raise CliError(_UNSUPPORTED)
@@ -145,7 +144,7 @@ def _fetch_engine(home: Path) -> Engine:
     try:
         engine = lifecycle.fetch_docker_engine(home)
     except lifecycle.AppNotOpenError:
-        raise CliError(_APP_CLOSED) from None
+        raise AppClosedError(_APP_CLOSED) from None
     except lifecycle.EngineQueryError as exc:
         raise CliError(str(exc)) from None
     if engine.id == "other":
@@ -183,11 +182,14 @@ def _status(integration: Integration, home: Path) -> int:
         return 0
     try:
         engine = _fetch_engine(home)
+    except AppClosedError:
+        print("  app: fechado (o container só existe com o app aberto)")
+        return 0
+    except lifecycle.PreviousInstanceError:
+        print("  app: aberto; não responde")
+        return 0
     except CliError as exc:
-        if str(exc) == _APP_CLOSED:
-            print("  app: fechado (o container só existe com o app aberto)")
-        else:
-            print(f"  app: aberto; engine indisponível: {exc}")
+        print(f"  app: aberto; engine indisponível: {exc}")
         return 0
     print(f"  app: aberto ({engine.label})")
     ops = DockerOps(integration, home, engine)
@@ -206,12 +208,11 @@ def _print_docker_state(ops: DockerOps, integration: Integration, target: integr
         print(f"  container: alheio com o nome {integration.container} (não gerenciado)")
     else:
         print(f"  container: {'em execução' if container.running else container.status or 'parado'}")
-    image_hash = ops.image_dockerfile_hash()
     if not ops.image_exists():
         print("  imagem: ausente (rode deploy)")
         return
     print("  imagem: presente")
-    if target.dockerfile.is_file() and image_hash != integrations_home.file_sha256(target.dockerfile):
+    if target.dockerfile.is_file() and ops.image_dockerfile_hash() != integrations_home.file_sha256(target.dockerfile):
         print("  Dockerfile atualizado, rode deploy")
 
 
@@ -240,9 +241,7 @@ def _deploy(integration: Integration, home: Path, _args: argparse.Namespace) -> 
     with _locked_ops(integration, home) as ops:
         integrations_home.sync(home)
         integrations_home.load_config(integration, home)
-        existing = ops.inspect_container()
-        if existing is not None and not existing.owned:
-            ops.stop_and_remove()  # levanta ForeignContainerError sem tocar no container
+        ops.require_owned()
         print("Construindo a imagem…", flush=True)
         ops.build_image(lambda line: print(f"  {line}", flush=True))
         _start_and_wait(ops, integration, home)
@@ -283,22 +282,27 @@ def _empty_dir(data: Path) -> None:
 
 
 def _remove(integration: Integration, home: Path, args: argparse.Namespace) -> int:
+    # A confirmação fica fora do lock: um prompt parado não pode segurar o lock da integração.
+    if args.delete_data:
+        data = integrations_home.validate_data_mount(integration, home)
+        if not args.yes and not _confirm(f"Isto apaga todos os dados de {integration.label} em {data}. Continuar?"):
+            print("Notisbook: cancelado; nada foi removido.", file=sys.stderr)
+            return 1
     with _locked_ops(integration, home) as ops:
-        existing = ops.inspect_container()
-        if existing is not None and not existing.owned:
-            ops.stop_and_remove()  # levanta ForeignContainerError sem tocar no container
-        data: Path | None = None
-        if args.delete_data:
-            data = integrations_home.validate_data_mount(integration, home)
-            if not args.yes and not _confirm(f"Isto apaga todos os dados de {integration.label} em {data}. Continuar?"):
-                print("Notisbook: cancelado; nada foi removido.", file=sys.stderr)
-                return 1
+        ops.require_owned()
+        # Revalidada sob o lock: a pasta pode ter mudado durante o prompt.
+        data = integrations_home.validate_data_mount(integration, home) if args.delete_data else None
         integrations_home.write_enabled(integration, False, home)
-        ops.stop_and_remove()
-        ops.remove_image()
+        container_removed = ops.stop_and_remove()
+        image_removed = ops.remove_image()
         if data is not None:
             _empty_dir(data)
-    print(f"{integration.label}: container e imagem removidos" + ("; dados apagados." if args.delete_data else "; dados mantidos."))
+    parts = [
+        "container removido" if container_removed else "container ausente",
+        "imagem removida" if image_removed else "imagem ausente",
+        "dados apagados" if args.delete_data else "dados mantidos",
+    ]
+    print(f"{integration.label}: " + "; ".join(parts) + ".")
     return 0
 
 
@@ -380,7 +384,7 @@ def _topic_produce(integration: Integration, home: Path, args: argparse.Namespac
     partitions = args.partitions if args.partitions is not None else TOPIC_DEFAULT_PARTITIONS
     with _locked_ops(integration, home) as ops, _open_admin(integration, home, ops) as admin:
         result = produce(
-            ops, admin, integrations_home.load_config(integration, home).port, args.name, lines,
+            ops, admin, args.name, lines,
             keyed=args.key_field is not None, create=args.create, partitions=partitions,
         )  # fmt: skip
     print(f"{result.confirmed}/{result.sent} confirmadas no tópico {args.name}.")

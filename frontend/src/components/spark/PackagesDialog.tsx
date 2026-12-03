@@ -10,6 +10,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorMessage } from "../../api/http";
 import type { PackageItem, RequirementRow, SessionInfo } from "../../api/types";
 import { AddLibraryDialog } from "./AddLibraryDialog";
+import { inUse } from "./DockerDetailsDialog";
 import { JobProgress, type JobLabels } from "./JobProgress";
 import { type PackagesAdapter, rowErrors, usePackages } from "./usePackages";
 import dlg from "../../styles/dialog.module.css";
@@ -88,7 +89,7 @@ export function PackagesDialog({ title, version, envDir, adapter, children, sess
   const chosen = pk.packages.filter((p) => selected.has(p.name));
   const sessionReason =
     sessions.length > 0
-      ? `In use by ${sessions.length === 1 ? "1 open notebook" : `${sessions.length} open notebooks`}. Close the tab to change libraries.`
+      ? `In use by ${inUse(sessions)}. Close the tab to change libraries.`
       : null;
   const blockReason = locked ? "A job is running." : sessionReason;
   const needsSelection = chosen.length === 0 ? "Select libraries first." : null;

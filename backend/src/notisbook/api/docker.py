@@ -6,6 +6,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from ..kernels.service import KernelService
 from ..runtimes.docker import catalog, cli
 from ..runtimes.docker.service import (
     ENGINE_UNSUPPORTED_MESSAGE,
@@ -31,7 +32,12 @@ def get_service(request: Request) -> DockerRuntimes:
     return request.app.state.docker
 
 
+def get_kernels(request: Request) -> KernelService:
+    return request.app.state.kernels
+
+
 Service = Annotated[DockerRuntimes, Depends(get_service)]
+Kernels = Annotated[KernelService, Depends(get_kernels)]
 ConnectionsDir = Annotated[str | None, Query(max_length=MAX_PATH_LENGTH)]
 
 
@@ -53,16 +59,17 @@ def _rejected(exc: MountRejected) -> HTTPException:
     return HTTPException(422, detail=[{"loc": ["body", exc.field], "msg": exc.message}])
 
 
-async def _guarded(call: Any, runtime: catalog.DockerRuntime) -> None:
+async def _guarded(service: DockerRuntimes, call: Any, runtime: catalog.DockerRuntime) -> None:
     """Executa stop/restart/remove traduzindo as falhas esperadas em status HTTP."""
     try:
         await call(runtime)
     except SessionsActive as exc:
-        raise HTTPException(409, "O runtime tem sessões de kernel ativas; feche-as antes") from exc
+        raise HTTPException(409, "O runtime tem sessões de kernel ou terminais abertos; feche-os antes") from exc
     except InstallInProgress as exc:
         raise HTTPException(409, "Há outra operação em andamento neste runtime") from exc
     except DockerUnavailable as exc:
-        raise HTTPException(503, "Docker indisponível: inicie o Docker Desktop ou o Colima") from exc
+        # Com NOTISBOOK_DOCKER_ENGINE inválido a causa é a configuração, não o Docker parado.
+        raise HTTPException(503, service.engine_error or "Docker indisponível: inicie o Docker Desktop ou o Colima") from exc
     except EngineUnsupported as exc:
         raise HTTPException(409, ENGINE_UNSUPPORTED_MESSAGE) from exc
     except ContainerForeign as exc:
@@ -86,7 +93,9 @@ async def list_runtimes(service: Service, connections_dir: ConnectionsDir = None
 
 
 @router.post("/runtimes/{key}/install", status_code=202)
-async def install_runtime(key: str, service: Service, body: InstallBody | None = None) -> dict[str, str]:
+async def install_runtime(
+    key: str, service: Service, kernels: Kernels, body: InstallBody | None = None
+) -> dict[str, str]:
     runtime = _runtime(key)
     options = body or InstallBody()
     try:
@@ -95,23 +104,29 @@ async def install_runtime(key: str, service: Service, body: InstallBody | None =
         raise _rejected(exc) from exc
     except OSError as exc:
         raise HTTPException(500, "Não foi possível preparar as pastas do runtime") from exc
+    if options.recreate:
+        await kernels.close_detached_terminals({runtime.kernel_name})
     try:
         job = service.start_install(runtime, plan, options.recreate)
     except SessionsActive as exc:
-        raise HTTPException(409, "O runtime tem sessões de kernel ativas; feche-as antes de recriar") from exc
+        raise HTTPException(409, "O runtime tem sessões de kernel ou terminais abertos; feche-os antes de recriar") from exc
     except InstallInProgress as exc:
         raise HTTPException(409, "Há outra operação em andamento neste runtime") from exc
     return {"job_id": job.id}
 
 
 @router.post("/runtimes/{key}/stop", status_code=204)
-async def stop_runtime(key: str, service: Service) -> None:
-    await _guarded(service.stop, _runtime(key))
+async def stop_runtime(key: str, service: Service, kernels: Kernels) -> None:
+    runtime = _runtime(key)
+    await kernels.close_detached_terminals({runtime.kernel_name})
+    await _guarded(service, service.stop, runtime)
 
 
 @router.post("/runtimes/{key}/restart", status_code=204)
-async def restart_runtime(key: str, service: Service) -> None:
-    await _guarded(service.restart, _runtime(key))
+async def restart_runtime(key: str, service: Service, kernels: Kernels) -> None:
+    runtime = _runtime(key)
+    await kernels.close_detached_terminals({runtime.kernel_name})
+    await _guarded(service, service.restart, runtime)
 
 
 @router.get("/runtimes/{key}/details")
@@ -120,5 +135,7 @@ async def runtime_details(key: str, service: Service, connections_dir: Connectio
 
 
 @router.delete("/runtimes/{key}", status_code=204)
-async def remove_runtime(key: str, service: Service) -> None:
-    await _guarded(service.remove, _runtime(key))
+async def remove_runtime(key: str, service: Service, kernels: Kernels) -> None:
+    runtime = _runtime(key)
+    await kernels.close_detached_terminals({runtime.kernel_name})
+    await _guarded(service, service.remove, runtime)

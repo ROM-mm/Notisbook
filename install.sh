@@ -31,7 +31,7 @@ need() { command -v "$1" >/dev/null 2>&1 || err "needs \`$1\`; install it and re
 
 usage() {
   cat <<'EOF'
-Notisbook installer (macOS (Apple silicon) and Linux (glibc, arm64/x86_64)).
+Notisbook installer (macOS Apple silicon and Linux glibc, arm64/x86_64).
 
   curl -LsSf https://github.com/ROM-mm/Notisbook/releases/latest/download/install.sh | sh
 
@@ -64,6 +64,8 @@ fetch() {
 
 download_stdout() {
   # download_stdout <url>: HTTPS body on stdout with curl, or wget when curl is absent.
+  # The wget branch has no --https-only (BusyBox wget rejects it); every caller passes a literal
+  # https:// URL, so only curl's redirect restriction (--proto '=https') is missing there.
   if command -v curl >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -fsSL "$1"
   elif command -v wget >/dev/null 2>&1; then
@@ -133,7 +135,7 @@ require_glibc() {
     fi
     err "could not confirm glibc; Notisbook needs a glibc $GLIBC_MIN_VERSION or newer Linux (musl/Alpine is not supported)"
   fi
-  uv_version_ok "$glibc" "$GLIBC_MIN_VERSION" ||
+  version_ge "$glibc" "$GLIBC_MIN_VERSION" ||
     err "glibc $glibc is too old; Notisbook needs glibc $GLIBC_MIN_VERSION or newer"
 }
 
@@ -204,12 +206,19 @@ sums_check() {
   fi
 }
 
-# True when /usr/lib/jvm holds a JDK 17 or 21 (a dir with bin/java and a release file).
+# True when /usr/lib/jvm or the java in PATH (symlinks resolved, as the backend does) is a
+# JDK (major 17 or 21): a dir with bin/java and a readable release file.
 has_system_jdk() {
-  for rel in /usr/lib/jvm/*/release; do
-    [ -f "$rel" ] || continue
-    [ -x "${rel%/release}/bin/java" ] || continue
-    case "$(sed -n 's/^JAVA_VERSION="\([0-9]*\).*/\1/p' "$rel" | head -n 1)" in
+  jdk_path_java="$(command -v java 2>/dev/null || true)"
+  [ -z "$jdk_path_java" ] || jdk_path_java="$(readlink -f "$jdk_path_java" 2>/dev/null || true)"
+  set -- /usr/lib/jvm/*/release
+  case "$jdk_path_java" in
+    */bin/java) set -- "$@" "${jdk_path_java%/bin/java}/release" ;;
+  esac
+  for jdk_rel in "$@"; do
+    [ -f "$jdk_rel" ] && [ -r "$jdk_rel" ] || continue
+    [ -x "${jdk_rel%/release}/bin/java" ] || continue
+    case "$(sed -n 's/^JAVA_VERSION="\([0-9]*\).*/\1/p' "$jdk_rel" | head -n 1)" in
       17|21) return 0 ;;
     esac
   done
@@ -224,17 +233,17 @@ hint_java() {
   has_system_jdk && return 0
   say ""
   if command -v java >/dev/null 2>&1; then
-    say "Note: the Spark runtime needs a JDK 17 or 21. The java in your PATH is not a JDK 17/21"
-    say "  under /usr/lib/jvm and JAVA_HOME is unset or invalid. Install a JDK 17 or 21, or point"
+    say "Note: the Spark runtime needs a JDK 17 (Spark 3.x and 4.x) or 21 (Spark 4.x only). The java in your"
+    say "  PATH is not one of those and JAVA_HOME is unset or invalid. Install one, or point"
     say "  JAVA_HOME at one (add it to your shell profile; it must be a JDK, not just a JRE):"
     say '  export JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"'
     return 0
   fi
-  say "Note: the Spark runtime needs a JDK 17 or 21, and none was found (no java in PATH, none in /usr/lib/jvm)."
+  say "Note: the Spark runtime needs a JDK 17 (Spark 3.x and 4.x) or 21 (Spark 4.x only), and none was found (no java in PATH, none in /usr/lib/jvm)."
   case "$1" in
     debian) say "  Install it with: sudo apt-get install -y openjdk-17-jdk" ;;
     fedora) say "  Install it with: sudo dnf install -y java-17-openjdk-devel" ;;
-    *) say "  Install a JDK 17 or 21 with your package manager." ;;
+    *) say "  Install a JDK 17 (or 21 for Spark 4.x) with your package manager." ;;
   esac
 }
 
@@ -243,8 +252,8 @@ sums_names() {
   awk '{ n = $2; sub(/^\*/, "", n); print n }' "$2" | grep -E "$1" || true
 }
 
-uv_version_ok() {
-  # uv_version_ok <found> <minimum>: true when found >= minimum (numeric X.Y.Z compare).
+version_ge() {
+  # version_ge <found> <minimum>: true when found >= minimum (numeric X.Y.Z compare).
   awk -v a="$1" -v b="$2" 'BEGIN {
     na = split(a, x, "."); nb = split(b, y, ".")
     for (i = 1; i <= 3; i++) {
@@ -267,7 +276,7 @@ ensure_uv() {
   fi
   found="$(uv --version 2>/dev/null | awk '{print $2}')"
   [ -n "$found" ] || err "could not read the version of uv"
-  uv_version_ok "$found" "$UV_MIN_VERSION" ||
+  version_ge "$found" "$UV_MIN_VERSION" ||
     err "uv $found is too old; Notisbook needs uv $UV_MIN_VERSION or newer (run \`uv self update\`)"
 }
 
@@ -304,7 +313,10 @@ warn_path() {
   # The fedora/debian texts assume the default folder; any other bindir gets the generic advice.
   [ "$bindir" = "$HOME/.local/bin" ] || path_family=generic
   case "${SHELL:-}" in
-    */bash | bash) rc_file="~/.bashrc" ;;
+    */bash | bash)
+      # Terminal.app opens a login shell, which reads ~/.bash_profile and not ~/.bashrc.
+      if [ "${1:-}" = "macos" ]; then rc_file="~/.bash_profile"; else rc_file="~/.bashrc"; fi
+      ;;
     */zsh | zsh) rc_file="~/.zshrc" ;;
     *) rc_file="your shell profile (e.g. ~/.bashrc or ~/.zshrc)" ;;
   esac
@@ -320,7 +332,7 @@ warn_path() {
       ;;
     *)
       # Absolute path: the user's PATH may lack uv when ensure_uv installed it here.
-      say "Or run: $(command -v uv || echo uv) tool update-shell"
+      say "Or run: \"$(command -v uv || echo uv)\" tool update-shell"
       ;;
   esac
 }
@@ -467,7 +479,11 @@ do_install() {
 
   # Outside the fresh block: runs on install and on update, so the bundled Dockerfile follows the release.
   integrations_failed=0
-  if ! "$bin" --sync-integrations </dev/null; then
+  integrations_rc=0
+  "$bin" --sync-integrations </dev/null || integrations_rc=$?
+  # 130 = Ctrl+C during the sync: the user gave up, so stop instead of warning about a failure.
+  [ "$integrations_rc" -eq 130 ] && exit 130
+  if [ "$integrations_rc" -ne 0 ]; then
     integrations_failed=1
     warn "could not sync the integrations folder; the app still works without it"
   fi
@@ -491,7 +507,7 @@ do_install() {
   hint_java "$family"
   say ""
   if [ "$path_missing" = "1" ]; then
-    say "To start: notisbook (after updating PATH, or run: $bin)"
+    say "To start: notisbook (after updating PATH, or run: \"$bin\")"
   else
     say "To start: notisbook"
   fi

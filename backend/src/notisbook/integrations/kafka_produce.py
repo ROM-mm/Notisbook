@@ -134,7 +134,6 @@ def _summed_end(admin: KafkaAdmin, topic: str) -> int:
 def produce(
     ops: DockerOps,
     admin: KafkaAdmin,
-    port: int,
     topic: str,
     lines: list[str],
     *,
@@ -155,7 +154,7 @@ def produce(
         except TopicExistsError:
             pass
     before = _summed_end(admin, topic)
-    command = [_PRODUCER, "--bootstrap-server", f"127.0.0.1:{port}", "--topic", topic]
+    command = [_PRODUCER, "--bootstrap-server", admin.bootstrap, "--topic", topic]
     if keyed:
         command += ["--reader-property", "parse.key=true"]
     try:

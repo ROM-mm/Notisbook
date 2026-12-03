@@ -83,6 +83,11 @@ class KafkaAdmin:
         self._ops = ops
         self._bootstrap = f"127.0.0.1:{port}"
 
+    @property
+    def bootstrap(self) -> str:
+        """Endereço `host:porta` do broker usado nas chamadas."""
+        return self._bootstrap
+
     def _run(self, script: str, args: list[str]) -> cli.CliResult:
         return self._ops.exec_in_container([script, "--bootstrap-server", self._bootstrap, *args], timeout=TOOL_TIMEOUT_S)
 
@@ -127,6 +132,8 @@ class KafkaAdmin:
     def _offsets(self, name: str, time_arg: str) -> dict[int, int]:
         result = self._run(_OFFSETS, ["--topic", name, "--time", time_arg])
         if result.returncode != 0:
+            if "does not exist" in (result.stderr + result.stdout).lower():
+                raise TopicNotFoundError(f"o tópico {name} não existe")
             raise IntegrationError(f"Não foi possível ler os offsets de {name}: {_reason(result)}")
         offsets: dict[int, int] = {}
         for line in result.stdout.splitlines():
@@ -138,9 +145,10 @@ class KafkaAdmin:
     def end_offsets(self, name: str) -> dict[int, int]:
         """Offset final por partição; `TopicNotFoundError` se o tópico não existe."""
         validate_topic_name(name)
-        if name not in self.list_topics():
+        offsets = self._offsets(name, _OFFSET_TIME_LATEST)
+        if not offsets:
             raise TopicNotFoundError(f"o tópico {name} não existe")
-        return self._offsets(name, _OFFSET_TIME_LATEST)
+        return offsets
 
     def describe(self, name: str) -> TopicInfo:
         """Partições com offset inicial e final; `TopicNotFoundError` se o tópico não existe."""

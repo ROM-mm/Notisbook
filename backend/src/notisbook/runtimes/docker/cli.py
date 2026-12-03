@@ -2,8 +2,9 @@
 
 A engine vem do ambiente de cada subprocess: o provedor registrado no boot (`set_env_provider`, ver
 `engine.py`) injeta `DOCKER_HOST` sem `DOCKER_CONTEXT`; sem provedor (processo `launch`) vale o ambiente
-herdado. Este módulo nunca altera o contexto global do operador. O argv completo nunca é logado nem incluído em exceções, pois pode carregar caminhos
-do operador; mensagens citam só o subcomando. A saída exibida ao usuário troca `$HOME` por `~`.
+herdado. Este módulo nunca altera o contexto global do operador. O argv completo nunca é logado nem
+incluído em exceções, pois pode carregar caminhos do operador; mensagens citam só o subcomando.
+A saída exibida ao usuário troca `$HOME` por `~`.
 """
 
 import asyncio

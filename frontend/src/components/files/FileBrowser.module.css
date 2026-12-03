@@ -146,3 +146,8 @@
   color: var(--color-danger);
   font-size: var(--font-size-xs);
 }
+
+/* Aviso de perda no diálogo de exclusão (alteração não salva). */
+.dialogWarning {
+  color: var(--color-warning);
+}

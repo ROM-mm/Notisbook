@@ -78,8 +78,8 @@ function syncNotebookTree(path: string): void {
   void tree.reload(dirname(rel));
 }
 
-/** Há aba de notebook aberta dentro de `path` (absoluto)? As abas usam caminho relativo à raiz dos notebooks. */
-function hasOpenNotebookUnder(path: string): boolean {
+/** Há aba (notebook ou documento) aberta dentro de `path` (absoluto)? As abas usam caminho relativo à raiz. */
+function hasOpenTabUnder(path: string): boolean {
   const { root, tabs } = useWorkspace.getState();
   if (!root) return false;
   const base = root.path.replace(/\/+$/, "");
@@ -205,9 +205,9 @@ export function FileTree({ root }: { root: string }) {
   }
 
   function requestRemove(entry: FsEntry) {
-    if (hasOpenNotebookUnder(entry.path)) {
+    if (hasOpenTabUnder(entry.path)) {
       setFeedback({
-        text: `Close the notebook tabs inside “${entry.name}” before deleting it.`,
+        text: `Close the tabs inside “${entry.name}” before deleting it.`,
         error: true,
       });
       return;

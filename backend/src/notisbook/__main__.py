@@ -216,9 +216,10 @@ def _resolve_root(cli_root: Path | None, home: Path) -> tuple[Path, str, bool]:
 
 
 def _stop_owned_containers() -> None:
-    """Fallback síncrono pós-servidor: para (nunca remove) containers do catálogo com label de dono e ainda rodando.
+    """Fallback síncrono pós-servidor: para (sem remover) containers do catálogo com label de dono e ainda rodando.
 
-    Também apaga (stop + rm) os containers das integrações deste home, em paralelo com a parada dos runtimes.
+    Os containers das integrações deste home são a exceção: esses são apagados (stop + rm), em paralelo com a
+    parada dos runtimes.
 
     Percorre toda engine alcançável (Docker Desktop e Colima) e pula as paradas com aviso (as não instaladas, sem
     aviso). Só toca o container desta pasta de dados (label `notisbook.home`). Idempotente: o
@@ -236,8 +237,13 @@ def _stop_owned_containers() -> None:
         except (docker_cli.DockerError, OSError) as exc:
             print(f"Notisbook: containers dos runtimes não foram parados ({exc}).", file=sys.stderr)
             return
-        for label in survey.stopped:
+        for label, _ in survey.stopped:
             print(f"Notisbook: {label} não está em execução; containers dos runtimes nele não foram verificados.", file=sys.stderr)
+        for label, _ in survey.unconfirmed:
+            print(
+                f"Notisbook: {label} respondeu, mas não foi confirmada como engine Docker; containers dos runtimes nele não foram verificados.",
+                file=sys.stderr,
+            )
         for engine in survey.reachable:
             # Em paralelo com a parada dos runtimes, para as duas paradas limpas caberem no mesmo prazo.
             integrations_thread = _start_integrations_removal(engine, default_home())

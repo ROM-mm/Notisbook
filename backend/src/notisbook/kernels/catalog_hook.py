@@ -2946,3 +2946,429 @@ def build_http_ensure_code(
     if glue_access_key:
         config["glue"] = {"access_key": glue_access_key}
     return _render({**_with_s3a(config, s3a), "s3a_scope": s3a_scope})
+
+
+# `sitecustomize.py` of `spark-pipelines run|dry-run`: runs the hook above (unchanged, rendered by `_render`) inside the
+# process of `pyspark/pipelines/cli.py`. `__HOOK__` is the rendered hook snippet. Plain string, no f-string.
+_SDP_TEMPLATE = r'''"""sitecustomize do `spark-pipelines` do Notisbook: o catálogo persistente (`catalog.db`) dentro do processo do CLI.
+
+Só age em `pyspark/pipelines/cli.py run|dry-run`; qualquer outro processo (workers, `init`) passa direto. Fases:
+1. início: une os chunks `PYSPARK_REMOTE_INIT_CONF_*` (bug do pyspark 4.1.4) e carrega o hook dos notebooks;
+2. sessão clássica criada: credencial S3A lida do arquivo 0600 e aplicada tarde, renovando o cache de FileSystem;
+3. registro do grafo: recusa de destino (ST Parquet/Delta, Hudi, LOCATION em .sql) antes de qualquer escrita;
+4. antes do grafo: hidratação do registro e schema do spec; antes do `start_run`: schemas dos destinos e purge das MVs
+   Parquet/Delta do pipeline (schemas e purge só no `run`);
+5. `stop` da sessão (também em falha): reconcilia as tabelas novas no `catalog.db` e drena as pastas na fila.
+"""
+import importlib.abc
+import importlib.machinery
+import inspect
+import json
+import os
+import re
+import stat
+import sys
+
+S3A_FILE_ENV = "NOTISBOOK_SDP_S3A_FILE"
+HOOK_MODULE = "_notisbook_catalog"
+SPARK_CATALOG = "spark_catalog"
+ICEBERG = "iceberg"
+PURGED_FORMATS = ("parquet", "delta")
+HUDI_FORMATS = ("hudi", "org.apache.hudi")
+SQL_CREATE = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REFRESH\s+)?(MATERIALIZED\s+VIEW|STREAMING\s+TABLE)\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"((?:`(?:[^`]|``)+`|[\w$]+)(?:\s*\.\s*(?:`(?:[^`]|``)+`|[\w$]+))*)", re.I)
+SQL_USING = re.compile(r"\bUSING\s+([\w.]+)", re.I)
+SQL_LOCATION = re.compile(r"\bLOCATION\s*['\"]", re.I)
+RUN = {"catalog": None, "database": None, "sql_conf": None, "datasets": [], "session": None, "finished": False}
+H = None
+
+
+class SdpError(Exception):
+    """Falha do adaptador SDP; `str(exc)` é o texto em pt-BR mostrado ao usuário."""
+
+
+def refusal(what, cause):
+    return SdpError("Notisbook recusou %s antes de qualquer escrita (nada foi alterado): %s." % (what, cause))
+
+
+def is_pipelines_cli():
+    try:
+        path = os.path.abspath(sys.argv[0]).replace(os.sep, "/")
+        return path.endswith("/pyspark/pipelines/cli.py") and len(sys.argv) > 1 and sys.argv[1] in ("run", "dry-run")
+    except Exception:
+        return False
+
+
+def merge_conf_chunks():
+    """O pyspark 4.1.4 mantém só o último chunk de `PYSPARK_REMOTE_INIT_CONF_*` (sql/connect/session.py); aqui viram um só."""
+    count = int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0") or 0)
+    if count <= 1:
+        return
+    merged = {}
+    try:
+        for index in range(count):
+            merged.update(json.loads(os.environ.pop("PYSPARK_REMOTE_INIT_CONF_%d" % index)))
+    except (KeyError, ValueError):
+        raise SdpError("a configuração do Spark chegou incompleta ao processo do pipeline; rode o comando de novo pelo terminal do Notisbook") from None
+    os.environ["PYSPARK_REMOTE_INIT_CONF_0"] = json.dumps(merged)
+    os.environ["PYSPARK_REMOTE_INIT_CONF_LEN"] = "1"
+
+
+def load_hook():
+    """Executa o hook dos notebooks sem os ganchos de notebook: o `register` instala um finder que aqui é retirado."""
+    global H
+    try:
+        exec(__HOOK__, {})
+    except ImportError:
+        if HOOK_MODULE not in sys.modules:  # o IPython só serve ao `register`; o módulo já existe
+            raise
+    sys.meta_path[:] = [f for f in sys.meta_path if not getattr(f, "_notisbook_finder", False)]
+    H = sys.modules[HOOK_MODULE]
+
+
+def read_s3a_file(path):
+    """Opções S3A do JSON `{"s3a": {...}}`; exige arquivo regular do usuário sem acesso de grupo/outros. Sem eco do conteúdo."""
+    problem = "o arquivo de credencial S3A (%s) precisa ser um arquivo comum do usuário com permissão 0600 e JSON válido" % S3A_FILE_ENV
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise SdpError(problem) from None
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise SdpError(problem)
+        try:
+            options = json.load(handle).get("s3a")
+        except (ValueError, AttributeError):
+            raise SdpError(problem) from None
+    if not isinstance(options, dict) or not options or not all(isinstance(k, str) and isinstance(v, str) for k, v in options.items()):
+        raise SdpError(problem)
+    return options
+
+
+def on_classic(session):
+    """Credencial S3A aplicada depois do `getOrCreate`: fora do argv do spark-submit e do env; o segredo não fica em memória."""
+    path = os.environ.get(S3A_FILE_ENV)
+    if not path:
+        raise SdpError("a credencial S3A não foi informada (variável %s); rode o spark-pipelines pelo terminal do Notisbook" % S3A_FILE_ENV)
+    options = read_s3a_file(path)
+    H.S3A = options
+    H.set_s3a(session)
+    H.S3A = dict.fromkeys(options, "")
+    if H.s3a_status(session) != "ok":
+        raise SdpError("não foi possível aplicar a credencial S3A do storage local do Notisbook; confira se o backend está em execução")
+    RUN["session"] = session
+
+
+def resolve(parts):
+    """(catalog, schema, table) de um nome do grafo como o SDP resolve; `spark_catalog` não distingue caixa."""
+    catalog = (RUN["catalog"] or SPARK_CATALOG).lower()
+    schema = RUN["database"] or "default"
+    if len(parts) == 1:
+        table = parts[0]
+    elif len(parts) == 2:
+        schema, table = parts
+    else:
+        catalog, schema, table = parts[0].lower(), ".".join(parts[1:-1]), parts[-1]
+    if catalog == SPARK_CATALOG:
+        schema, table = schema.lower(), table.lower()
+    return catalog, schema, table
+
+
+def default_format():
+    session = RUN["session"]
+    return (H.conf_get(session, "spark.sql.sources.default") or "parquet").strip().lower() if session is not None else "parquet"
+
+
+def declare(kind, name, fmt, where):
+    """Registra um destino do grafo e recusa o que o SDP não sustenta (Streaming Table Parquet/Delta e Hudi: o 2º run falharia ou perderia dados); `kind` é `mv` ou `st`."""
+    parts = H.split_name(name)
+    if parts is None:
+        return
+    label = "%s '%s' (%s)" % ("a Materialized View" if kind == "mv" else "a Streaming Table", name, where)
+    declared = (fmt or "").strip().lower()
+    if declared in HUDI_FORMATS:
+        raise refusal(label, "o destino Hudi não é aceito no pipeline (o segundo run falha com 'location already exists'); Hudi segue só para leitura")
+    if kind == "st":
+        effective = declared or (ICEBERG if resolve(parts)[0] == ICEBERG else default_format())
+        if effective in PURGED_FORMATS:
+            raise refusal(label, "Streaming Table em %s perderia os dados a cada execução; use uma tabela do catálogo iceberg" % effective)
+    RUN["datasets"].append((kind, resolve(parts)))
+
+
+def blank_sql(text):
+    """Statements do SQL sem comentários e com o conteúdo dos literais esvaziado (`LOCATION ''` continua detectável)."""
+    out, cur, i, size = [], [], 0, len(text)
+    while i < size:
+        ch, pair = text[i], text[i:i + 2]
+        if pair == "--":
+            i = text.find("\n", i)
+            i = size if i < 0 else i
+        elif pair == "/*":
+            i = text.find("*/", i + 2)
+            i = size if i < 0 else i + 2
+        elif ch in "'\"":
+            j = i + 1
+            while j < size:
+                if text[j] == "\\":
+                    j += 2
+                elif text[j] == ch and text[j + 1:j + 2] == ch:
+                    j += 2
+                elif text[j] == ch:
+                    break
+                else:
+                    j += 1
+            cur.append(ch * 2)
+            i = j + 1
+        elif ch == "`":
+            j = text.find("`", i + 1)
+            j = size - 1 if j < 0 else j
+            cur.append(text[i:j + 1])
+            i = j + 1
+        elif ch == ";":
+            out.append("".join(cur))
+            cur, i = [], i + 1
+        else:
+            cur.append(ch)
+            i += 1
+    out.append("".join(cur))
+    return [s for s in out if s.strip()]
+
+
+def check_sql(text, file_path):
+    where = str(file_path)
+    for statement in blank_sql(text):
+        if SQL_LOCATION.search(statement):
+            raise refusal("a transformação SQL " + where, "LOCATION não é aceito: toda tabela do pipeline é gerenciada em s3://notisbook-managed/<schema>/<tabela>")
+        created = SQL_CREATE.match(statement)
+        using = SQL_USING.search(statement)
+        fmt = using.group(1) if using else None
+        if fmt and fmt.lower() in HUDI_FORMATS:
+            raise refusal("a transformação SQL " + where, "o destino Hudi (USING hudi) não é aceito no pipeline: o segundo run falha com 'location already exists'; Hudi segue só para leitura")
+        if created:
+            kind = "mv" if created.group(1).upper().startswith("MATERIALIZED") else "st"
+            declare(kind, created.group(2), fmt, where)
+
+
+def check_output(output):
+    from pyspark.pipelines.output import MaterializedView, StreamingTable
+    if isinstance(output, (MaterializedView, StreamingTable)):
+        where = "%s:%s" % (os.path.relpath(output.source_code_location.filename), output.source_code_location.line_number)
+        declare("mv" if isinstance(output, MaterializedView) else "st", output.name, output.format, where)
+
+
+def purge_materialized_views(session):
+    """Apaga registro e pasta das MVs Parquet/Delta gerenciadas do pipeline: o SDP as recria inteiras e o 2º run falharia com a tabela já registrada.
+
+    São tabelas hidratadas (externas na sessão): o DROP só tira o metadado, o `reconcile` tira a linha do registro e
+    enfileira a pasta, e o `drain_deletions` a apaga, como no DROP de um notebook.
+    """
+    known = H.STATE.get("known", {}).get(H.session_key(session), {})
+    wanted = {key[1:] for kind, key in RUN["datasets"] if kind == "mv" and key[0] == SPARK_CATALOG}
+    victims = {k: r["loc"] for k, r in sorted(known.items()) if k in wanted and r["type"] == "MANAGED" and r["fmt"] in PURGED_FORMATS}
+    for key in victims:
+        session.sql("DROP TABLE IF EXISTS " + H.ident(*key))
+    if victims:
+        H.reconcile(session, "")
+    H.drain_deletions(session)  # also clears the queue left by an earlier run
+    rows = H.read_registry()[1]
+    queued = {H.s3_uri(loc) for _id, loc in H.fetch_pending()}
+    stuck = [".".join(k) for k, loc in victims.items() if k in rows or H.s3_uri(loc) in queued]
+    if stuck:
+        raise SdpError("não foi possível apagar os arquivos antigos das tabelas do pipeline (%s); confira o storage local e rode de novo" % ", ".join(stuck))
+
+
+def ensure_schemas(session, targets):
+    """O `run` cria o schema (ou namespace Iceberg) ausente com a LOCATION gerenciada, para o `run` não falhar com SCHEMA_NOT_FOUND; `targets` são `(catalog, schema)`."""
+    dbs = {name.lower() for name in H.list_catalog(session)[0]}
+    for catalog, schema in sorted(targets):
+        label = "criar o schema " + schema[:60]
+        if catalog == SPARK_CATALOG and schema != "default" and schema not in dbs:
+            H.check_namespace("create", session, [SPARK_CATALOG, schema])
+            try:
+                uri = H.LOCATIONS.schema_location(schema)
+            except H.LOCATIONS.InvalidLocation as exc:
+                raise SdpError(H.refuse_text(label, exc.code)) from None
+            if not H.make_schema_folders(session, [(schema, uri)]):
+                raise SdpError("o storage local não respondeu ao criar a pasta do schema %s; confira o storage e rode de novo" % schema)
+            session.sql("CREATE DATABASE IF NOT EXISTS %s LOCATION '%s'" % (H.ns_ident(schema), uri))
+        elif catalog == ICEBERG:
+            H.check_namespace("create", session, [ICEBERG, schema])
+            session.sql("CREATE NAMESPACE IF NOT EXISTS %s.%s" % (ICEBERG, H.quote_ident(schema)))
+
+
+def session_or_fail():
+    if RUN["session"] is None:
+        raise SdpError("a sessão Spark do pipeline não foi alcançada pelo adaptador do Notisbook")
+    return RUN["session"]
+
+
+def before_graph():
+    """O servidor exige o schema padrão já na criação do grafo: hidrata o registro e (só `run`) cria o schema do spec."""
+    session, dry = session_or_fail(), sys.argv[1] == "dry-run"
+    with H.Bypass():
+        H.attach(session)
+        if not dry and RUN["database"]:
+            ensure_schemas(session, {resolve([RUN["database"]])[:2]})
+
+
+def before_run(storage, dry):
+    """Antes de executar o grafo: buckets citados, schemas dos destinos e purge das MVs (nada disso no `dry-run`)."""
+    session = session_or_fail()
+    buckets = []
+    for value in (storage, *(RUN["sql_conf"] or {}).values()):
+        bucket = H.LOCATIONS.bucket_of(value) if isinstance(value, str) else None
+        if bucket is not None:
+            H.check_bucket(value)
+            buckets.append(bucket)
+    with H.Bypass():
+        for bucket in dict.fromkeys(buckets):
+            H.prepare_bucket_fs(session, bucket)
+        if not dry:
+            ensure_schemas(session, {(c, s) for _kind, (c, s, _t) in RUN["datasets"]})
+            purge_materialized_views(session)
+
+
+def finish():
+    """Reconcilia as tabelas novas no `catalog.db` e drena as pastas na fila; roda uma vez, também depois de falha."""
+    session = RUN["session"]
+    if RUN["finished"] or session is None or not H.session_alive(session):
+        return
+    RUN["finished"] = True
+    H.guarded("sdp-reconcile", H.reconcile, session, "")
+    H.guarded("sdp-drain", H.drain_deletions, session)
+
+
+def patch_connect_session(module):
+    from pyspark.sql.session import SparkSession as Classic
+    connect, original_start, original_stop = module.SparkSession, module.SparkSession._start_connect_server, module.SparkSession.stop
+
+    def start(master, opts):
+        token = original_start(master, opts)
+        session = Classic._instantiatedSession
+        if session is not None:
+            on_classic(session)
+        return token
+
+    def stop(self, *args, **kwargs):
+        finish()
+        return original_stop(self, *args, **kwargs)
+
+    connect._start_connect_server = staticmethod(start)
+    connect.stop = stop
+
+
+def patch_pipeline(module):
+    original_create, original_start = module.create_dataflow_graph, module.start_run
+    create_sig, start_sig = inspect.signature(original_create), inspect.signature(original_start)
+
+    def create_dataflow_graph(*args, **kwargs):
+        bound = create_sig.bind(*args, **kwargs)
+        RUN["catalog"], RUN["database"] = bound.arguments.get("default_catalog"), bound.arguments.get("default_database")
+        RUN["sql_conf"] = bound.arguments.get("sql_conf")
+        before_graph()
+        return original_create(*args, **kwargs)
+
+    def start_run(*args, **kwargs):
+        bound = start_sig.bind(*args, **kwargs)
+        before_run(bound.arguments.get("storage"), bool(bound.arguments.get("dry")))
+        return original_start(*args, **kwargs)
+
+    module.create_dataflow_graph, module.start_run = create_dataflow_graph, start_run
+
+
+def patch_registry(module):
+    registry = module.SparkConnectGraphElementRegistry
+    original_output, original_sql = registry.register_output, registry.register_sql
+
+    def register_output(self, output):
+        check_output(output)
+        return original_output(self, output)
+
+    def register_sql(self, sql_text, file_path):
+        check_sql(sql_text, file_path)
+        return original_sql(self, sql_text, file_path)
+
+    registry.register_output, registry.register_sql = register_output, register_sql
+
+
+PATCHES = {
+    "pyspark.sql.connect.session": patch_connect_session,
+    "pyspark.pipelines.spark_connect_pipeline": patch_pipeline,
+    "pyspark.pipelines.spark_connect_graph_element_registry": patch_registry,
+}
+
+
+class PatchingLoader(importlib.abc.Loader):
+    """Delegates to the real loader and patches the module after it runs; the zip importer of pyspark is shared by every module."""
+
+    def __init__(self, loader, patch):
+        self.loader, self.patch = loader, patch
+
+    def create_module(self, spec):
+        return self.loader.create_module(spec)
+
+    def exec_module(self, module):
+        self.loader.exec_module(module)
+        self.patch(module)
+
+    def __getattr__(self, name):
+        return getattr(self.loader, name)
+
+
+class Finder(importlib.abc.MetaPathFinder):
+    """Aplica o patch logo depois de o módulo executar, antes de qualquer `from ... import` do CLI."""
+
+    def find_spec(self, name, path, target=None):
+        patch = PATCHES.get(name)
+        if patch is None:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        if spec is not None and spec.loader is not None:
+            spec.loader = PatchingLoader(spec.loader, patch)
+        return spec
+
+
+def install():
+    merge_conf_chunks()
+    load_hook()
+    previous = sys.excepthook
+
+    def report(kind, exc, trace):
+        if isinstance(exc, (SdpError, H.Refused)):
+            sys.stderr.write("%s\n" % exc)
+        else:
+            previous(kind, exc, trace)
+    sys.excepthook = report
+    sys.meta_path.insert(0, Finder())
+
+
+def abort(message):
+    """Recusa o processo sem traceback: `os._exit` evita que o `SystemExit` no `sitecustomize` vire erro fatal do interpretador."""
+    sys.stderr.write("%s\n" % message)
+    sys.stderr.flush()
+    os._exit(1)
+
+
+if is_pipelines_cli():
+    try:
+        install()
+    except SdpError as exc:
+        abort(str(exc))
+    except Exception as exc:  # fail closed: a swallowed error here would run the CLI without the catalog
+        abort("Notisbook: falha ao preparar o catálogo do pipeline (%s)" % type(exc).__name__)
+'''
+
+
+def build_sdp_sitecustomize(db_path: str, s3a_scope: str = "any") -> str:
+    """Código do `sitecustomize.py` que leva o catálogo persistente ao `spark-pipelines run|dry-run` (adaptador SDP do hook).
+
+    Contrato com o launcher: grava o texto como `sitecustomize.py` numa pasta no PYTHONPATH do processo; ele só age em
+    `pyspark/pipelines/cli.py run|dry-run`. `NOTISBOOK_SDP_S3A_FILE` aponta para um JSON 0600 do mesmo usuário
+    `{"s3a": {"fs.s3a.*": "..."}}` (o segredo só existe ali, nunca em argv, env ou properties). A conf do Spark vem do
+    `--properties-file` autocontido, sem segredo. `db_path` é o `catalog.db`; `s3a_scope` segue `sparkconf.s3a_scope`.
+    Credencial ausente, recusa de destino ou falha de storage encerram o processo com exit 1 e texto em pt-BR.
+    """
+    hook = _render({"db_path": db_path, "s3a_scope": s3a_scope})
+    return _SDP_TEMPLATE.replace("__HOOK__", repr(hook))

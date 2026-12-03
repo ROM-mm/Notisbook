@@ -92,6 +92,34 @@ def kill_kernel(runtime: catalog.DockerRuntime, tag: str) -> bool:
     return result.stdout.strip() == "killed"
 
 
+def prepare_terminal(runtime: catalog.DockerRuntime, tag: str, label: str) -> str:
+    """Grava o rc do shell do terminal `tag` no container e devolve o caminho dele (`/run/notisbook/term-<tag>.rc`)."""
+    result = call(runtime, "term-prepare", tag, label)
+    path = result.stdout.strip()
+    if result.returncode != 0 or not re.fullmatch(r"/run/notisbook/term-[A-Za-z0-9_.-]+\.rc", path):
+        raise LaunchError("falha ao preparar o terminal no container")
+    return path
+
+
+def kill_terminal(runtime: catalog.DockerRuntime, tag: str) -> bool:
+    """Mata a sessão inteira do terminal `tag` no container e apaga os arquivos dele; True se havia um vivo."""
+    result = call(runtime, "term-kill", tag)
+    if result.returncode != 0:
+        raise LaunchError("falha ao encerrar o terminal no container")
+    return result.stdout.strip() == "killed"
+
+
+def terminal_argv(runtime: catalog.DockerRuntime, root: str, rc_path: str, docker: str | None = None) -> list[str]:
+    """`docker exec -it` do shell do terminal em `root` (mesmo caminho no container) com o rc de `prepare_terminal`."""
+    binary = docker or cli.docker_binary()
+    if binary is None:
+        raise LaunchError("CLI docker não encontrado no PATH")
+    return [
+        binary, "exec", "-it", "-w", root, "-e", "TERM=xterm-256color",
+        runtime.container, "bash", "--rcfile", rc_path, "-i",
+    ]  # fmt: skip
+
+
 def sweep(runtime: catalog.DockerRuntime) -> int:
     """Mata todos os kernels registrados no container; devolve quantos estavam vivos."""
     result = call(runtime, "sweep")

@@ -11,6 +11,9 @@
  * do notebook (ou a página), `close()` fecha o canal e faz
  * `DELETE /api/sessions/{id}`.
  *
+ * Rename do notebook (ou de uma pasta acima): o backend re-chaveia a mesma sessão para o caminho
+ * novo e o processo segue; `setPath` só atualiza o caminho usado nas próximas sessões.
+ *
  * Execução: uma célula por vez. `runCell`/`runAll`/`runFrom` enfileiram; a
  * fila envia o próximo `execute` só após o `execute_reply` do anterior, então
  * a duração (envio → reply, medida aqui) é só da célula. `clear_output`,
@@ -77,6 +80,8 @@ export interface KernelSessionState {
   queue: QueueItem[];
   running: QueueItem | null;
 
+  /** Caminho novo do notebook após o rename; a sessão viva não muda (o backend já a re-chaveou). */
+  setPath: (path: string) => void;
   /** Abre a sessão para o notebook (já carregado) desta instância. */
   open: () => Promise<void>;
   close: () => void;
@@ -130,7 +135,8 @@ function now(): number {
 }
 
 export function createKernelStore(notebook: NotebookStore): KernelStore {
-  const path = notebook.getState().path;
+  /** Caminho atual do notebook (muda no rename); lido a cada sessão aberta. */
+  let path = notebook.getState().path;
   return createStore<KernelSessionState>((set, get) => {
     // Estado não reativo (por instância).
     let channel: SessionChannel | null = null;
@@ -405,6 +411,11 @@ export function createKernelStore(notebook: NotebookStore): KernelStore {
     return {
       ...INITIAL,
       path,
+
+      setPath: (next) => {
+        path = next;
+        set({ path: next });
+      },
 
       open: async () => {
         const myToken = ++token;

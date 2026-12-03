@@ -253,9 +253,9 @@ def _parse_container(raw: dict[str, Any]) -> ContainerInfo:
     )
 
 
-def inspect_container(runtime: catalog.DockerRuntime) -> ContainerInfo | None:
+def inspect_container(runtime: catalog.DockerRuntime, timeout: float = INSPECT_TIMEOUT_S) -> ContainerInfo | None:
     """None se o container não existe; `DockerError` se o daemon falhar. Bloqueante."""
-    result = cli.run(["container", "inspect", runtime.container], timeout=INSPECT_TIMEOUT_S)
+    result = cli.run(["container", "inspect", runtime.container], timeout=timeout)
     if result.returncode != 0:
         if "no such" in result.stderr.lower():
             return None
@@ -586,7 +586,7 @@ class DockerRuntimes:
             and mounted_from(info, self._home)
             and state["engine"] is not None
         ):
-            # Só container nosso e rodando (a sonda executa código nele); com cache positivo não executa nada, o negativo sonda a cada GET (≤ ~2 s).
+            # Só container nosso e rodando (a sonda executa código nele); com cache positivo não executa nada, o negativo sonda a cada GET (teto de HOST_NET_EXEC_TIMEOUT_S, 10 s).
             status = await asyncio.to_thread(self.host_net_status, runtime, engine)
             state["engine"]["host_networking"] = status
         return state
@@ -816,7 +816,9 @@ class DockerRuntimes:
         await self._emit(job, "kernelspec", f"Gravando o kernelspec {runtime.kernel_name}")
         data = await asyncio.to_thread(launch.packages, runtime)
         data["versions"] = _versions(checks)
-        await asyncio.to_thread(kernelspec.write_kernelspec, self._home, runtime, data, None, engine.id)
+        await asyncio.to_thread(
+            kernelspec.write_kernelspec, self._home, runtime, packages=data, engine=engine.id
+        )
 
     # --- stop / restart / remove ---
 

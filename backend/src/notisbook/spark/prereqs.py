@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..maintenance.toolenv import find_uv
+from ..maintenance.toolenv import executable_file, find_uv
 from ..platform_support import host_platform
 
 MIN_JAVA = 17
@@ -82,13 +82,13 @@ async def resolve_java_home() -> str | None:
     """`$JAVA_HOME` wins; otherwise macOS `java_home` or, on Linux, the newest discovered JDK 17+."""
     configured = os.environ.get("JAVA_HOME")
     if _is_linux():
-        if configured and os.access(Path(configured) / "bin" / "java", os.X_OK):
+        if configured and executable_file(Path(configured) / "bin" / "java"):
             return configured
         return next((home for version, home in _linux_jdks() if (java_major(version) or 0) >= MIN_JAVA), None)
     if configured:
         return configured
     tool = _java_home_tool()
-    if _tool_usable(tool):
+    if executable_file(tool):
         result = await _capture([str(tool), "-v", f"{MIN_JAVA}+"], merge_stderr=False)
         if result is not None and result[0] == 0 and result[1].strip():
             return result[1].strip()
@@ -98,10 +98,6 @@ async def resolve_java_home() -> str | None:
 def _java_home_tool() -> Path:
     override = os.environ.get(JAVA_HOME_TOOL_ENV)
     return Path(override) if override else JAVA_HOME_TOOL
-
-
-def _tool_usable(tool: Path) -> bool:
-    return tool.is_file() and os.access(tool, os.X_OK)
 
 
 def _is_linux() -> bool:
@@ -121,6 +117,11 @@ def _release_version(home: Path | str) -> str | None:
         return None
     match = re.search(r'^JAVA_VERSION="([^"]+)"', text, re.MULTILINE)
     return match.group(1) if match else None
+
+
+def _version_tuple(version: str) -> tuple[int, ...]:
+    """Componentes numéricos da versão (`17.0.9` < `17.0.12`), para desempatar JDKs do mesmo major."""
+    return tuple(int(part) for part in re.findall(r"\d+", version))
 
 
 def _linux_jdks() -> list[tuple[str, str]]:
@@ -143,14 +144,14 @@ def _linux_jdks() -> list[tuple[str, str]]:
     for candidate in homes:
         try:
             home = candidate.resolve()
-            if home in found or not os.access(home / "bin" / "java", os.X_OK):
+            if home in found or not executable_file(home / "bin" / "java"):
                 continue
         except (OSError, RuntimeError):  # RuntimeError: loop de symlink no resolve() não estrito (3.12)
             continue
         version = _release_version(home)
         if version is not None and java_major(version) is not None:
             found[home] = version
-    ordered = sorted(found.items(), key=lambda item: (java_major(item[1]) or 0, item[1]), reverse=True)
+    ordered = sorted(found.items(), key=lambda item: (java_major(item[1]) or 0, _version_tuple(item[1])), reverse=True)
     return [(version, str(home)) for home, version in ordered]
 
 
@@ -159,7 +160,7 @@ async def list_jdks() -> list[tuple[str, str]]:
     if _is_linux():
         return _linux_jdks()
     tool = _java_home_tool()
-    if not _tool_usable(tool):
+    if not executable_file(tool):
         return []
     try:
         proc = await asyncio.create_subprocess_exec(str(tool), "-V", stdin=DEVNULL, stdout=DEVNULL, stderr=PIPE)
@@ -179,13 +180,13 @@ async def jdk_home(major: int) -> str | None:
     if _is_linux():
         return next((home for version, home in _linux_jdks() if java_major(version) == major), None)
     tool = _java_home_tool()
-    if not _tool_usable(tool):
+    if not executable_file(tool):
         return None
     result = await _capture([str(tool), "-v", str(major)], merge_stderr=False)
     if result is None or result[0] != 0:
         return None
     home = result[1].strip()
-    return home if home and os.access(Path(home) / "bin" / "java", os.X_OK) else None
+    return home if home and executable_file(Path(home) / "bin" / "java") else None
 
 
 def spark_major(version: str) -> int | None:
@@ -201,7 +202,7 @@ def jdk_candidates(version: str) -> tuple[int, ...]:
 async def _home_major(home: str) -> int | None:
     """Major of the JDK at `home`, from its `release` file, else `bin/java -version`; None if unusable."""
     java = Path(home) / "bin" / "java"
-    if not os.access(java, os.X_OK):
+    if not executable_file(java):
         return None
     version = _release_version(home)
     if version is None:
@@ -228,7 +229,7 @@ async def _resolve_brew_prefix() -> Path | None:
     if configured:
         return Path(configured)
     for known in _KNOWN_BREW_PREFIXES:
-        if os.access(known / "bin" / "brew", os.X_OK):
+        if executable_file(known / "bin" / "brew"):
             return known
     brew = shutil.which("brew")
     if brew is None:
@@ -245,7 +246,7 @@ async def brew_jdk_home(major: int) -> str | None:
     if prefix is None:
         return None
     home = prefix / "opt" / f"openjdk@{major}" / "libexec" / "openjdk.jdk" / "Contents" / "Home"
-    return str(home) if os.access(home / "bin" / "java", os.X_OK) else None
+    return str(home) if executable_file(home / "bin" / "java") else None
 
 
 async def jdk_for_spark(version: str) -> str | None:
@@ -276,7 +277,7 @@ async def _uv_version(uv: str) -> str | None:
 async def _java_version(java_home: str | None) -> str | None:
     """Version of the JVM Spark will actually use: `$JAVA_HOME/bin/java`, else the one on PATH."""
     candidate = Path(java_home) / "bin" / "java" if java_home else None
-    java = str(candidate) if candidate and os.access(candidate, os.X_OK) else shutil.which("java")
+    java = str(candidate) if candidate and executable_file(candidate) else shutil.which("java")
     if java is None:
         return None
     result = await _capture([java, "-version"], merge_stderr=True)

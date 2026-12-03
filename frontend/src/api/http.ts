@@ -6,7 +6,8 @@
 /** Códigos de `detail` da raiz dos notebooks → texto para o usuário (o `detail` bruto segue em `ApiError.detail`). */
 const CODE_MESSAGES: Record<string, string> = {
   locked: "The notebooks folder was fixed with --root and cannot be changed here.",
-  sessions_active: "Close the notebooks with a running kernel (in any window) before changing the folder.",
+  sessions_active:
+    "Close the notebooks with a running kernel and the open terminals (in any window) before changing the folder.",
   root_changed: "The notebooks folder changed in another window. Reload the page.",
 };
 

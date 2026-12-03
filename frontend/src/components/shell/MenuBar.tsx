@@ -1,7 +1,9 @@
 /**
  * Barra de menus File / Edit / View / Run / Settings / Help (+ About) do header. Os itens
- * são montados na abertura de cada menu a partir da aba ativa (`entry`); sem
- * notebook ativo, os itens que dependem dele ficam desabilitados.
+ * são montados na abertura de cada menu a partir da aba ativa: `entry` (notebook) ou `doc`
+ * (documento de texto). Sem notebook ativo, os itens que dependem dele ficam desabilitados;
+ * na aba de documento, File › Save grava o documento e File › Close file fecha a aba
+ * (com confirmação se houver alteração).
  */
 import { exportNotebook, type ExportFormat } from "../../api/export";
 import { saveBlob } from "../../lib/download";
@@ -11,7 +13,7 @@ import { type EditableCellType, type InsertWhere, toNotebook } from "../../state
 import { openAppearance, openSettings } from "../../state/router";
 import { type ThemePref, useTheme } from "../../state/theme";
 import { getTargetDir } from "../../state/notebookTree";
-import { createUntitledNotebook, type NotebookEntry, useWorkspace } from "../../state/workspace";
+import { createUntitledNotebook, type DocumentEntry, type NotebookEntry, useWorkspace } from "../../state/workspace";
 import { kernelAlive, kernelHasWork, kernelReady } from "../kernel/KernelStatus";
 import { Menu, type MenuItem } from "./Menu";
 import styles from "./Banner.module.css";
@@ -48,16 +50,19 @@ function insert(entry: NotebookEntry, where: InsertWhere, type: EditableCellType
   nb.selectCell(id, "edit");
 }
 
-function fileItems(entry: NotebookEntry | null): MenuItem[] {
+function fileItems(entry: NotebookEntry | null, doc: DocumentEntry | null): MenuItem[] {
   const nb = entry?.notebook.getState();
+  const ds = doc?.document.getState();
   const ready = nb?.status === "ready";
+  const canSave = nb ? nb.status === "ready" && !nb.saving : ds ? ds.status === "ready" && !ds.readonly && !ds.saving && ds.dirty : false;
+  const tabPath = entry?.path ?? doc?.path ?? null;
   return [
     { label: "New notebook", onSelect: () => newNotebook(entry), testId: "menu-file-new" },
     {
       label: "Save",
       shortcut: "⌘S",
-      disabled: !nb || nb.status !== "ready" || nb.saving,
-      onSelect: () => void entry?.notebook.getState().save(),
+      disabled: !canSave,
+      onSelect: () => void (entry ? entry.notebook.getState().save() : doc?.document.getState().save()),
       testId: "menu-file-save",
     },
     "separator",
@@ -81,9 +86,9 @@ function fileItems(entry: NotebookEntry | null): MenuItem[] {
     },
     "separator",
     {
-      label: "Close notebook",
-      disabled: !entry,
-      onSelect: () => entry && useWorkspace.getState().closeTab(entry.path),
+      label: doc ? "Close file" : "Close notebook",
+      disabled: tabPath === null,
+      onSelect: () => tabPath !== null && useWorkspace.getState().closeTab(tabPath),
     },
   ];
 }
@@ -173,10 +178,10 @@ function helpItems(): MenuItem[] {
   return [{ label: "Keyboard shortcuts", onSelect: () => useWorkspace.getState().setShortcutsOpen(true), testId: "menu-help-shortcuts" }];
 }
 
-export function MenuBar({ entry, id }: { entry: NotebookEntry | null; id?: string }) {
+export function MenuBar({ entry, doc = null, id }: { entry: NotebookEntry | null; doc?: DocumentEntry | null; id?: string }) {
   return (
     <nav id={id} className={styles.menubar} aria-label="Menus">
-      <Menu trigger="File" testId="menu-file" items={() => fileItems(entry)} />
+      <Menu trigger="File" testId="menu-file" items={() => fileItems(entry, doc)} />
       <Menu trigger="Edit" testId="menu-edit" items={() => editItems(entry)} />
       <Menu trigger="View" testId="menu-view" items={viewItems} />
       <Menu trigger="Run" testId="menu-run" items={() => runItems(entry)} />

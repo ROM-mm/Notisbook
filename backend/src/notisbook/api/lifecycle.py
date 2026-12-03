@@ -17,17 +17,16 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from ..config import HOST
-from ..runtimes.docker.engine import Engine
+from ..config import HOST, RUN_DIR
+from ..runtimes.docker.engine import Engine, EngineId, EngineSource
 from ..security import require_trusted_host
 
 logger = logging.getLogger(__name__)
 
-RUN_DIR = "run"
 BACKEND_FILE = "backend.json"
 SHUTDOWN_PATH = "/api/lifecycle/shutdown"
 DOCKER_ENGINE_PATH = "/api/lifecycle/docker-engine"
@@ -333,13 +332,16 @@ def fetch_docker_engine(home: Path) -> Engine:
         host = str(data["docker_host"])
         if not host.startswith("unix://"):
             raise ValueError("docker_host")
+        engine_id, source = data["id"], data["source"]
+        if engine_id not in get_args(EngineId) or source not in get_args(EngineSource):
+            raise ValueError("id/source")
         return Engine(
-            id=data["id"],
+            id=engine_id,
             label=str(data["label"]),
             docker_host=host,
             extra_hosts=tuple(str(item) for item in data["extra_hosts"]),
             probe_host_net=bool(data["probe_host_net"]),
-            source=data["source"],
+            source=source,
         )
     except (KeyError, TypeError, ValueError):
         raise EngineQueryError("resposta inválida do Notisbook aberto ao consultar a engine Docker") from None
