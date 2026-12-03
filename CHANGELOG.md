@@ -7,6 +7,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-03
+
+Notisbook now has an integrated terminal, a text file editor and file management in the FILES tree, and runs Spark
+Declarative Pipelines (`spark-pipelines`) on local Spark 4.1+ with a one-click deploy to the local storage.
+
+### Added
+
+- **Integrated terminal.** A terminal dock with tabs opens next to the notebooks, toggled from the top bar or with
+  `⌃` + `` ` ``. Each notebook gets its own shell session, and a root session follows the FILES root. The local Spark
+  or DuckDB environment is activated after your shell rc, and the AWS Glue terminal opens inside the existing Glue
+  container without starting it. A session keeps the last 256 KiB of output to replay when you come back, and a
+  session with no viewer is closed after 30 minutes.
+- **Text file editor.** `.txt`, `.sql`, `.yaml`, `.yml`, `.json` and `.py` files open in a document tab (`/edit`) with
+  syntax highlighting, **Save** and **Cancel**, and a read-only mode. New files can be created from a template.
+- **File management in FILES.** The tree lists every file with an icon by format, refreshes by itself, and has a
+  context menu to create folders, files and notebooks, and to rename or delete any item. An item can be renamed
+  without closing its tab, and deleting an open item asks for confirmation inside the app.
+- **Spark Declarative Pipelines in the terminal.** Installing Spark 4.1 or newer adds the `pyspark[pipelines]` extra,
+  and the terminal of a local Spark 4.1+ notebook gets `spark-pipelines`. `dry-run` and `run` use the Notisbook
+  catalog and storage: each run gets a temporary configuration with Spark Connect on loopback port 15002, missing
+  schemas are created, and new tables are registered in the catalog when the run stops. Settings that Notisbook
+  manages (catalog, S3A, Spark Connect, `spark.master`, `spark.remote`) are refused in `--conf` and in the spec.
+- **SDP deploy.** The folder context menu in FILES has **SDP deploy**, which publishes a pipeline project to the
+  `s3://` target set in `configuration.notisbook.deploy.target`. A preview with the target and the files comes first,
+  and nothing is sent until you confirm. A `.notisbook-deploy.json` manifest lets the next deploy remove only the files
+  it published before, and a preview that no longer matches the project is rebuilt instead of deployed. A project can
+  have up to 2 000 files, 16 MB per file and 64 MB in total.
+
+### Changed
+
+- **Spark 4.1+ runtimes installed before 0.21.0 do not have `spark-pipelines`.** The command is refused with a message
+  that asks you to reinstall the Spark version in **Settings › Runtimes** and open a new terminal.
+- **The FILES card no longer shows success messages,** and a successful SDP deploy is silent. Failures still open a
+  card with the reason.
+- **Documentation.** `README.md` has a "Spark Declarative Pipelines (SDP)" section and notes that the Kafka integration
+  is available only on macOS with Apple silicon.
+
 ## [0.20.0] - 2026-12-02
 
 Notisbook can now run a local Apache Kafka broker in Docker, manage its topics, load sample or your own data into it,
