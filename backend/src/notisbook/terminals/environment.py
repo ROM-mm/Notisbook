@@ -52,6 +52,8 @@ _ENV_DIR_VERSION = re.compile(r"(?:spark|duckdb)-(\d+(?:\.\d+)*)")
 # `spark-pipelines` (SDP) só existe a partir do Spark 4.1, sem teto.
 SDP_MIN_VERSION = (4, 1)
 _NUMERIC_VERSION = re.compile(r"(\d+)\.(\d+)(?:\.\d+)*")
+# Módulos que o extra `pyspark[pipelines]` traz e o CLI importa; env criado antes do extra não os tem.
+SDP_REQUIRED_MODULES = ("yaml", "grpc")
 
 
 class TerminalEnvError(RuntimeError):
@@ -81,6 +83,16 @@ def sdp_supported(runtime: TerminalRuntime) -> bool:
         return False
     match = _NUMERIC_VERSION.fullmatch(runtime.version)
     return match is not None and (int(match.group(1)), int(match.group(2))) >= SDP_MIN_VERSION
+
+
+def sdp_missing_modules(env_dir: Path) -> list[str]:
+    """Módulos de `SDP_REQUIRED_MODULES` ausentes do site-packages do env (só olha o disco; não importa nada)."""
+    sites = [*(env_dir / "lib").glob("python3*/site-packages"), env_dir / "Lib" / "site-packages"]
+
+    def present(module: str) -> bool:
+        return any((site / module).is_dir() or (site / f"{module}.py").is_file() for site in sites)
+
+    return [module for module in SDP_REQUIRED_MODULES if not present(module)]
 
 
 @dataclass(frozen=True)

@@ -30,7 +30,12 @@ from ..notislake.settings_store import ConfigInvalid
 from ..notislake.sparkconf import s3a_options, s3a_scope
 from ..sdp import spec as sdp_spec
 from ..security import SdpTokens
-from .environment import ShellExtras, TerminalEnvError, TerminalRuntime
+from .environment import (
+    ShellExtras,
+    TerminalEnvError,
+    TerminalRuntime,
+    sdp_missing_modules,
+)
 
 log = logging.getLogger(__name__)
 
@@ -257,6 +262,7 @@ def _grpc_port_busy() -> bool:
 class _SessionInfo:
     session_dir: Path
     conf_dir: str | None
+    env_dir: Path
 
 
 @dataclass
@@ -307,7 +313,7 @@ class SdpRuns:
             except OSError as exc:
                 raise TerminalEnvError(f"não foi possível instalar o spark-pipelines no terminal ({type(exc).__name__})") from exc
             with self._lock:
-                self._sessions[session_id] = _SessionInfo(session, conf_dir)
+                self._sessions[session_id] = _SessionInfo(session, conf_dir, env_dir)
             return bin_dir
 
         return ShellExtras(install)
@@ -342,6 +348,14 @@ class SdpRuns:
             info = self._sessions.get(session_id)
             if info is None:
                 raise SdpRefused(409, "sdp_session_gone", "esta sessão de terminal não está mais ativa; abra um novo terminal")
+            missing = sdp_missing_modules(info.env_dir)
+            if missing:
+                raise SdpRefused(
+                    409,
+                    "sdp_env_outdated",
+                    f"o ambiente Spark deste terminal foi criado antes do suporte a pipelines e não tem {', '.join(missing)}; "
+                    "reinstale a versão do Spark no painel (recrie o ambiente) e abra um novo terminal",
+                )
             self._reclaim_stale()
             if self._active is not None:
                 raise SdpRefused(
@@ -454,7 +468,7 @@ def _spec_path(args: list[str], cwd: Path) -> Path | None:
 
 
 def _refuse_managed_spec(path: Path) -> None:
-    """Recusa o spec que define em `configuration:` chaves que o Notisbook gerencia (D9); outro defeito fica com o CLI."""
+    """Recusa o spec que define em `configuration:` chaves que o Notisbook gerencia porque o Spark as rejeita ou quebraria o catálogo; outro defeito fica com o CLI."""
     try:
         spec = sdp_spec.load_spec(path)
     except sdp_spec.SpecError:
