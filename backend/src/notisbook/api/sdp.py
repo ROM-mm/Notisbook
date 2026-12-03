@@ -3,11 +3,14 @@
 Contrato com o frontend: 202 `{job_id, target, spec, files, phases}`; o progresso vem de `GET /api/jobs/{job_id}` e do
 WebSocket `/api/jobs/{job_id}/events` (eventos `{phase, line, progress}`, `phase` em `phases` e, no fim, `done`).
 Com `dry_run: true` a rota só simula: 200 `{dry_run, target, spec, files, to_delete, first_deploy, manifest}` com as
-mesmas recusas, sem criar bucket, enviar, apagar nem reservar o destino. Recusas são `detail = {code, message}` com a
+mesmas recusas, sem criar bucket, enviar, apagar nem reservar o destino, e `fingerprint` (hash do que a prévia mostra).
+O POST real aceita `fingerprint` opcional: se vier e não bater com o recalculado (projeto ou manifesto do destino
+mudou) → 409 `deploy_preview_stale`; sem ele, o deploy segue como antes. Recusas são `detail = {code, message}` com a
 mensagem em pt-BR (422 de projeto/destino, 409 de estado ou destino com dados alheios, 503 de storage).
 """
 
 import asyncio
+import hmac
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -33,6 +36,7 @@ class DeployBody(BaseModel):
 
     path: str = Field(max_length=4096)
     dry_run: bool = False
+    fingerprint: str | None = Field(default=None, max_length=128)
 
 
 def _error(status_code: int, code: str, message: str) -> HTTPException:
@@ -96,12 +100,19 @@ async def deploy_project(
                 "to_delete": target.to_delete(plan),
                 "first_deploy": target.first_deploy,
                 "manifest": deploy.MANIFEST_NAME,
+                "fingerprint": deploy.fingerprint(plan, target),
             }
         deploy.acquire(plan)
     except deploy.DeployError as exc:
         raise _error(exc.status_code, exc.code, exc.message) from None
     try:
         target = await asyncio.to_thread(deploy.inspect_target, connection, plan)
+        if body.fingerprint is not None and not hmac.compare_digest(body.fingerprint, deploy.fingerprint(plan, target)):
+            raise _error(
+                409,
+                "deploy_preview_stale",
+                "o projeto ou o destino mudou depois da prévia; revise a prévia de novo antes de publicar",
+            )
         job = registry.create("sdp-deploy", project.name)
     except deploy.DeployError as exc:
         deploy.release(plan)
