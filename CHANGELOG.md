@@ -7,6 +7,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-03
+
+Settings now opens as a full-screen window over the current screen, with Appearance, Runtimes and Integrations tabs,
+and the Runtimes tab shows which notebooks are using each runtime.
+
+### Added
+
+- **Settings window with tabs.** Settings is no longer a separate page: it opens as a full-screen window over the
+  notebook or document you are on, from the **Settings** button in the menu bar or with `⌘,` / `Ctrl+,`, on the tab
+  you last used (Appearance after a reload). The tabs are **Appearance**, **Runtimes** and **Integrations**, which is
+  disabled and marked "Coming soon". The window also opens from the URL: `/settings` shows Runtimes,
+  `/settings/appearance` shows Appearance, and `/settings?runtime=docker` jumps to the Docker runtime (`local` and
+  `duckdb` work too). The browser Back button closes it, and the app's global shortcuts do nothing while it is open.
+- **"In use by" on runtimes.** In **Settings › Runtimes**, a runtime with an open notebook session shows "In use by"
+  followed by the notebook file names, with the full paths on hover, and says to close their tabs to change or remove
+  the runtime. The Docker details dialog shows the same note before you stop or restart the container. Home and the
+  kernel picker refresh when the Settings window closes.
+
+### Changed
+
+- **Unapplied Appearance changes wait for your decision.** A change you have not applied stays when you switch tabs,
+  and the Appearance tab shows ● while it is pending. Closing the window with ✕, Esc, F3 or the browser Back button
+  asks **Keep editing**, **Discard** or **Apply**; reloading or closing the browser tab shows the browser's own
+  confirmation.
+- **The Settings menu is now a button.** The **Appearance…** and **Runtimes…** menu items are gone, and the
+  **Settings** button opens the window. Links to `/spark` still work and open the Runtimes tab.
+- **`/clean` keeps the latest build.** In `backend/dist`, `scripts/clean.py` keeps the packages and `local-*` folders
+  of the highest build version, compared by version number and not by date, and removes those of older versions. With
+  `--deep`, the uv cache cleanup is part of the single confirmation.
+
 ## [0.21.0] - 2026-12-03
 
 Notisbook now has an integrated terminal, a text file editor and file management in the FILES tree, and runs Spark
