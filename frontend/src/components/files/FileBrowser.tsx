@@ -11,7 +11,8 @@
  * kernel e terminais encerrados); confirmado, fecha as abas sob o caminho e só então pede o DELETE.
  * "SDP deploy" (menu de pasta) pede antes a prévia (`POST /api/sdp/deploy` com `dry_run`); recusada, o texto do backend
  * aparece como veio; aceita, um diálogo mostra destino, quantidade de arquivos e sobras a apagar, e só confirmar faz o
- * POST real (cancelar não envia nada). O job aparece no corpo do cartão: barra por fase pelo WS de eventos, com recurso
+ * POST real com o `fingerprint` dessa prévia (cancelar não envia nada); se o projeto ou o destino mudou depois dela
+ * (409 `deploy_preview_stale`), nada é enviado: refaz a prévia e reabre o diálogo com o aviso do backend. O job aparece no corpo do cartão: barra por fase pelo WS de eventos, com recurso
  * ao `GET /api/jobs/{id}` se o stream cair; erro síncrono e falha do job aparecem com o texto do backend como veio e,
  * no sucesso, a linha final (destino e contagens).
  * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto
@@ -35,7 +36,7 @@ import {
 } from "../../api";
 import { chooseDirectory } from "../../api/files";
 import { putNotebooksRoot, validateNotebooksRoot } from "../../api/notebooksRoot";
-import { deploySdpProject, previewSdpDeploy, type SdpDeployPreview } from "../../api/sdp";
+import { deploySdpProject, previewSdpDeploy, SDP_DEPLOY_PREVIEW_STALE, type SdpDeployPreview } from "../../api/sdp";
 import { basename, dirname, joinPath, NOTEBOOK_EXT } from "../../lib/paths";
 import { useLayout } from "../../state/layout";
 import { selectTargetDir, useNotebookTree } from "../../state/notebookTree";
@@ -116,6 +117,8 @@ interface SdpDeploy {
   stage: SdpDeployStage;
   /** Prévia aceita (`dry_run`), mostrada no diálogo de confirmação. */
   preview: SdpDeployPreview | null;
+  /** Aviso do backend quando a prévia confirmada venceu: o diálogo reabre com a prévia nova e mostra o porquê. */
+  notice: string | null;
   /** Erro síncrono da prévia ou do POST real (422/409/4xx/503), com o texto do backend como veio. */
   error: string | null;
   job: InstallJob | null;
@@ -126,10 +129,15 @@ function isSdpDeployRunning(deploy: SdpDeploy | null): boolean {
 }
 
 /** Conteúdo do diálogo de confirmação: destino, quantidade de arquivos e sobras que serão apagadas (da prévia). */
-function SdpDeployConfirmBody({ name, preview }: { name: string; preview: SdpDeployPreview }) {
+function SdpDeployConfirmBody({ name, preview, notice }: { name: string; preview: SdpDeployPreview; notice: string | null }) {
   const count = preview.files.length;
   return (
     <>
+      {notice !== null ? (
+        <p className={styles.dialogWarning} role="alert" data-testid="files-sdp-confirm-stale">
+          {notice}
+        </p>
+      ) : null}
       <p>
         Deploy the SDP project <code>{name || "/"}</code> (spec <code>{preview.spec}</code>) to{" "}
         <code data-testid="files-sdp-confirm-target">{preview.target}</code>?
@@ -713,10 +721,15 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     stopSdpTracking();
     const run = ++sdpRun.current;
     onExpand();
-    setSdpDeploy({ run, name: entry.name, path: entry.path, stage: "preview", preview: null, error: null, job: null });
+    setSdpDeploy({ run, name: entry.name, path: entry.path, stage: "preview", preview: null, notice: null, error: null, job: null });
+    await loadSdpPreview(run, entry.path);
+  }
+
+  /** Pede a prévia (`dry_run`) da etapa `preview` e, aceita, abre o diálogo de confirmação com ela. */
+  async function loadSdpPreview(run: number, path: string) {
     let preview: SdpDeployPreview;
     try {
-      preview = await previewSdpDeploy(entry.path);
+      preview = await previewSdpDeploy(path);
     } catch (err) {
       // Recusa da prévia (mesmas do deploy real): `ApiError.message` é o `detail.message` do backend, como veio.
       if (run === sdpRun.current) setSdpDeploy((d) => d && { ...d, error: errorMessage(err) });
@@ -733,16 +746,27 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     setSdpDeploy(null);
   }
 
-  /** Botão Deploy do diálogo: o único caminho até o POST real; um novo token barra um segundo clique. */
+  /**
+   * Botão Deploy do diálogo: o único caminho até o POST real; um novo token barra um segundo clique. Leva o
+   * `fingerprint` da prévia mostrada, para o backend recusar se o que seria publicado já não é o que o usuário viu.
+   */
   async function confirmSdpDeploy() {
-    if (sdpDeploy?.stage !== "confirm" || sdpDeploy.run !== sdpRun.current) return;
+    if (sdpDeploy?.stage !== "confirm" || sdpDeploy.run !== sdpRun.current || !sdpDeploy.preview) return;
     const run = ++sdpRun.current;
     const { path } = sdpDeploy;
-    setSdpDeploy((d) => d && { ...d, run, stage: "starting" });
+    const { fingerprint } = sdpDeploy.preview;
+    setSdpDeploy((d) => d && { ...d, run, stage: "starting", notice: null });
     let jobId: string;
     try {
-      jobId = (await deploySdpProject(path)).job_id;
+      jobId = (await deploySdpProject(path, fingerprint)).job_id;
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === SDP_DEPLOY_PREVIEW_STALE) {
+        // Nada foi enviado: a confirmação antiga não vale para o estado novo, então só uma nova confirmação publica.
+        if (run !== sdpRun.current) return;
+        setSdpDeploy((d) => d && { ...d, stage: "preview", preview: null, notice: err.message });
+        await loadSdpPreview(run, path);
+        return;
+      }
       // `ApiError.message` já é o `detail.message` do backend, exibido como veio.
       if (run === sdpRun.current) setSdpDeploy((d) => d && { ...d, error: errorMessage(err) });
       return;
@@ -904,7 +928,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
           onCancel={cancelSdpDeploy}
           testId="files-sdp-confirm-dialog"
         >
-          <SdpDeployConfirmBody name={sdpDeploy.name} preview={sdpDeploy.preview} />
+          <SdpDeployConfirmBody name={sdpDeploy.name} preview={sdpDeploy.preview} notice={sdpDeploy.notice} />
         </ConfirmDialog>
       ) : null}
     </section>

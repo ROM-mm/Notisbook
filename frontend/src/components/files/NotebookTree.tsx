@@ -190,7 +190,7 @@ export function NotebookTree({
         { label: "New notebook", onSelect: () => onNewNotebook(dir) },
       );
     }
-    // Só no menu de uma pasta da árvore: arquivo (`entry.type !== "dir"`) e área vazia (`entry === null`) ficam sem ele.
+    // O deploy publica um projeto SDP, que é sempre uma pasta: oferecê-lo em arquivo ou na área vazia não faria sentido.
     if (entry !== null && entry.type === "dir" && onSdpDeploy) {
       items.push("separator", {
         label: "SDP deploy",
