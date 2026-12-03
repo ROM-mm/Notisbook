@@ -3082,7 +3082,7 @@ def default_format():
 
 
 def declare(kind, name, fmt, where):
-    """Registra um destino do grafo e recusa o que o SDP não sustenta (D11, D12); `kind` é `mv` ou `st`."""
+    """Registra um destino do grafo e recusa o que o SDP não sustenta (Streaming Table Parquet/Delta e Hudi: o 2º run falharia ou perderia dados); `kind` é `mv` ou `st`."""
     parts = H.split_name(name)
     if parts is None:
         return
@@ -3159,7 +3159,7 @@ def check_output(output):
 
 
 def purge_materialized_views(session):
-    """Apaga registro e pasta das MVs Parquet/Delta gerenciadas do pipeline: o SDP as recria inteiras (D11).
+    """Apaga registro e pasta das MVs Parquet/Delta gerenciadas do pipeline: o SDP as recria inteiras e o 2º run falharia com a tabela já registrada.
 
     São tabelas hidratadas (externas na sessão): o DROP só tira o metadado, o `reconcile` tira a linha do registro e
     enfileira a pasta, e o `drain_deletions` a apaga, como no DROP de um notebook.
@@ -3180,7 +3180,7 @@ def purge_materialized_views(session):
 
 
 def ensure_schemas(session, targets):
-    """O `run` cria o schema (ou namespace Iceberg) ausente com a LOCATION gerenciada (D7); `targets` são `(catalog, schema)`."""
+    """O `run` cria o schema (ou namespace Iceberg) ausente com a LOCATION gerenciada, para o `run` não falhar com SCHEMA_NOT_FOUND; `targets` são `(catalog, schema)`."""
     dbs = {name.lower() for name in H.list_catalog(session)[0]}
     for catalog, schema in sorted(targets):
         label = "criar o schema " + schema[:60]
