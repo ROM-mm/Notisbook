@@ -13,8 +13,8 @@
  * aparece como veio; aceita, um diálogo mostra o destino e avisa que o conteúdo publicado nele será substituído, e só
  * confirmar faz o POST real com o `fingerprint` dessa prévia (cancelar não envia nada); se o projeto ou o destino mudou
  * depois dela (409 `deploy_preview_stale`), nada é enviado: refaz a prévia e reabre o diálogo com o aviso do backend.
- * Enquanto o job roda há só uma linha de "em andamento" (o fim vem do WS de eventos, com recurso ao
- * `GET /api/jobs/{id}` se o stream cair); ao terminar, a última linha do job no sucesso ou o erro do backend como veio.
+ * Enquanto a prévia ou o job rodam, só o item "SDP deploy" fica desabilitado (o fim vem do WS de eventos, com recurso
+ * ao `GET /api/jobs/{id}` se o stream cair); o sucesso é silencioso e só a falha aparece, com o erro do backend como veio.
  * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto
  * (de notebook ou da raiz), a cada `AUTO_REFRESH_MS` — arquivos criados no shell aparecem sem Reload.
  */
@@ -92,12 +92,15 @@ const SDP_POLL_MS = 1000;
 
 /**
  * Etapa do deploy SDP: prévia em voo (`preview`), diálogo de confirmação aberto (`confirm`), POST real ou job em
- * andamento (`running`) e o fim (`succeeded`/`failed`, com `message`). Só `confirm` → `running` (botão Deploy do
- * diálogo) faz o POST real.
+ * andamento (`running`) e a falha (`failed`, com `message`); o sucesso não tem etapa, o deploy some. Só
+ * `confirm` → `running` (botão Deploy do diálogo) faz o POST real.
  */
-type SdpDeployStage = "preview" | "confirm" | "running" | "succeeded" | "failed";
+type SdpDeployStage = "preview" | "confirm" | "running" | "failed";
 
-/** Deploy SDP de uma pasta, da prévia até a linha final. */
+/** Fim de um deploy SDP: o sucesso não deixa rastro; a falha leva o texto do backend como veio. */
+type SdpDeployOutcome = { ok: true } | { ok: false; message: string };
+
+/** Deploy SDP de uma pasta, da prévia até o fim. */
 interface SdpDeploy {
   /** Token do deploy (`sdpRun`): confirmar só vale se ainda for o corrente. */
   run: number;
@@ -110,56 +113,33 @@ interface SdpDeploy {
   preview: SdpDeployPreview | null;
   /** Aviso do backend quando a prévia confirmada venceu: o diálogo reabre com a prévia nova e mostra o porquê. */
   notice: string | null;
-  /** Linha final: no sucesso, a última linha do job; na falha, o texto do backend como veio. */
+  /** Na falha, o texto do backend como veio. */
   message: string | null;
 }
 
 function isSdpDeployRunning(deploy: SdpDeploy | null): boolean {
-  return deploy !== null && deploy.stage !== "succeeded" && deploy.stage !== "failed";
+  return deploy !== null && deploy.stage !== "failed";
 }
 
-/** Fim do job lido por `GET /api/jobs/{id}`, ou `null` se ainda roda (o log inclui o evento `done`, que não é linha). */
-function sdpJobOutcome(job: Job): Pick<SdpDeploy, "stage" | "message"> | null {
-  if (job.state === "succeeded") {
-    const lines = job.log.filter((l) => l.phase !== "done");
-    return { stage: "succeeded", message: lines[lines.length - 1]?.line ?? "succeeded" };
-  }
-  if (job.state === "failed") return { stage: "failed", message: job.error ?? "failed" };
+/** Fim do job lido por `GET /api/jobs/{id}`, ou `null` se ainda roda. */
+function sdpJobOutcome(job: Job): SdpDeployOutcome | null {
+  if (job.state === "succeeded") return { ok: true };
+  if (job.state === "failed") return { ok: false, message: job.error ?? "failed" };
   return null;
 }
 
-/** Linha discreta do deploy SDP no corpo do cartão: em andamento, linha de sucesso ou erro do backend. */
-function SdpDeployStatus({ deploy, onDismiss }: { deploy: SdpDeploy; onDismiss: () => void }) {
-  const name = deploy.name || "/";
-  if (deploy.stage === "failed") {
-    return (
-      <div className={styles.error} role="alert" data-testid="files-sdp-deploy-error">
-        <strong>
-          SDP deploy · <code>{name}</code>
-        </strong>
-        <span data-testid="files-sdp-deploy-error-text">{deploy.message}</span>
-        <button type="button" className="btn" onClick={onDismiss}>
-          Close
-        </button>
-      </div>
-    );
-  }
-  if (deploy.stage === "succeeded") {
-    return (
-      <p className={styles.notice} role="status" data-testid="files-sdp-deploy-summary">
-        {deploy.message}{" "}
-        <button type="button" className="btn btn-ghost" onClick={onDismiss}>
-          Close
-        </button>
-      </p>
-    );
-  }
-  // Na etapa `confirm` quem fala é o diálogo.
-  if (deploy.stage === "confirm") return null;
+/** Erro do deploy SDP no corpo do cartão: sem ele, uma falha passaria despercebida. */
+function SdpDeployError({ deploy, onDismiss }: { deploy: SdpDeploy; onDismiss: () => void }) {
   return (
-    <p className={styles.notice} role="status" data-testid="files-sdp-deploy-running">
-      {deploy.stage === "preview" ? "Checking" : "Deploying"} SDP project <code>{name}</code>…
-    </p>
+    <div className={styles.error} role="alert" data-testid="files-sdp-deploy-error">
+      <strong>
+        SDP deploy · <code>{deploy.name || "/"}</code>
+      </strong>
+      <span data-testid="files-sdp-deploy-error-text">{deploy.message}</span>
+      <button type="button" className="btn" onClick={onDismiss}>
+        Close
+      </button>
+    </div>
   );
 }
 
@@ -616,10 +596,14 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     sdpPoll.current = undefined;
   }
 
-  /** Fim do deploy corrente: sai de `running` para a linha final (respostas de um deploy antigo são ignoradas). */
-  function finishSdpDeploy(run: number, outcome: Pick<SdpDeploy, "stage" | "message">) {
+  /**
+   * Fim do deploy corrente (respostas de um deploy antigo são ignoradas): no sucesso o deploy some e o item do
+   * menu volta a valer; na falha fica o erro do backend.
+   */
+  function finishSdpDeploy(run: number, outcome: SdpDeployOutcome) {
     if (run !== sdpRun.current) return;
-    setSdpDeploy((d) => d && { ...d, ...outcome });
+    if (outcome.ok) setSdpDeploy(null);
+    else setSdpDeploy((d) => d && { ...d, stage: "failed", message: outcome.message });
   }
 
   /** Recurso quando o stream cai sem `done`: consulta o job até ele terminar. */
@@ -631,14 +615,14 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
         if (outcome) finishSdpDeploy(run, outcome);
         else sdpPoll.current = window.setTimeout(() => pollSdpJob(run, jobId, reason), SDP_POLL_MS);
       })
-      .catch((err: unknown) => finishSdpDeploy(run, { stage: "failed", message: `${reason}: ${errorMessage(err)}` }));
+      .catch((err: unknown) => finishSdpDeploy(run, { ok: false, message: `${reason}: ${errorMessage(err)}` }));
   }
 
   /** Falha do job: `job.error` traz o texto pronto; sem ele, fica a linha final do stream ("failed: <causa>"). */
   function finishSdpFailure(run: number, jobId: string) {
     getJob(jobId)
       .then((job) => {
-        if (job.error) finishSdpDeploy(run, { stage: "failed", message: job.error });
+        if (job.error) finishSdpDeploy(run, { ok: false, message: job.error });
       })
       .catch(() => undefined);
   }
@@ -660,7 +644,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
       preview = await previewSdpDeploy(path);
     } catch (err) {
       // Recusa da prévia (mesmas do deploy real): `ApiError.message` é o `detail.message` do backend, como veio.
-      finishSdpDeploy(run, { stage: "failed", message: errorMessage(err) });
+      finishSdpDeploy(run, { ok: false, message: errorMessage(err) });
       return;
     }
     if (run !== sdpRun.current) return;
@@ -696,23 +680,15 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
         return;
       }
       // `ApiError.message` já é o `detail.message` do backend, exibido como veio.
-      finishSdpDeploy(run, { stage: "failed", message: errorMessage(err) });
+      finishSdpDeploy(run, { ok: false, message: errorMessage(err) });
       return;
     }
     if (run !== sdpRun.current) return;
-    // Só a última linha importa: no sucesso ela é "Deploy concluído em <alvo>: ...".
-    let lastLine: string | null = null;
+    // Só o fim importa: o stream diz se falhou (o sucesso é silencioso).
     sdpStream.current = new JobStream(jobId, {
-      // O servidor reenvia o log acumulado a cada (re)conexão.
-      onReset: () => {
-        lastLine = null;
-      },
-      onEvent: (ev) => {
-        lastLine = ev.line;
-      },
       onDone: (succeeded, line) => {
         sdpStream.current = null;
-        finishSdpDeploy(run, succeeded ? { stage: "succeeded", message: lastLine ?? line } : { stage: "failed", message: line });
+        finishSdpDeploy(run, succeeded ? { ok: true } : { ok: false, message: line });
         if (!succeeded) finishSdpFailure(run, jobId);
       },
       onAbort: (_info, reason) => {
@@ -779,7 +755,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
             </p>
           ) : null}
 
-          {sdpDeploy ? <SdpDeployStatus deploy={sdpDeploy} onDismiss={dismissSdpDeploy} /> : null}
+          {sdpDeploy?.stage === "failed" ? <SdpDeployError deploy={sdpDeploy} onDismiss={dismissSdpDeploy} /> : null}
 
           {manual ? (
             <DirectoryPicker initialPath={root?.path ?? null} onSelect={(p) => void changeRoot(p)} onCancel={() => setManual(false)} />
