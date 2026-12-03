@@ -25,6 +25,7 @@ from typing import Any, Literal
 from ..catalog.store import ensure_catalog_db
 from ..jobs import Job, JobRegistry
 from ..maintenance.toolenv import find_uv
+from ..sdp.versions import SDP_MIN_VERSION
 from .bundles import (
     S3A_BY_HADOOP,
     Bundle,
@@ -59,6 +60,7 @@ from .requirements import core_names
 log = logging.getLogger(__name__)
 
 PYTHON_VERSION = "3.12"
+_RELEASE = re.compile(r"^(\d+)\.(\d+)")
 # Fixado: o ambiente é reprodutível e o `_validate` confere exatamente esta versão.
 DUCKDB_VERSION = "2.0.0"
 PHASES = ("prereqs", "python", "venv", "install", "bundle", "validate", "kernelspec", "cleanup")
@@ -140,6 +142,14 @@ class RemoveFailed(Exception):
     def __init__(self, paths: list[str]) -> None:
         super().__init__("could not delete: " + ", ".join(paths))
         self.paths = paths
+
+
+def pyspark_requirement(version: str) -> str:
+    """Requisito pip do pyspark; versões >= 4.1 levam o extra `pipelines` (dependências do SDP)."""
+    match = _RELEASE.match(version)
+    if match is not None and (int(match.group(1)), int(match.group(2))) >= SDP_MIN_VERSION:
+        return f"pyspark[pipelines]=={version}"
+    return f"pyspark=={version}"
 
 
 class VersionNotFound(Exception):
@@ -446,7 +456,7 @@ class SparkInstaller(ManagedInstaller):
             await self._cmd(job, "venv", [uv, "venv", str(env_dir), "--python", PYTHON_VERSION])
             python = str(env_dir / "bin" / "python")
             bundle = bundle_for(version)
-            packages = [f"pyspark=={version}", "ipykernel", f"duckdb=={DUCKDB_VERSION}", *(bundle.pip if bundle else ())]
+            packages = [pyspark_requirement(version), "ipykernel", f"duckdb=={DUCKDB_VERSION}", *(bundle.pip if bundle else ())]
             await self._cmd(job, "install", [uv, "pip", "install", "--python", python, *packages])
             try:
                 await asyncio.to_thread(write_log4j2, conf_dir(env_dir))

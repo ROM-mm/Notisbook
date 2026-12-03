@@ -8,6 +8,7 @@ import os
 import posixpath
 import tempfile
 import uuid
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -98,7 +99,7 @@ class NotebookStore:
         # Caminhos resolvidos que `delete` nunca remove (nem seus ancestrais), mesmo com `--root` da CLI.
         self._protected = tuple(p.resolve() for p in protected)
 
-    def _clean(self, rel: str) -> str:
+    def clean(self, rel: str) -> str:
         if "\x00" in rel:
             raise InvalidPath("NUL byte in path")
         if rel.startswith(("/", "\\")) or posixpath.isabs(rel) or (len(rel) > 1 and rel[1] == ":"):
@@ -110,12 +111,12 @@ class NotebookStore:
 
     def resolve(self, rel: str) -> Path:
         """Resolve inside the root; symlinks pointing outside yield 403."""
-        target = (self.root / self._clean(rel)).resolve()
+        target = (self.root / self.clean(rel)).resolve()
         if not target.is_relative_to(self.root):
             raise OutsideRoot("Path resolves outside the root")
         return target
 
-    def _relpath(self, target: Path) -> str:
+    def relpath(self, target: Path) -> str:
         return target.relative_to(self.root).as_posix() if target != self.root else ""
 
     def _entry(self, target: Path) -> Entry:
@@ -125,7 +126,22 @@ class NotebookStore:
         else:
             kind = "notebook" if target.suffix == NOTEBOOK_SUFFIX else "file"
             size = st.st_size
-        return Entry(target.name, self._relpath(target), kind, st.st_mtime, size)
+        return Entry(target.name, self.relpath(target), kind, st.st_mtime, size)
+
+    @staticmethod
+    def is_hidden(parts: Iterable[str]) -> bool:
+        """Indica se algum segmento do caminho é oculto (começa com `.`)."""
+        return any(part.startswith(".") for part in parts)
+
+    def _require_visible(self, rel: str) -> None:
+        """Recusa caminho com segmento oculto (dotfile), como a listagem e a exclusão."""
+        if self.is_hidden(self.clean(rel).split("/")):
+            raise InvalidPath("Hidden paths are not allowed")
+
+    def _require_visible_parent(self, parent: Path) -> None:
+        """Recusa pasta-pai real oculta (ex.: link visível apontando para `.git`); a raiz é visível."""
+        if self.is_hidden(parent.relative_to(self.root).parts):
+            raise InvalidPath("Hidden paths cannot be modified")
 
     @staticmethod
     def _require_notebook_name(target: Path) -> None:
@@ -174,14 +190,17 @@ class NotebookStore:
         return nb
 
     def write_notebook(self, rel: str, raw: Any) -> Entry:
+        """Grava o notebook de forma atômica; não cria o arquivo (404 se ausente)."""
         target = self.resolve(rel)
         self._require_notebook_name(target)
         if target.is_dir():
             raise InvalidPath("Path is a directory")
+        if not target.exists():
+            raise NotFound("Notebook not found (it may have been renamed or deleted)")
         if not target.parent.is_dir():
             raise NotFound("Parent directory does not exist")
         nb = _normalize(raw)
-        self._atomic_write(target, nbformat.writes(nb, version=4))
+        self.atomic_write(target, nbformat.writes(nb, version=4))
         return self._entry(target)
 
     def create(self, rel: str, kind: str = "notebook") -> Entry:
@@ -193,27 +212,34 @@ class NotebookStore:
             return self._entry(target)
         self._require_notebook_name(target)
         target.parent.mkdir(parents=True, exist_ok=True)
-        self._atomic_write(target, nbformat.writes(_normalize(new_notebook()), version=4))
+        self.atomic_write(target, nbformat.writes(_normalize(new_notebook()), version=4))
         return self._entry(target)
 
     def rename(self, rel: str, new_rel: str) -> Entry:
-        source = self.resolve(rel)
-        dest = self.resolve(new_rel)
-        if source == self.root:
+        norm = self.clean(rel)
+        if norm == ".":
             raise InvalidPath("Cannot rename the root")
-        if not source.exists():
+        new_norm = self.clean(new_rel)
+        # Origem e destino sem seguir o link (como em `delete`): um symlink é renomeado ou
+        # conflita como entrada, e nunca grava no alvo do link.
+        dest = self.resolve(posixpath.dirname(new_norm)) / posixpath.basename(new_norm)
+        source = self.resolve(posixpath.dirname(norm)) / posixpath.basename(norm)
+        self._require_visible(rel)
+        self._require_visible(new_rel)
+        if not os.path.lexists(source):
             raise NotFound(rel)
-        if source.is_file():
-            self._require_notebook_name(source)
-            self._require_notebook_name(dest)
-        if dest.exists():
+        self._require_visible_parent(source.parent)
+        self._require_visible_parent(dest.parent)
+        if os.path.lexists(dest):
             raise Conflict("Destination already exists")
         if not dest.parent.is_dir():
             raise NotFound("Destination directory does not exist")
-        if source.is_dir() and dest.is_relative_to(source):
+        if source.is_dir() and not source.is_symlink() and dest.is_relative_to(source):
             raise InvalidPath("Cannot move a directory into itself")
         # Not race-free: os.rename overwrites silently if dest appears after the check.
         os.rename(source, dest)
+        if dest.is_symlink() and not dest.exists():  # link quebrado: não há alvo para `stat`
+            return Entry(dest.name, self.relpath(dest), "file", dest.lstat().st_mtime, None)
         return self._entry(dest)
 
     def blocking_paths(self, rel: str) -> list[Path]:
@@ -221,7 +247,7 @@ class NotebookStore:
 
         Inclui o caminho (pai resolvido + nome) e, se for symlink, o destino real.
         """
-        norm = self._clean(rel)
+        norm = self.clean(rel)
         if norm == ".":
             return []
         lexical = self.resolve(posixpath.dirname(norm)) / posixpath.basename(norm)
@@ -229,13 +255,14 @@ class NotebookStore:
         return [lexical] if resolved == lexical else [lexical, resolved]
 
     def delete(self, rel: str) -> None:
-        """Remove um .ipynb ou uma pasta (recursivo); symlink remove só o link."""
-        norm = self._clean(rel)
+        """Remove um arquivo visível ou uma pasta (recursivo); symlink remove só o link."""
+        norm = self.clean(rel)
         if norm == ".":
             raise InvalidPath("Cannot delete the root")
-        if any(part.startswith(".") for part in norm.split("/")):
+        if self.is_hidden(norm.split("/")):
             raise InvalidPath("Hidden paths cannot be deleted")
         parent = self.resolve(posixpath.dirname(norm))
+        self._require_visible_parent(parent)
         target = parent / posixpath.basename(norm)
         if not os.path.lexists(target):
             raise NotFound(rel)
@@ -250,7 +277,6 @@ class NotebookStore:
             except fs_safety.PartialDelete as exc:
                 raise PartialDelete(str(exc)) from exc
         else:
-            self._require_notebook_name(target)
             self._unlink(target)
 
     @staticmethod
@@ -262,7 +288,7 @@ class NotebookStore:
             raise Conflict(f"Could not delete: {exc.strerror or 'operation failed'}") from exc
 
     @staticmethod
-    def _atomic_write(target: Path, text: str) -> None:
+    def atomic_write(target: Path, text: str) -> None:
         fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".nb-", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:

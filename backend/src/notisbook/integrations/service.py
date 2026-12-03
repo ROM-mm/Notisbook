@@ -12,8 +12,7 @@ import threading
 from pathlib import Path
 
 from ..runtimes.docker.engine import Engine, EngineResolver
-from ..runtimes.docker.service import glue_supported
-from .catalog import INTEGRATIONS, Integration
+from .catalog import INTEGRATIONS, Integration, integrations_supported
 from .docker_ops import DockerOps, ForeignContainerError, IntegrationError
 from .home import ConfigError, MountRejected, load_config, read_enabled
 from .lock import APP_WAIT_S, LockBusyError, integration_lock
@@ -68,7 +67,7 @@ class IntegrationsService:
 
     def _usable_engine(self) -> Engine | None:
         """Engine do app se a plataforma suporta integrações e a engine não é `other`; bloqueante."""
-        if not glue_supported():
+        if not integrations_supported():
             return None
         engine = self._engines.resolve()
         return None if engine is None or engine.id == "other" else engine
@@ -93,7 +92,11 @@ class IntegrationsService:
             ops = DockerOps(integration, self._home, engine)
             ops.require_available()
             config = None
-            if read_enabled(integration, self._home) and ops.image_exists():
+            enabled = read_enabled(integration, self._home)
+            image_exists = ops.image_exists()
+            if enabled and not image_exists:
+                log.warning("integration %s is enabled but its image is missing; run deploy", integration.key)
+            if enabled and image_exists:
                 try:
                     config = load_config(integration, self._home)
                 except ConfigError as exc:

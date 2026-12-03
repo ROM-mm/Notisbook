@@ -14,6 +14,7 @@ Notisbook packages those choices: it installs runtimes with pinned versions and 
 - **Isolated, versioned runtimes:** each runtime (local Spark, DuckDB and, on macOS, AWS Glue 6.0 on Docker) is installed in its own immutable environment, with Jupyter kernels registered only for Notisbook.
 - **Local S3 storage:** Notisbook starts and watches a RustFS server bound to loopback only, with a locally generated credential. Buckets show up in the **Storage** panel as `s3://<bucket>`. You can also point to an external S3 endpoint (manual connection).
 - **Single catalog:** tables created by notebooks are registered in a local catalog; the catalog panel shows catalogs, schemas and tables without a running kernel.
+- **Spark Declarative Pipelines:** on local Spark 4.1+, the terminal runs `spark-pipelines` against the local storage and catalog, and the **FILES** tree publishes a pipeline project to the local storage (see [Spark Declarative Pipelines (SDP)](#spark-declarative-pipelines-sdp)).
 - **Destination rules:** managed tables live in the reserved `notisbook-managed` bucket; external tables can live in any other bucket. Writes that would break these rules are refused before anything is written.
 
 ## Benefits
@@ -31,6 +32,7 @@ Productivity or performance gains are not measured in the code and are not claim
 - Validate jobs on the AWS Glue 6.0 runtime locally (macOS only), with the Glue catalog served by Notisbook itself.
 - Explore data with DuckDB reading the same Iceberg tables as the local catalog.
 - Organize files in a local lake with the `landing/`, `bronze/`, `silver/` and `gold/` folders created in the `notislake` bucket.
+- Build and run Spark Declarative Pipelines locally, then publish the project to the local storage.
 - Export notebooks as `.ipynb`, `.py` (Databricks source format) or a static HTML report.
 
 ## Who It Is For
@@ -154,6 +156,7 @@ Notisbook can run a local Apache Kafka broker in Docker, reachable at `127.0.0.1
 
 ### Prerequisites
 
+- macOS on Apple silicon. The Kafka integration is not available on Linux.
 - Docker Desktop or Colima running. If both are running, Notisbook uses Docker Desktop unless started with `NOTISBOOK_DOCKER_ENGINE=colima`.
 - The Notisbook app open (`notisbook`) for `deploy` and every `topic` command.
 - A local Spark runtime installed — or reinstalled, if it was installed before the Kafka connector was added — in **Settings › Runtimes**.
@@ -218,13 +221,87 @@ df = (
 df.selectExpr("CAST(key AS STRING)", "CAST(value AS STRING)").show(truncate=False)
 ```
 
-### What Changed
+## Spark Declarative Pipelines (SDP)
 
-- The local Kafka broker no longer creates topics automatically; topics are created explicitly.
-- New `notisbook integrations kafka topic list|create|describe|delete|produce` commands, with validated topic names, 1 to 8 partitions, `create --if-not-exists` and a confirmation on `delete`.
-- `topic produce` loads JSONL from a file, stdin or the bundled `orders` sample, with optional message keys (`--key-field`) and topic creation (`--create`), and reports the records confirmed by the topic offsets.
-- The local Spark runtime installs a pinned Kafka connector (in `spark.jars`) when Spark is installed or reinstalled; Spark versions installed earlier must be reinstalled in **Settings › Runtimes**. `spark.jars.packages` still works.
-- The AWS Glue runtime uses the Kafka connector jars shipped in its image.
+Notisbook supports Spark Declarative Pipelines (`spark-pipelines`) on local Spark runtimes **4.1 or newer**. You write a pipeline project in a folder, run it from the terminal against the local storage and catalog, and then publish the project to the local storage from the **FILES** tree.
+
+### Prerequisites
+
+- A local Spark runtime 4.1 or newer. From 4.1 on, Notisbook installs the runtime with the `pyspark[pipelines]` extra. Older Spark lines do not get the `spark-pipelines` command.
+- A runtime installed before that extra existed is refused for every `spark-pipelines` command, including `init` and `--help`. Reinstall the Spark version in **Settings › Runtimes** and open a new terminal.
+- The local storage running. A manual connection to an external S3 endpoint is refused for deploy.
+- Only local Spark terminals get `spark-pipelines`. AWS Glue terminals do not.
+
+### Project layout
+
+A project is a folder with one pipeline spec in YAML at its root, plus the transformation files the spec lists. Name the spec `spark-pipeline.yml` (or `.yaml`): the terminal looks for that name in the current folder and its parents (or for the file given with `--spec`), while deploy accepts the only `.yml`/`.yaml` file at the project root.
+
+```yaml
+# spark-pipeline.yml
+name: sales_pipeline
+storage: s3://notislake/pipelines/sales_pipeline/storage
+configuration:
+  notisbook.deploy.target: s3://notislake/deploys/sales_pipeline
+libraries:
+  - glob:
+      include: transformations/**
+```
+
+Spec rules:
+
+- Allowed top-level keys: `name`, `storage`, `catalog`, `database`, `schema`, `configuration` and `libraries`. `name` and `storage` are required; deploy also requires `libraries` and `configuration.notisbook.deploy.target`.
+- Each `libraries` item is `glob: { include: ... }`, pointing either to a file or to a folder ending in `/**`. Other wildcards, absolute paths and `..` are refused; `__pycache__` is ignored.
+- Settings that Notisbook manages cannot be set in `configuration` or with `--conf`: the catalog (`spark.sql.catalog.*`), S3A (`spark.hadoop.fs.s3*`), Spark Connect and UI network settings (`spark.connect.*`, `spark.ui.*`), `spark.master`, `spark.remote`, the warehouse folder and the driver host/bind address.
+- The spec is limited to 1 MB, 32 nesting levels and 20 000 nodes.
+
+### Run it from the terminal
+
+Open a terminal on a local Spark 4.1+ runtime, go to the project folder and use the usual commands:
+
+```bash
+spark-pipelines init      # passed straight to pyspark
+spark-pipelines dry-run   # validates the graph; creates no schema and writes no table
+spark-pipelines run       # runs the pipeline
+```
+
+`dry-run` and `run` go through Notisbook:
+
+- Each terminal gets its own `spark-pipelines` launcher at the front of the `PATH`, authenticated with a token that belongs only to that terminal session and is revoked when it closes.
+- For each run, Notisbook prepares a temporary configuration with Spark Connect on loopback (port 15002) and the Spark UI turned off. The S3 credential goes in a separate file readable only by you. The temporary folder is removed when the run ends, even after a failure.
+- A catalog hook connects the pipeline to the Notisbook catalog. On `run`, it creates the missing schemas and clears the Parquet/Delta materialized views before the graph runs. When the run stops, it registers the new tables in the catalog, so they show up in the catalog panel.
+- Only one run at a time, because the Spark Connect port is fixed.
+
+The launcher refuses, before anything is written:
+
+- `--properties-file`, `--master` and `--remote`, and a `SPARK_REMOTE` variable set in the terminal (run `unset SPARK_REMOTE`);
+- managed settings in `--conf`/`-c` or in the spec `configuration`;
+- a Hudi destination, a streaming table in Parquet or Delta (use the Iceberg catalog), and `LOCATION` in SQL.
+
+### Deploy from the FILES tree
+
+Right-click the project folder and choose **SDP deploy**:
+
+1. Notisbook builds a preview first. It applies every check of the real deploy, but uploads, deletes and creates nothing.
+2. A dialog asks **Deploy `<folder>` to `<s3://…>`?** and warns that the content currently published at that target will be replaced. **Cancel** sends nothing.
+3. **Deploy** uploads the spec (with its original name) and the files matched by `libraries`. `__pycache__` and `pipeline-storage` folders are left out. Buckets cited in the spec are created when missing.
+
+How the target is managed:
+
+- The target is `configuration.notisbook.deploy.target`, an `s3://bucket/folder` address on the local storage.
+- A `.notisbook-deploy.json` manifest in the target lists the published files. A new deploy deletes only the files of the previous deploy that it does not publish again. Files that Notisbook did not publish are never deleted.
+- A first deploy into a folder that already has objects but no manifest is refused.
+- If the project or the target changes after the preview, the deploy is refused and the preview is rebuilt, so you confirm again what will actually be published.
+- Limits: 2 000 files, 16 MB per file and 64 MB in total.
+
+A successful deploy is silent: there is no progress bar and no completion message. A failure opens a card with the reason and a **Close** button.
+
+The deploy refuses a target that is:
+
+- the `notisbook-managed` bucket;
+- the root of a lake zone (`landing`, `bronze`, `silver` or `gold`);
+- overlapping the pipeline `storage`, another `s3://` address cited in the spec, or the location of a registered table.
+
+It also refuses a project without a valid spec, a `libraries` entry that matches no file, a target with foreign data or an invalid manifest, a deploy already in progress, and files that change during the upload.
 
 ## Where to Find More Details
 
@@ -236,13 +313,3 @@ df.selectExpr("CAST(key AS STRING)", "CAST(value AS STRING)").show(truncate=Fals
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
-
----
-
-**Author:** Romerito Morais
-
-**Version:** 20261201084513
-
-**Date:** 2026-12-01 08:45:13
-
-**SKILL:** Document

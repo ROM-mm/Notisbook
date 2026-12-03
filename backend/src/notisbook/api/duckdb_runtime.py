@@ -77,10 +77,14 @@ def _check_version(version: str) -> None:
         raise HTTPException(422, "version must look like 2.0.1")
 
 
+def _kernel_names(version: str, installer: DuckDBInstaller) -> set[str]:
+    """Kernel da versão e os `duckdb` legados que apontam para ela."""
+    return {kernel_name(version), *(e.kernel_name for e in installer.entries_of(version))}
+
+
 def _has_session(version: str, installer: DuckDBInstaller, kernels: KernelService) -> bool:
     """Sessão ativa no kernel da versão ou no `duckdb` legado que aponta para ela."""
-    names = {kernel_name(version), *(e.kernel_name for e in installer.entries_of(version))}
-    return any(kernels.has_session(name) for name in names)
+    return any(kernels.has_session(name) for name in _kernel_names(version, installer))
 
 
 def _extension_rows(names: tuple[str, ...], version: str, directory: Path | None) -> list[dict[str, Any]]:
@@ -147,7 +151,7 @@ async def install_version(body: InstallBody, installer: Installer, kernels: Kern
     if body.version not in _manifests(installer):
         raise HTTPException(422, f"DuckDB {body.version} is not in the extension manifest")
     if _has_session(body.version, installer, kernels):
-        raise HTTPException(409, f"DuckDB {body.version} has an active kernel session")
+        raise HTTPException(409, f"DuckDB {body.version} has an active kernel session or open terminals")
     try:
         job = installer.start(body.version)
     except InstallInProgress as exc:
@@ -160,8 +164,9 @@ async def install_version(body: InstallBody, installer: Installer, kernels: Kern
 @router.delete("/versions/{version}", status_code=204)
 async def remove_version(version: str, installer: Installer, kernels: Kernels) -> None:
     _check_version(version)
+    await kernels.close_detached_terminals(_kernel_names(version, installer))
     if _has_session(version, installer, kernels):
-        raise HTTPException(409, f"DuckDB {version} has an active kernel session")
+        raise HTTPException(409, f"DuckDB {version} has an active kernel session or open terminals")
     try:
         removal = installer.remove(version)
     except InstallInProgress as exc:

@@ -145,10 +145,17 @@ async def pins(installer: ManagedEnv, version: str) -> list[str]:
     return core_pins(items, installer.core_names(version))
 
 
+def _in_use_message(installer: ManagedEnv, version: str) -> str:
+    return (
+        f"{installer.label} {version} has an active kernel session or open terminals; "
+        "close open notebooks or open terminals and retry"
+    )
+
+
 def check_free(installer: ManagedEnv, kernels: KernelService, version: str) -> None:
     """409 antes de `pins` (que roda `uv pip list`); `start_packages` repete a checagem junto do lock."""
     if any(kernels.has_session(name) for name in installer.session_names(version)):
-        raise HTTPException(409, f"{installer.label} {version} has an active kernel session")
+        raise HTTPException(409, _in_use_message(installer, version))
     if installer.is_mutating(installer.lock_name(version)):
         raise HTTPException(409, f"Another job for {installer.label} {version} is in progress")
 
@@ -162,7 +169,7 @@ def start_packages(
 ) -> dict[str, str]:
     """Sync on purpose: the session check and the lock acquisition have no await in between."""
     if any(kernels.has_session(name) for name in installer.session_names(version)):
-        raise HTTPException(409, f"{installer.label} {version} has an active kernel session")
+        raise HTTPException(409, _in_use_message(installer, version))
     try:
         job = installer.start_packages(version, action, builder)
     except InstallInProgress as exc:

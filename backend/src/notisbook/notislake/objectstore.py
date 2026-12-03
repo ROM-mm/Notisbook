@@ -323,6 +323,15 @@ def put_exclusive(connection: Connection, key: str, body: bytes, *, bucket: str 
         raise _classify_object(exc, exclusive=True) from None
 
 
+def put_object(connection: Connection, key: str, body: bytes, *, bucket: str = BUCKET) -> None:
+    """Grava `key` sobrescrevendo o que houver; repetir o envio dá o mesmo resultado, por isso o botocore pode repetir."""
+    _check_key(key)
+    try:
+        make_client(connection).put_object(Bucket=bucket, Key=key, Body=body)
+    except _upstream_errors() as exc:
+        raise _classify_object(exc) from None
+
+
 def delete_key(connection: Connection, key: str, *, bucket: str = BUCKET) -> None:
     """Remove um único objeto; é idempotente (chave ausente não é erro). Não há exclusão por prefixo."""
     _check_key(key)

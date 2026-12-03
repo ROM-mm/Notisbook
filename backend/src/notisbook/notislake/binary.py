@@ -110,13 +110,8 @@ def _load_manifest() -> dict:
     return manifest
 
 
-def _host_arch() -> str | None:
-    """Chave de `archs` do manifesto para este host (a própria chave de plataforma), ou None se não suportado."""
-    return host_platform()
-
-
 def _arch_entry(manifest: dict) -> dict:
-    arch = _host_arch()
+    arch = host_platform()  # chave de `archs` do manifesto; None se o host não é suportado
     entry = manifest["archs"].get(arch) if arch else None
     if not isinstance(entry, dict):
         raise UnsupportedPlatformError(

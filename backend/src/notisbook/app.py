@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 
-from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sessions, spark, system
+from .api import appearance, catalog, contents, docker, duckdb_runtime, export, files, glue_rest, iceberg_rest, jobs, lifecycle, notebooks_root, notislake as notislake_api, runtime_catalog, samples, sdp as sdp_api, sessions, spark, system, terminal_sdp, terminals as terminals_api, text_files
 from .config import Settings
 from .integrations.service import IntegrationsService
 from .jobs import JobRegistry
@@ -22,6 +22,8 @@ from .runtimes.duckdb.installer import DuckDBInstaller
 from .spark.catalog import CatalogService
 from .spark.installer import SparkInstaller
 from .static import mount_frontend
+from .terminals.sdp_launcher import SdpRuns
+from .terminals.service import TerminalService
 
 logger = logging.getLogger(__name__)
 
@@ -29,20 +31,26 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     kernels: KernelService = app.state.kernels
+    terminals: TerminalService = app.state.terminals
     kernels.cleanup_orphans()
     await asyncio.to_thread(kernels.reconcile_kernelspecs)
     kernels.start_docker_sweep()
     installer: SparkInstaller = app.state.installer
     docker: DockerRuntimes = app.state.docker
     docker.start_prune_stale()
-    integrations: IntegrationsService = app.state.integrations
-    integrations.start()
     await asyncio.to_thread(installer.sweep_trash)
     duckdb_installer: DuckDBInstaller = app.state.duckdb
     await asyncio.to_thread(duckdb_installer.sweep_trash)
+    integrations: IntegrationsService = app.state.integrations
+    integrations.start()
     try:
         yield
     finally:
+        # Antes de parar os runtimes Docker: o terminal Glue mata a sessão dentro do container.
+        try:
+            await terminals.shutdown_all()
+        except Exception as exc:  # noqa: BLE001 - o resto do shutdown não pode depender dos terminais
+            logger.warning("terminal shutdown failed (%s)", type(exc).__name__)
         await installer.shutdown()
         await duckdb_installer.shutdown()
         await docker.shutdown()
@@ -82,11 +90,6 @@ def create_app(
         resolver = EngineResolver(config_error=str(exc))
     app.state.docker_engine = resolver
     docker_cli.set_env_provider(lambda: env_for(resolver.resolve()))
-    engine = resolver.resolve()
-    if engine is None:
-        logger.info("Engine Docker: nenhuma disponível")
-    else:
-        logger.info("Engine Docker: %s (%s, origem %s)", engine.label, engine.id, engine.source)
     app.state.docker = DockerRuntimes(
         settings.home,
         app.state.jobs,
@@ -96,10 +99,15 @@ def create_app(
     )
     app.state.integrations = IntegrationsService(settings.home, resolver)
     kernels.bind_docker(app.state.docker)
+    app.state.terminals = TerminalService(kernels, resolver)
+    kernels.bind_terminals(app.state.terminals)
+    app.state.terminal_sdp = SdpRuns(settings.home, settings.port, notislake)
+    app.state.terminals.bind_sdp(app.state.terminal_sdp)
     kernels.bind_notislake(notislake)
     app.include_router(system.router)
     app.include_router(appearance.router)
     app.include_router(contents.router)
+    app.include_router(text_files.router)
     app.include_router(export.router)
     app.include_router(files.router)
     app.include_router(notebooks_root.router)
@@ -111,12 +119,16 @@ def create_app(
     app.include_router(iceberg_rest.router)
     app.add_exception_handler(iceberg_rest.IcebergError, iceberg_rest.handle_error)
     app.include_router(sessions.ws_router)
+    app.include_router(terminals_api.router)
+    app.include_router(terminals_api.ws_router)
+    app.include_router(terminal_sdp.router)
     app.include_router(spark.router)
     app.include_router(docker.router)
     app.include_router(duckdb_runtime.router)
     app.include_router(jobs.router)
     app.include_router(jobs.ws_router)
     app.include_router(notislake_api.router)
+    app.include_router(sdp_api.router)
     app.include_router(lifecycle.router)
     mount_frontend(app, settings.frontend_dist)
 

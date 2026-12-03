@@ -106,6 +106,20 @@ _AUTO_CANDIDATES = (_DESKTOP, _COLIMA)
 _BY_ID = {c.id: c for c in _AUTO_CANDIDATES}
 
 
+def engine_label(engine_id: str) -> str:
+    """Nome de exibição da engine (ex.: `desktop` -> "Docker Desktop"); id desconhecido volta como veio."""
+    candidate = _BY_ID.get(engine_id)
+    return candidate.label if candidate is not None else engine_id
+
+
+def _socket_key(host: str) -> str:
+    """Chave de comparação de endpoints: socket unix pelo caminho resolvido (links apontam para o mesmo daemon)."""
+    prefix = "unix://"
+    if not host.startswith(prefix):
+        return host
+    return prefix + str(Path(host[len(prefix):]).resolve())
+
+
 def env_for(engine: Engine | None, base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Cópia do ambiente com `DOCKER_HOST` da engine e sem `DOCKER_CONTEXT`; sem engine, aponta para um socket inexistente."""
     env = dict(os.environ if base is None else base)
@@ -178,14 +192,14 @@ def _probe_os(docker_host: str, base: Mapping[str, str], timeout: float = PROBE_
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _context_host(name: str, base: Mapping[str, str]) -> str | None:
+def _context_host(name: str, base: Mapping[str, str], timeout: float = PROBE_TIMEOUT_S) -> str | None:
     env = dict(base)
     env.pop("DOCKER_HOST", None)
     env.pop("DOCKER_CONTEXT", None)
     try:
         result = cli.run(
             ["context", "inspect", name, "--format", "{{.Endpoints.docker.Host}}"],
-            timeout=PROBE_TIMEOUT_S,
+            timeout=timeout,
             env=env,
         )
     except cli.DockerError as exc:
@@ -197,17 +211,19 @@ def _context_host(name: str, base: Mapping[str, str]) -> str | None:
 
 @dataclass(frozen=True)
 class EngineSurvey:
-    """Engines que respondem, as presentes sem resposta (`stopped`) e as sem socket (`absent`, não instaladas)."""
+    """Engines que respondem, as presentes sem resposta (`stopped`), as que respondem sem confirmar a engine
+    (`unconfirmed`) e as sem socket (`absent`, não instaladas). `stopped` e `unconfirmed` são pares `(rótulo, host)`."""
 
     reachable: list[Engine] = field(default_factory=list)
-    stopped: list[str] = field(default_factory=list)
+    stopped: list[tuple[str, str]] = field(default_factory=list)
     absent: list[str] = field(default_factory=list)
+    unconfirmed: list[tuple[str, str]] = field(default_factory=list)
 
     def __str__(self) -> str:
         reachable = ", ".join(f"{e.label} ({e.id})" for e in self.reachable) or "-"
         return (
-            f"reachable: {reachable}; stopped: {', '.join(self.stopped) or '-'}; "
-            f"absent: {', '.join(self.absent) or '-'}"
+            f"reachable: {reachable}; stopped: {', '.join(lb for lb, _ in self.stopped) or '-'}; "
+            f"unconfirmed: {', '.join(lb for lb, _ in self.unconfirmed) or '-'}; absent: {', '.join(self.absent) or '-'}"
         )
 
 
@@ -325,9 +341,10 @@ class EngineResolver:
         """
         survey = EngineSurvey()
         probed: dict[str, Engine | None] = {}
-        # (label, host) de cada candidata: a engine selecionada é removida por endpoint, não por label,
-        # pois perfis do Colima compartilham o label e um perfil nomeado não deve apagar o `default` parado.
+        # (label, host) de cada candidata: a engine selecionada é removida por endpoint (socket resolvido), não por
+        # label, pois perfis do Colima compartilham o label e um perfil nomeado não deve apagar o `default` parado.
         stopped_hosts: list[tuple[str, str]] = []
+        unconfirmed_hosts: list[tuple[str, str]] = []
         absent_hosts: list[tuple[str, str]] = []
         for candidate in _AUTO_CANDIDATES:
             sock = candidate.socket(self._env())
@@ -335,31 +352,41 @@ class EngineResolver:
             if not sock.exists():
                 absent_hosts.append((candidate.label, host))
                 continue
-            engine = self._from_candidate(candidate, "auto", deadline)
+            engine, answered = self._probe_candidate(candidate, "auto", deadline)
             probed[candidate.id] = engine
             if engine is None:
-                stopped_hosts.append((candidate.label, host))
-            else:
+                (unconfirmed_hosts if answered else stopped_hosts).append((candidate.label, host))
+            elif all(_socket_key(e.docker_host) != _socket_key(host) for e in survey.reachable):
                 survey.reachable.append(engine)
         selected = self._resolve_uncached(probed, deadline)
-        if selected is not None and selected.id != "other" and all(e.docker_host != selected.docker_host for e in survey.reachable):
-            survey.reachable.append(selected)
-            stopped_hosts = [(lb, h) for lb, h in stopped_hosts if h != selected.docker_host]
-            absent_hosts = [(lb, h) for lb, h in absent_hosts if h != selected.docker_host]
+        if selected is not None and selected.id != "other":
+            key = _socket_key(selected.docker_host)
+            if all(_socket_key(e.docker_host) != key for e in survey.reachable):
+                survey.reachable.append(selected)
+        # Endpoint já alcançável (mesmo socket resolvido) não aparece também como parado/sem resposta/ausente.
+        reachable_keys = {_socket_key(e.docker_host) for e in survey.reachable}
+        stopped_hosts = [(lb, h) for lb, h in stopped_hosts if _socket_key(h) not in reachable_keys]
+        unconfirmed_hosts = [(lb, h) for lb, h in unconfirmed_hosts if _socket_key(h) not in reachable_keys]
+        absent_hosts = [(lb, h) for lb, h in absent_hosts if _socket_key(h) not in reachable_keys]
         if selected is None:
-            self._add_unanswered_explicit(stopped_hosts, absent_hosts)
-        survey.stopped.extend(lb for lb, _ in stopped_hosts)
+            self._add_unanswered_explicit(stopped_hosts, absent_hosts, unconfirmed_hosts)
+        survey.stopped.extend(stopped_hosts)
+        survey.unconfirmed.extend(unconfirmed_hosts)
         survey.absent.extend(lb for lb, _ in absent_hosts)
         return survey
 
     def _add_unanswered_explicit(
-        self, stopped_hosts: list[tuple[str, str]], absent_hosts: list[tuple[str, str]]
+        self,
+        stopped_hosts: list[tuple[str, str]],
+        absent_hosts: list[tuple[str, str]],
+        unconfirmed_hosts: list[tuple[str, str]],
     ) -> None:
         """Endpoint explícito (`DOCKER_HOST`) sem resposta entra em stopped/absent, salvo se já listado por endpoint."""
         if self.config_error is not None or self._override_id() is not None:
             return
         host = self._env().get("DOCKER_HOST", "").strip()
-        if not host or any(host == h for _, h in (*stopped_hosts, *absent_hosts)):
+        known = (*stopped_hosts, *absent_hosts, *unconfirmed_hosts)
+        if not host or any(_socket_key(host) == _socket_key(h) for _, h in known):
             return
         label = _COLIMA.label if is_colima_socket(host, self._env()) else "Docker engine (DOCKER_HOST)"
         socket_missing = host.startswith("unix://") and not Path(host[len("unix://"):]).exists()
@@ -383,11 +410,12 @@ class EngineResolver:
             return self._from_candidate(_BY_ID[override], "override", deadline)
         host = environ.get("DOCKER_HOST", "").strip()
         if not host and (context := environ.get("DOCKER_CONTEXT", "").strip()):
-            host = _context_host(context, environ) or ""
+            timeout = _probe_budget(deadline)
+            host = (_context_host(context, environ, timeout) if timeout is not None else None) or ""
             if not host:
                 return None
         if host:
-            return self._classify_explicit(host, deadline)
+            return self._classify_explicit(host, deadline, probed)
         for candidate in _AUTO_CANDIDATES:
             if probed is None:
                 engine = self._from_candidate(candidate, "auto", deadline)
@@ -400,22 +428,44 @@ class EngineResolver:
     def _from_candidate(
         self, candidate: _Candidate, source: EngineSource, deadline: float | None = None
     ) -> Engine | None:
+        return self._probe_candidate(candidate, source, deadline)[0]
+
+    def _probe_candidate(
+        self, candidate: _Candidate, source: EngineSource, deadline: float | None = None
+    ) -> tuple[Engine | None, bool]:
+        """`(engine, answered)`: `answered` é True quando o socket respondeu mas não confirmou ser esta engine."""
         sock = candidate.socket(self._env())
         if not sock.exists():
-            return None
+            return None, False
         host = f"unix://{sock}"
         timeout = _probe_budget(deadline)
         if timeout is None:
-            return None
+            return None, False
         os_name = _probe_os(host, self._env(), timeout)
-        if os_name is None or not candidate.confirms(os_name):
-            return None
-        return Engine(
+        if os_name is None:
+            return None, False
+        if not candidate.confirms(os_name):
+            return None, True
+        engine = Engine(
             candidate.id, candidate.label, host, candidate.extra_hosts, candidate.probe_host_net, source
         )
+        return engine, False
 
-    def _classify_explicit(self, host: str, deadline: float | None = None) -> Engine | None:
+    def _already_probed(self, host: str, probed: Mapping[str, Engine | None] | None) -> Engine | None:
+        """Engine de candidata já confirmada no mesmo socket de `host`; evita sondar de novo o mesmo daemon."""
+        for found in (probed or {}).values():
+            if found is None or _socket_key(found.docker_host) != _socket_key(host):
+                continue
+            if found.id == "desktop" or (found.id == "colima" and is_colima_socket(host, self._env())):
+                return found
+        return None
+
+    def _classify_explicit(
+        self, host: str, deadline: float | None = None, probed: Mapping[str, Engine | None] | None = None
+    ) -> Engine | None:
         environ = self._env()
+        if (known := self._already_probed(host, probed)) is not None:
+            return replace(known, source="env")
         timeout = _probe_budget(deadline)
         os_name = None if timeout is None else _probe_os(host, environ, timeout)
         if os_name is None:

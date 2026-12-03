@@ -1,0 +1,125 @@
+/*
+ * Página do editor de arquivo (aba de documento): barra com nome, estado e Save/Cancel, avisos
+ * (só leitura, erro de save) e o CodeMirror ocupando o resto. Linhas de 1px, sem raio nem sombra.
+ */
+
+/* Paleta de sintaxe das células de código (mesmo mapeamento de Notebook.module.css para
+ * `[data-cell-language="python"|"sql"]`): os --sx-code-* variam por tema em tokens.css. */
+.page {
+  --syntax-text: var(--sx-code-text);
+  --syntax-keyword: var(--sx-code-kw);
+  --syntax-constant: var(--sx-code-const);
+  --syntax-string: var(--sx-code-str);
+  --syntax-escape: var(--sx-code-esc);
+  --syntax-number: var(--sx-code-num);
+  --syntax-comment: var(--sx-code-com);
+  --syntax-function: var(--sx-code-fn);
+  --syntax-class: var(--sx-code-type);
+  --syntax-meta: var(--sx-code-deco);
+  --syntax-punctuation: var(--sx-code-text);
+  --syntax-variable: var(--sx-code-text);
+
+  /* Fonte do conteúdo. Resolvida AQUI, fora do `.cm-editor` (que redefine --font-sans
+   * em global.css): o valor herdado já é a fonte escolhida no Appearance e muda com ela. */
+  --doc-font: var(--font-code);
+
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background-color: var(--color-bg);
+  color: var(--color-text);
+}
+
+/* `.txt`: fonte da interface. */
+.page[data-font="ui"] {
+  --doc-font: var(--font-sans);
+}
+
+/* Arquivos de código: negrito sintético das keywords, como nas células (global.css). */
+.page[data-font="code"] :global(.cm-editor) {
+  font-synthesis: weight;
+}
+
+.bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--color-border);
+  font-family: var(--font-sans);
+}
+
+.name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.state {
+  flex: none;
+  color: var(--color-text-subtle);
+  font-size: var(--font-size-sm);
+}
+
+.buttons {
+  display: flex;
+  flex: none;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.notice {
+  flex: none;
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.noticeReadonly {
+  background: var(--color-warning-subtle);
+}
+
+.noticeError {
+  background: var(--color-danger-subtle);
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.editor {
+  height: 100%;
+}
+
+.message {
+  margin: 0;
+  padding: var(--space-6) var(--space-4);
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+}
+
+.messageError {
+  margin: 0;
+  color: var(--color-danger-text);
+}
+
+/* "Try again" / "Close tab" do erro de abertura: mesmo arranjo do notebook (Notebook.module.css). */
+.errorActions {
+  composes: neo from "../../styles/dialog.module.css";
+  display: flex;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
+}

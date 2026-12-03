@@ -8,10 +8,15 @@ export interface NameInputProps {
   /** Resolve quando concluído; lança para manter o campo aberto com o erro. */
   onSubmit: (name: string) => Promise<void>;
   onCancel: () => void;
+  /**
+   * Aceita confirmar o nome inicial sem editar (criar: o nome sugerido é uma escolha válida).
+   * Sem ela (renomear), confirmar o nome atual equivale a desistir.
+   */
+  allowUnchanged?: boolean;
 }
 
 /** Campo inline de nome (criar/renomear): Enter confirma, Esc cancela. */
-export function NameInput({ initial, label, onSubmit, onCancel }: NameInputProps) {
+export function NameInput({ initial, label, onSubmit, onCancel, allowUnchanged = false }: NameInputProps) {
   const [value, setValue] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -29,7 +34,7 @@ export function NameInput({ initial, label, onSubmit, onCancel }: NameInputProps
   async function submit() {
     if (busy) return;
     const name = value.trim();
-    if (name === initial) {
+    if (!allowUnchanged && name === initial) {
       onCancel();
       return;
     }

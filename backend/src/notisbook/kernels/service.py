@@ -5,17 +5,18 @@ swapped for `jupyter_server` without touching the API or the WS protocol.
 """
 
 import asyncio
-import time
 import contextlib
 import logging
 import os
+import posixpath
 import shutil
 import sys
+import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from urllib.parse import urlsplit
 
 from jupyter_client.asynchronous.client import AsyncKernelClient
@@ -26,6 +27,7 @@ from nbformat.v4 import output_from_msg
 
 from ..catalog.store import catalog_db_path
 from ..config import RUNTIME_HOST, Settings
+from ..notebooks.store import StoreError
 from ..notislake import objectstore, settings_store
 from ..notislake.sparkconf import SCOPE_NOTISLAKE, fingerprint, s3a_options, s3a_scope
 from ..notislake.supervisor import NotislakeSupervisor
@@ -33,10 +35,18 @@ from ..runtimes.docker import catalog as docker_catalog
 from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_spec
 from ..runtimes.docker import launch as docker_launch
-from ..runtimes.docker.engine import HOST_NET_HINT, Engine, env_for, use_engine
+from ..runtimes.docker.engine import (
+    HOST_NET_HINT,
+    Engine,
+    _socket_key,
+    engine_label,
+    env_for,
+    use_engine,
+)
 from ..runtimes.docker.service import (
     DOCKER_DOWN_MESSAGE,
     ENGINE_UNSUPPORTED_MESSAGE,
+    INSPECT_TIMEOUT_S,
     ContainerForeign,
     ContainerInfo,
     ContainerMissing,
@@ -58,6 +68,7 @@ from ..runtimes.duckdb.kernelspec import KERNEL_NAME as DUCKDB_KERNEL_NAME
 from ..runtimes.duckdb.kernelspec import METADATA_KEY as DUCKDB_METADATA_KEY
 from ..runtimes.duckdb.kernelspec import is_duckdb_kernel_name
 from ..security import RuntimeGrant, RuntimeTokens
+from ..spark import kernelspec as spark_kernelspec
 from ..spark.bundles import (
     KafkaSet,
     UnsupportedHome,
@@ -67,7 +78,6 @@ from ..spark.bundles import (
     write_log4j2,
     write_spark_defaults,
 )
-from ..spark import kernelspec as spark_kernelspec
 from ..spark.jar_cache import JarCache
 from ..spark.kernelspec import (
     METADATA_KEY,
@@ -82,6 +92,11 @@ from ..spark.kernelspec import (
     legacy_kernels_dir,
     python_usable,
     s3a_plan,
+)
+from ..terminals.environment import (
+    TerminalRuntime,
+    runtime_for_docker,
+    runtime_from_kernelspec,
 )
 from .catalog_hook import build_ensure_code as build_catalog_ensure_code
 from .catalog_hook import build_http_ensure_code as build_catalog_http_ensure_code
@@ -103,6 +118,9 @@ from .sql_cell import (
     build_ensure_code,
 )
 from .sql_cell import build_code as build_sql_code
+
+if TYPE_CHECKING:
+    from ..terminals.service import TerminalService
 
 log = logging.getLogger(__name__)
 
@@ -126,13 +144,16 @@ TRUNCATION_NOTICE = "\n[output truncated: 1 MB limit per cell reached]\n"
 DOCKER_KERNEL_PREFIX = "notisbook-docker-"
 # Limites do ramo Docker: o encerramento do app e o fechamento de sessão não podem ficar presos no CLI.
 DOCKER_KILL_WAIT = 10.0
-START_TIMEOUT_MESSAGE = (
-    "O kernel Docker não respondeu ao iniciar. No Docker Desktop, ative Settings › Resources › Network › "
-    "Enable host networking (4.34+), clique em Apply and restart e tente de novo."
+START_TIMEOUT_MESSAGE = f"O kernel Docker não respondeu ao iniciar. {HOST_NET_HINT}"
+START_TIMEOUT_NEUTRAL_MESSAGE = (
+    "O kernel Docker não respondeu ao iniciar. Verifique se o Docker e o container do runtime estão em "
+    "execução e tente de novo."
 )
 DOCKER_SWEEP_WAIT = 25.0
 DOCKER_STOP_WAIT = 25.0
 DOCKER_ELSEWHERE_WAIT = 5.0
+# Folga mínima do prazo para ainda valer abrir mais uma sonda.
+DOCKER_ELSEWHERE_MIN_PROBE_S = 0.2
 DOCKER_STOP_SKIPPED = (
     TimeoutError,
     ContainerMissing,
@@ -221,6 +242,32 @@ class DockerRuntimeError(Exception):
         self.message = message
 
 
+class PathInUse(DockerRuntimeError):
+    """Rename em andamento sob o caminho: nova sessão recusada por ora.
+
+    Herda de `DockerRuntimeError` para que `POST /api/sessions` a devolva como 409 sem um ramo novo.
+    """
+
+    def __init__(self, message: str = "Path is in use by a running session") -> None:
+        super().__init__(409, message)
+
+
+@dataclass(frozen=True)
+class _RenameBarrier:
+    old: str
+    targets: tuple[Path, ...]
+
+
+def _renamed(candidate: str, old: str, new: str) -> str | None:
+    """`new` mais o sufixo quando `candidate` é `old` ou está dentro dele (ambos já limpos); senão None."""
+    cand = posixpath.normpath(candidate)
+    if cand == old:
+        return new
+    if cand.startswith(old + "/"):
+        return new + cand[len(old) :]
+    return None
+
+
 @dataclass
 class _Pending:
     cell_id: str
@@ -293,6 +340,8 @@ class KernelSession:
     blocked: bool = False
     # Caminho absoluto resolvido do notebook no momento da criação (base de has_session_under).
     target: Path | None = None
+    # Pasta de trabalho do kernel; o restart a repassa para que acompanhe o rename da pasta do notebook.
+    cwd: Path | None = None
     # Pasta de extensões do DuckDB (derivada do home injetado no KernelService).
     duckdb_ext_dir: str = ""
     # Snippet that installs the catalog hook (paths derived from the home injected in KernelService).
@@ -454,7 +503,7 @@ class KernelSession:
             await self.set_state("idle")
 
     async def _explain_docker_start_failure(self) -> None:
-        """Kernel Docker sob Desktop que não respondeu: acrescenta a dica de host networking, salvo se a sonda a descarta."""
+        """Kernel Docker sob Desktop que não respondeu: a dica de host networking só vem com a sonda `disabled`."""
         probe = self.docker_host_net
         if probe is None or self.closing:
             return
@@ -465,7 +514,8 @@ class KernelSession:
         if status == "ok":
             return
         log.warning("docker kernel of session %s did not become ready (host networking: %s)", self.session_id, status)
-        await self.emit(ErrorEvent(code="kernel_start_timeout", message=START_TIMEOUT_MESSAGE))
+        message = START_TIMEOUT_MESSAGE if status == "disabled" else START_TIMEOUT_NEUTRAL_MESSAGE
+        await self.emit(ErrorEvent(code="kernel_start_timeout", message=message))
 
     async def _install_display(self, client: AsyncKernelClient) -> None:
         """Start the readers and install the DataFrame renderer and catalog hook with a silent execute.
@@ -683,7 +733,8 @@ class KernelSession:
                 await self._abort_pending()
                 await self._close_channels()
                 self.issue_runtime_token()  # o kernel novo recebe um token novo; o do kernel antigo morre aqui
-                await self.manager.restart_kernel(now=True)
+                restart_args: dict[str, Any] = {} if self.cwd is None else {"cwd": str(self.cwd)}
+                await self.manager.restart_kernel(now=True, **restart_args)
                 self._open_channels()
             except Exception:
                 log.exception("restart failed for session %s", self.session_id)
@@ -698,23 +749,24 @@ class KernelSession:
 
     async def close(self) -> None:
         async with self._lock:
-            self.closing = True
-            self.sink = None
-            if self.runtime_tokens is not None:
-                self.runtime_tokens.revoke(self.session_id)
-            for task in list(self._bg_tasks):
-                task.cancel()
-            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
-            await self._close_channels()
             try:
-                await self.manager.shutdown_kernel(now=False)
-            except Exception:
-                log.warning("graceful shutdown failed for %s; killing", self.session_id, exc_info=True)
-                with contextlib.suppress(Exception):
-                    await self.manager.shutdown_kernel(now=True)
-            try:
+                self.closing = True
+                self.sink = None
+                if self.runtime_tokens is not None:
+                    self.runtime_tokens.revoke(self.session_id)
+                for task in list(self._bg_tasks):
+                    task.cancel()
+                await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+                await self._close_channels()
+                try:
+                    await self.manager.shutdown_kernel(now=False)
+                except Exception:
+                    log.warning("graceful shutdown failed for %s; killing", self.session_id, exc_info=True)
+                    with contextlib.suppress(Exception):
+                        await self.manager.shutdown_kernel(now=True)
                 await self._reap_docker_kernel()
             finally:
+                # O pin da engine é solto mesmo se qualquer etapa do fechamento falhar ou for cancelada.
                 unpin, self.docker_unpin = self.docker_unpin, None
                 if unpin is not None:
                     unpin()
@@ -744,9 +796,11 @@ class KernelService:
         self._sessions: dict[str, KernelSession] = {}
         self._starting: dict[str, str] = {}  # session_id -> kernel_name while `start` is pending
         self._starting_paths: dict[str, Path | None] = {}  # session_id -> resolved target while `start` is pending
+        self._rename_barriers: list[_RenameBarrier] = []
         self._reservations = 0
         self._docker: DockerRuntimes | None = None
         self._notislake: NotislakeSupervisor | None = None
+        self._terminals: TerminalService | None = None
         self._sweep_task: asyncio.Task[None] | None = None
         self.runtime_tokens = RuntimeTokens()
         self._port = port
@@ -903,6 +957,14 @@ class KernelService:
         self._docker = docker
         docker.bind_port(self._port)
 
+    def bind_terminals(self, terminals: "TerminalService") -> None:
+        """Liga o serviço de terminais: terminal aberto conta como sessão nas travas `has_session`/`has_any_session`."""
+        self._terminals = terminals
+
+    async def close_detached_terminals(self, kernel_names: Collection[str] | None = None) -> int:
+        """Encerra os terminais sem viewer (de `kernel_names`, ou todos) antes das travas de troca de raiz/remoção."""
+        return 0 if self._terminals is None else await self._terminals.close_detached(kernel_names)
+
     def bind_notislake(self, notislake: NotislakeSupervisor | None) -> None:
         """Liga o supervisor do storage; sem ele (testes, uso embutido) `create` não consulta o estado."""
         self._notislake = notislake
@@ -911,6 +973,12 @@ class KernelService:
         """Agenda a varredura de kernels órfãos nos containers do app; sessões Docker esperam por ela."""
         if self._docker is not None:
             self._sweep_task = asyncio.ensure_future(self._sweep_docker_orphans())
+
+    async def wait_docker_sweep(self) -> None:
+        """Espera a varredura de órfãos do boot, se ainda em curso (limitada por `DOCKER_SWEEP_WAIT`)."""
+        sweep = self._sweep_task
+        if sweep is not None and not sweep.done():
+            await asyncio.shield(sweep)
 
     async def _sweep_docker_orphans(self) -> None:
         try:
@@ -969,6 +1037,9 @@ class KernelService:
                     )
                 except ContainerMissing:  # normal: o container só existe na engine em que foi instalado
                     continue
+                except ContainerForeign:  # container de outra pasta de dados: também normal, não é aviso
+                    log.debug("container %s (%s) belongs to another data folder; not stopped", runtime.container, engine.id)
+                    continue
                 except DOCKER_STOP_SKIPPED as exc:  # Docker fora do ar, timeout: nada a parar
                     log.warning(
                         "container %s was not stopped at shutdown (%s): %s", runtime.container, engine.id, type(exc).__name__
@@ -983,9 +1054,7 @@ class KernelService:
         docker = self._docker
         if docker is None:
             raise DockerRuntimeError(503, "Runtime Docker indisponível neste servidor")
-        sweep = self._sweep_task
-        if sweep is not None and not sweep.done():
-            await asyncio.shield(sweep)
+        await self.wait_docker_sweep()
         engine = await asyncio.to_thread(docker.engines.resolve)
         if engine is not None and engine.id == "other":
             raise DockerRuntimeError(409, ENGINE_UNSUPPORTED_MESSAGE)
@@ -993,7 +1062,8 @@ class KernelService:
             docker.forget_host_net()
             raise DockerRuntimeError(503, docker.engines.config_error or DOCKER_DOWN_MESSAGE)
         with use_engine(engine):
-            installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
+            registration = await asyncio.to_thread(self._read_docker_registration, runtime)
+            installed = docker_spec.installed_engine(registration)
             info = await self._inspect_docker(runtime, engine, installed)
             plan = await self._check_docker_mounts(docker, info, engine)
             self._refuse_if_mutating(docker, runtime)
@@ -1108,11 +1178,14 @@ class KernelService:
             return None
         deadline = time.monotonic() + DOCKER_ELSEWHERE_WAIT
         for other in docker.engines.survey(deadline).reachable:
-            if other.docker_host == engine.docker_host:
+            if _socket_key(other.docker_host) == _socket_key(engine.docker_host):
                 continue
+            remaining = deadline - time.monotonic()
+            if remaining <= DOCKER_ELSEWHERE_MIN_PROBE_S:
+                break
             try:
                 with use_engine(other):
-                    info = inspect_container(runtime)
+                    info = inspect_container(runtime, timeout=min(INSPECT_TIMEOUT_S, remaining))
             except docker_cli.DockerError:
                 continue
             if info is not None and info.owned_by(runtime) and mounted_from(info, self._home):
@@ -1131,17 +1204,24 @@ class KernelService:
                 # Nunca `docker start` às cegas: o container instalado vive em outra engine.
                 raise DockerRuntimeError(
                     409,
-                    f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id}: "
+                    f"O runtime Docker foi instalado em {engine_label(installed_engine)}; a engine atual é {engine.label}: "
                     "instale ou recrie o runtime aqui (Settings › Runtimes)",
                 )
             if not (info.owned_by(runtime) and mounted_from(info, self._home)):
                 raise DockerRuntimeError(
                     409,
-                    f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id} e o container "
+                    f"O runtime Docker foi instalado em {engine_label(installed_engine)}; a engine atual é {engine.label} e o container "
                     f"{runtime.container} nela não é deste Notisbook/pasta de dados: "
                     "instale ou recrie o runtime aqui (Settings › Runtimes)",
                 )
             # Container nosso desta pasta na engine atual: `_refresh_docker_spec` regrava o kernelspec com ela.
+        if installed_engine == "unknown" and info is not None and info.owned_by(runtime) and not mounted_from(info, self._home):
+            # Sem engine registrada, só se regrava o kernelspec para um container desta pasta de dados.
+            raise DockerRuntimeError(
+                409,
+                f"O container {runtime.container} em {engine.label} não é deste Notisbook/pasta de dados: "
+                "instale ou recrie o runtime aqui (Settings › Runtimes)",
+            )
         if info is None and installed_engine == "unknown":
             # Kernelspec anterior ao campo `engine`: o container pode estar na outra engine (ex.: Colima).
             found = await asyncio.to_thread(self._find_elsewhere, runtime, engine)
@@ -1151,11 +1231,13 @@ class KernelService:
                     f"O runtime Docker foi instalado em {found}; a engine atual é {engine.label}: "
                     "instale ou recrie o runtime aqui (Settings › Runtimes)",
                 )
+            opposite = "desktop" if engine.id == "colima" else "colima"
+            override = f"NOTISBOOK_DOCKER_ENGINE={opposite}"
             raise DockerRuntimeError(
                 409,
                 f"O container {runtime.container} não existe na engine atual ({engine.label}): use Recriar no runtime "
-                "Docker (Settings › Runtimes). Se ele foi instalado em outra engine, defina "
-                "NOTISBOOK_DOCKER_ENGINE=colima para forçar o Colima",
+                f"Docker (Settings › Runtimes). Se ele foi instalado em outra engine, defina {override} "
+                f"para forçar {engine_label(opposite)}",
             )
         if info is None:
             raise DockerRuntimeError(
@@ -1322,6 +1404,38 @@ class KernelService:
             return DUCKDB_KERNEL_NAME
         return managed[0].kernel_name
 
+    def refuse_terminal_if_mutating(self, kernel_name: str) -> str:
+        """Resolve o alias e aplica a recusa Docker do `create` (container em instalação/recriação); devolve o nome.
+
+        Síncrono de propósito: o chamador reserva a sessão de terminal sem await depois daqui.
+        Levanta `DockerRuntimeError` (409).
+        """
+        kernel_name = self.resolve_kernel_name(kernel_name)
+        docker_runtime = docker_catalog.by_kernel_name(kernel_name)
+        if docker_runtime is not None and self._docker is not None:
+            self._refuse_if_mutating(self._docker, docker_runtime)
+        return kernel_name
+
+    async def terminal_runtime(self, kernel_name: str) -> TerminalRuntime:
+        """Runtime que o terminal ativa para `kernel_name` (kernel.json do Spark/DuckDB, ou o Glue); nada é iniciado.
+
+        Mesmas recusas do `create`: `KernelNotFound` e `RuntimeNotInstalled`. O alias `duckdb` é resolvido.
+        """
+        kernel_name = self.resolve_kernel_name(kernel_name)
+        if kernel_name not in self._managed_kernel_names():
+            raise self._unmanaged_error(kernel_name)
+        if (docker_runtime := docker_catalog.by_kernel_name(kernel_name)) is not None:
+            return runtime_for_docker(docker_runtime)
+        try:
+            spec = await asyncio.to_thread(self._specs.get_kernel_spec, kernel_name)
+        except NoSuchKernel as exc:
+            raise KernelNotFound(kernel_name) from exc
+        if not self._interpreter_ready(spec):
+            raise RuntimeNotInstalled(kernel_name)
+        metadata = getattr(spec, "metadata", None)
+        kind = "duckdb" if runtime_kind(kernel_name, metadata, docker=False) == "duckdb" else "spark"
+        return runtime_from_kernelspec(kernel_name, kind, list(spec.argv), getattr(spec, "env", None), metadata)
+
     async def create(
         self, path: str, kernel_name: str, cwd: Path | None = None, target: Path | None = None
     ) -> KernelSession:
@@ -1330,6 +1444,10 @@ class KernelService:
         Levanta `ConfigInvalid` (conexão manual inválida) ou `NotislakeUnavailable` (automático sem storage `running`);
         só sessões novas são recusadas. Uma conexão manual válida abre mesmo com o storage local fora.
         """
+        # Recusa antes de qualquer registro: um rename sob o caminho está re-chaveando as sessões.
+        path = posixpath.normpath(path) if path else path
+        if self._barrier_covers(path, target):
+            raise PathInUse
         # Antes de registrar em `_starting`, para `has_session` enxergar o nome real do kernel.
         kernel_name = self.resolve_kernel_name(kernel_name)
         # Sem o metadata do kernelspec (só chega após o await) o DuckDB não é visível; docker e local já se decidem aqui.
@@ -1393,6 +1511,7 @@ class KernelService:
                 kernel_name,
                 manager,
                 target=target,
+                cwd=cwd,
                 duckdb_ext_dir=self._duckdb_ext_dir,
                 # O container nunca toca o catalog.db: no Docker o hook fala com a API do backend (snippet vem do token).
                 catalog_ensure="" if (docker_runtime is not None or local_factory is None) else local_factory(s3a.options, s3a.scope),
@@ -1424,8 +1543,8 @@ class KernelService:
                 session.docker_unpin = resolver.unpin
             try:
                 await session.start(env, cwd)
-            except Exception:
-                await session.close()
+            except BaseException:  # inclui CancelledError: o pin da engine não pode ficar preso
+                await asyncio.shield(session.close())
                 raise
             else:
                 session.blocked = self._reservations > 0
@@ -1437,7 +1556,7 @@ class KernelService:
 
     def has_any_session(self) -> bool:
         """True when any session is active or still starting."""
-        return bool(self._sessions or self._starting)
+        return bool(self._sessions or self._starting) or (self._terminals is not None and self._terminals.has_any())
 
     def has_busy_session(self) -> bool:
         """True quando algum kernel executa uma célula ou tem uma já enviada e ainda sem resposta."""
@@ -1490,10 +1609,83 @@ class KernelService:
         except OSError:
             return False
 
+    def _barrier_covers(self, path: str, target: Path | None) -> bool:
+        return any(
+            _renamed(path, b.old, "") is not None
+            or (target is not None and any(self._covers(w, target) for w in b.targets))
+            for b in self._rename_barriers
+        )
+
+    def rename_in_progress(self, path: str) -> bool:
+        """True quando um rename em curso cobre `path` (relativo à raiz); terminais e kernels novos o recusam."""
+        return self._barrier_covers(path, None)
+
+    def _refuse_rename(self, old: str, targets: tuple[Path, ...]) -> None:
+        """Levanta `PathInUse` se algo sob o caminho não pode ser re-chaveado agora. Sem await."""
+        if any(
+            _renamed(old, b.old, "") is not None
+            or _renamed(b.old, old, "") is not None
+            or any(self._covers(w, t) or self._covers(t, w) for w in targets for t in b.targets)
+            for b in self._rename_barriers
+        ):
+            raise PathInUse
+        if any(t is not None and any(self._covers(w, t) for w in targets) for t in self._starting_paths.values()):
+            raise PathInUse
+        if self._terminals is not None and self._terminals.reserved_where(lambda nb: _renamed(nb, old, "") is not None):
+            raise PathInUse
+        for session in self._sessions.values():
+            by_path = _renamed(session.path, old, "") is not None
+            by_target = session.target is not None and any(self._covers(w, session.target) for w in targets)
+            restarting = session.state == "restarting" or session._restarting
+            # Só casar pelo caminho resolvido é um alias (symlink): a sessão não pode ser re-chaveada com segurança.
+            if (restarting and (by_path or by_target)) or (by_target and not by_path):
+                raise PathInUse
+
+    @contextlib.contextmanager
+    def rename_barrier(self, old: str, targets: Iterable[Path]) -> Iterator[None]:
+        """Recusa sessões novas sob `old` enquanto durar o bloco; levanta `PathInUse` se já há algo impedindo.
+
+        Checagem e instalação ficam sem await entre si. O chamador renomeia no disco dentro do bloco e, se der
+        certo, chama `rekey_paths` ainda dentro dele.
+        """
+        barrier = _RenameBarrier(old, tuple(targets))
+        self._refuse_rename(barrier.old, barrier.targets)
+        self._rename_barriers.append(barrier)
+        try:
+            yield
+        finally:
+            self._rename_barriers.remove(barrier)
+
+    def rekey_paths(self, old: str, new: str, resolve: Callable[[str], Path], fallback_cwd: Path) -> int:
+        """Aponta kernels e terminais de `old` (ou de dentro dele) para `new`; devolve quantas sessões mudaram.
+
+        Chamar sem await depois do rename no disco, dentro de `rename_barrier`. O kernel mantém o processo; só
+        `path`, `target` e `cwd` (usado no próximo restart) acompanham o novo caminho.
+        """
+        changed = 0
+        for session in self._sessions.values():
+            renamed = _renamed(session.path, old, new)
+            if renamed is None:
+                continue
+            session.path = renamed
+            changed += 1
+            try:
+                target = resolve(renamed)
+            except StoreError:
+                continue
+            session.target = target
+            cwd = target if target.is_dir() else target.parent
+            session.cwd = cwd if cwd.is_dir() else fallback_cwd
+        if self._terminals is not None:
+            changed += self._terminals.rekey_notebooks(lambda nb: _renamed(nb, old, new))
+        return changed
+
     def has_session(self, kernel_name: str) -> bool:
         """True when a session of this kernel is active or still starting."""
-        return kernel_name in self._starting.values() or any(
-            s.kernel_name == kernel_name for s in self._sessions.values()
+        return (
+            kernel_name in self._starting.values()
+            or any(s.kernel_name == kernel_name for s in self._sessions.values())
+            or (self._terminals is not None and self._terminals.has_session(kernel_name))
         )
 
     def get(self, session_id: str) -> KernelSession:

@@ -4,6 +4,9 @@
  *
  * `generation` sobe a cada `reset` (troca da pasta raiz): respostas em voo da geração
  * anterior são descartadas em vez de repovoar a árvore com a raiz antiga.
+ *
+ * `refreshOpen` é a recarga automática (foco da janela / intervalo com terminal aberto): silenciosa
+ * (sem estado "loading"), uma por vez, e só grava quando a listagem mudou — expansão e seleção ficam.
  */
 import { create } from "zustand";
 import { errorMessage, listDir, type ContentEntry } from "../api";
@@ -43,6 +46,19 @@ function omitUnder<T>(record: Record<string, T>, base: string): Record<string, T
 const latest = new Map<string, number>();
 let seq = 0;
 
+/** Recarga automática em andamento: chamadas durante ela reaproveitam a mesma promessa. */
+let refreshing: Promise<void> | null = null;
+
+function sameEntries(a: ContentEntry[], b: ContentEntry[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((e, i) => {
+      const o = b[i];
+      return o !== undefined && e.path === o.path && e.name === o.name && e.type === o.type && e.mtime === o.mtime && e.size === o.size;
+    })
+  );
+}
+
 interface TreeState {
   expanded: Record<string, true>;
   dirs: Record<string, DirState>;
@@ -58,6 +74,13 @@ interface TreeState {
   toggle: (dir: string) => void;
   /** Recarrega a raiz e as pastas expandidas; descarta as demais para refazer o fetch ao expandir. */
   reloadAll: () => void;
+  /**
+   * Recarga automática: relista, por nível, a raiz e as pastas expandidas que a pasta-pai ainda
+   * lista, sem marcar "loading" e sem descartar nada. Pula pastas com recarga explícita em voo e
+   * ignora erros (mantém a listagem anterior). Não roda duas ao mesmo tempo; nada faz antes de a
+   * raiz carregar.
+   */
+  refreshOpen: () => Promise<void>;
   /** Expande `dir` e cada ancestral (recarrega cada um; a listagem anterior segue visível). */
   expandTo: (dir: string) => void;
   /** Esquece expansão, listagem e seleção de `path` e de tudo sob ele (renomeado/excluído). */
@@ -120,6 +143,47 @@ export const useNotebookTree = create<TreeState>((set, get) => ({
     }));
     void reload("");
     for (const dir of Object.keys(expanded)) void reload(dir);
+  },
+
+  refreshOpen: () => {
+    if (refreshing) return refreshing;
+    if (!get().dirs[""]) return Promise.resolve();
+    const { generation } = get();
+
+    const refreshDir = async (dir: string) => {
+      // Recarga explícita (Reload, expandir, criar…) em voo: ela grava o resultado.
+      if (get().dirs[dir]?.status === "loading") return;
+      const ticket = ++seq;
+      latest.set(dir, ticket);
+      try {
+        const entries = sortEntries(await listDir(dir));
+        if (get().generation !== generation || latest.get(dir) !== ticket) return;
+        set((s) => {
+          const prev = s.dirs[dir];
+          if (prev?.status === "ready" && sameEntries(prev.entries, entries)) return s;
+          const sel = s.selected;
+          const gone = sel !== null && dirname(sel.path) === dir && !entries.some((e) => e.path === sel.path);
+          return { dirs: { ...s.dirs, [dir]: { entries, status: "ready", error: null } }, selected: gone ? null : sel };
+        });
+      } catch {
+        // Falha transitória (ou pasta removida por fora): mantém a listagem atual; a próxima volta tenta de novo.
+      }
+    };
+
+    refreshing = (async () => {
+      let level = [""];
+      while (level.length > 0) {
+        await Promise.all(level.map(refreshDir));
+        const { generation: now, expanded, dirs } = get();
+        if (now !== generation) return;
+        level = level.flatMap((dir) =>
+          (dirs[dir]?.entries ?? []).filter((e) => e.type === "dir" && expanded[e.path]).map((e) => e.path),
+        );
+      }
+    })().finally(() => {
+      refreshing = null;
+    });
+    return refreshing;
   },
 
   expandTo: (dir) => {

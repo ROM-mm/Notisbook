@@ -6,7 +6,7 @@
 import { useState } from "react";
 import { ApiError } from "../../api/http";
 import type { DockerRuntime, SessionInfo } from "../../api/types";
-import { containerState, DockerDetailsDialog, dockerError, staleText } from "./DockerDetailsDialog";
+import { containerState, DockerDetailsDialog, dockerError, otherEngineContainerNote, recreateBlockReason, staleText } from "./DockerDetailsDialog";
 import { CategoryTag } from "./RuntimeCombo";
 import styles from "./Spark.module.css";
 
@@ -31,15 +31,12 @@ export function DockerInstalledRow({ runtime, connectionsDir, sessions, onAction
   const state = containerState(runtime);
   const v = runtime.versions;
   const stale = runtime.mounts?.stale === true;
-  const blocked = using.length > 0 || runtime.busy;
-  const reason = runtime.busy
-    ? "A job is running for this runtime."
-    : using.length > 0
-      ? `In use by ${using.length === 1 ? "1 open notebook" : `${using.length} open notebooks`}: ${using.map((s) => s.path).join(", ")}. Close the tab first.`
-      : null;
+  const reason = recreateBlockReason(runtime, using);
+  const blocked = reason !== null;
 
   const remove = async () => {
-    const msg = `Remove ${runtime.label}?\n\nThe container "${runtime.container_name}" and the kernel registration will be deleted. The image ${runtime.image} is kept, so installing again is fast.`;
+    const other = otherEngineContainerNote(runtime);
+    const msg = `Remove ${runtime.label}?\n\nThe container "${runtime.container_name}" on the current engine and the kernel registration will be deleted. The image ${runtime.image} is kept, so installing again is fast.${other ? `\n\n${other}` : ""}`;
     if (!window.confirm(msg)) return;
     setBusy(true);
     setError(null);
@@ -78,13 +75,14 @@ export function DockerInstalledRow({ runtime, connectionsDir, sessions, onAction
           <div className={styles.staleBox} data-testid="docker-runtime-stale">
             <span>{staleText(runtime)} Recreate it to apply the current settings.</span>
             <span title={reason ?? "Recreate the container with the current folders"}>
-              <button type="button" className="btn" data-testid="docker-runtime-recreate" disabled={blocked || busy || !runtime.available} onClick={() => onRecreate(runtime)}>
+              <button type="button" className="btn" data-testid="docker-runtime-recreate" disabled={blocked || busy} onClick={() => onRecreate(runtime)}>
                 Recreate
               </button>
             </span>
           </div>
         ) : null}
-        {!stale && runtime.mounts?.error ? <p className={styles.notice}>Current folders cannot be mounted: {runtime.mounts.error}</p> : null}
+        {/* Com `stale` só por alias de host faltando o backend ainda preenche `error`: mostra sempre. */}
+        {runtime.mounts?.error ? <p className={styles.notice}>Current folders cannot be mounted: {runtime.mounts.error}</p> : null}
         {error ? (
           <p className={styles.error} data-testid="docker-remove-error">
             {error}
@@ -102,7 +100,7 @@ export function DockerInstalledRow({ runtime, connectionsDir, sessions, onAction
             type="button"
             className={`btn ${styles.dangerBtn}`}
             data-testid="docker-runtime-remove"
-            disabled={blocked || busy || !runtime.available}
+            disabled={blocked || busy}
             aria-label={`Remove ${runtime.label}`}
             onClick={() => void remove()}
           >

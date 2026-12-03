@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..api.lifecycle import RUN_DIR
+from ..config import RUN_DIR
 from .catalog import Integration
 
 APP_WAIT_S = 30.0

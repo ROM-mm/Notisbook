@@ -10,6 +10,7 @@ Com `--check` não grava: sai com 1 se o manifesto divergir dos downloads. Só s
 from __future__ import annotations
 
 import argparse
+import ast
 import gzip
 import hashlib
 import json
@@ -22,6 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "backend" / "src" / "notisbook" / "runtimes" / "duckdb" / "extensions.json"
+BACKEND_PLATFORMS_SOURCE = ROOT / "backend" / "src" / "notisbook" / "runtimes" / "duckdb" / "manifest.py"
 # Mesmos nomes de plataforma do DuckDB que `runtimes/duckdb/manifest.py` devolve em `platform_key()`.
 PLATFORMS = ("osx_arm64", "linux_amd64", "linux_arm64")
 TIMEOUT_S = 60
@@ -33,6 +35,22 @@ _CHUNK = 1024 * 1024
 
 class BuildError(RuntimeError):
     """Falha ao baixar ou ao calcular os hashes de uma extensão."""
+
+
+def backend_platforms() -> set[str]:
+    """Nomes de plataforma de `_DUCKDB_PLATFORMS`, lidos do fonte do backend sem importar `notisbook`."""
+    tree = ast.parse(BACKEND_PLATFORMS_SOURCE.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_DUCKDB_PLATFORMS" for t in node.targets):
+            return set(ast.literal_eval(node.value).values())
+    raise BuildError(f"_DUCKDB_PLATFORMS não encontrado em {BACKEND_PLATFORMS_SOURCE}")
+
+
+def check_platforms() -> None:
+    """Falha se `PLATFORMS` divergir das plataformas que o backend resolve em `platform_key()`."""
+    backend = backend_platforms()
+    if set(PLATFORMS) != backend:
+        raise BuildError(f"PLATFORMS {sorted(PLATFORMS)} diverge de _DUCKDB_PLATFORMS {sorted(backend)}")
 
 
 def url_for(base_url: str, version: str, platform: str, name: str) -> str:
@@ -78,8 +96,20 @@ def compute_all(manifest: dict) -> dict[tuple[str, str, str], dict[str, str]]:
         return dict(pool.map(_compute, jobs))
 
 
+def _reject_unknown_keys(manifest: dict) -> None:
+    """O layout é fechado: chave fora dele seria descartada em silêncio ao regravar o manifesto."""
+    unknown = [k for k in manifest if k not in ("base_url", "versions")]
+    for version, entry in manifest["versions"].items():
+        unknown += [f"{version}.{k}" for k in entry if k != "extensions"]
+        for name, plats in entry["extensions"].items():
+            unknown += [f"{version}.{name}.{k}" for k in plats if k not in PLATFORMS]
+    if unknown:
+        raise BuildError(f"extensions.json tem chaves fora do layout suportado: {', '.join(unknown)}")
+
+
 def render(manifest: dict, computed: dict[tuple[str, str, str], dict[str, str]]) -> str:
     """JSON no layout versionado: uma linha por extensão, plataformas na ordem de `PLATFORMS`."""
+    _reject_unknown_keys(manifest)
     lines = ["{", f'  "base_url": {json.dumps(manifest["base_url"])},', '  "versions": {']
     versions = list(manifest["versions"])
     for vi, version in enumerate(versions):
@@ -109,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        if args.check:
+            check_platforms()
         computed = compute_all(manifest)
         if args.check:
             problems = diff_against(manifest, computed)

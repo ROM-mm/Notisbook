@@ -1,0 +1,22 @@
+/* Complementos da árvore do FILES; a base das linhas vem de FileBrowser.module.css. */
+
+/* Caixa do ícone de arquivo comum: alinha SVGs de traço e ícones de marca (BrandIcon) a 14 px. */
+.fileIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+
+/* Extensão do arquivo comum à direita do nome (legível também com o ícone genérico). */
+.ext {
+  flex: none;
+  padding: 0 var(--space-1);
+  color: var(--color-text-subtle);
+  font-size: var(--font-size-xs);
+}
+
+[data-selected] > .ext {
+  color: var(--color-text-muted);
+}

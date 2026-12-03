@@ -216,7 +216,7 @@ export const useCatalog = create<CatalogState>((set, get) => {
     },
 
     openInfo: (query) => {
-      // O painel de info ocupa a direita: fecha a barra de Notebooks sem zerar `browsing` (fechar o info não a reabre).
+      // O painel de info ocupa a direita: fecha a barra de Notebooks (fechar o info não a reabre).
       useWorkspace.getState().hideRight();
       const info = get().info;
       // Clicar de novo na linha não deve refazer a requisição nem perder a aba atual do painel;
@@ -226,7 +226,7 @@ export const useCatalog = create<CatalogState>((set, get) => {
     },
 
     openCatalogInfo: (name) => {
-      // O painel de info ocupa a direita: fecha a barra de Notebooks sem zerar `browsing` (fechar o info não a reabre).
+      // O painel de info ocupa a direita: fecha a barra de Notebooks (fechar o info não a reabre).
       useWorkspace.getState().hideRight();
       const info = get().info;
       // Mesmo comportamento do Table info: reabrir o mesmo catálogo não relê nem perde a aba; após erro, tenta de novo.

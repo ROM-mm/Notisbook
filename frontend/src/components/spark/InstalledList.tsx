@@ -12,7 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 import { duckdbKernelName, getDuckDBExtensions } from "../../api/duckdb";
 import { ApiError, errorMessage } from "../../api/http";
 import type { DockerRuntime, DockerRuntimes, DuckDBExtensions, DuckDBStatus, InstalledDuckDB, InstalledSpark, SessionInfo, SparkVersions } from "../../api/types";
-import { currentEngine, dockerEngineError, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText } from "./DockerDetailsDialog";
+import { currentEngine, dockerEngineError, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText, inUse, recreateBlockReason } from "./DockerDetailsDialog";
 import { DockerInstalledRow } from "./DockerInstalledRow";
 import { PackagesDialog } from "./PackagesDialog";
 import { CategoryTag, SupportBadge } from "./RuntimeCombo";
@@ -42,8 +42,6 @@ function removeError(err: unknown): string {
     return `The runtime was not fully removed. ${err.message}. Delete what is left manually and try again.`;
   return errorMessage(err);
 }
-
-const inUse = (using: SessionInfo[]) => (using.length === 1 ? "1 open notebook" : `${using.length} open notebooks`);
 
 /** Confirmação + remoção com estado de "Removing…" e erro por linha. */
 function useRemove(onRemove: () => Promise<void>, confirmText: string) {
@@ -262,21 +260,14 @@ function DuckDBRow({ item, sessions, installing, installingVersion, onRemove }: 
 
 /** Runtime instalado em outra engine: mesmo visual do aviso de defasagem, com Recriar na engine atual. */
 function EngineMismatchBox({ runtime, message, sessions, onRecreate }: { runtime: DockerRuntime; message: string; sessions: SessionInfo[]; onRecreate: Props["onDockerRecreate"] }) {
-  const using = sessions.filter((s) => s.kernel_name === runtime.kernel_name);
-  const reason = runtime.busy
-    ? "A job is running for this runtime."
-    : using.length > 0
-      ? `In use by ${inUse(using)}. Close the tab first.`
-      : !runtime.available
-        ? "Docker is not available."
-        : `Create the container of ${runtime.label} on the current engine`;
+  const blockReason = recreateBlockReason(runtime, sessions.filter((s) => s.kernel_name === runtime.kernel_name));
   return (
     <div className={styles.staleBox} data-testid="docker-engine-mismatch" data-runtime={runtime.key}>
       <span>
         {runtime.label}: {message}
       </span>
-      <span title={reason}>
-        <button type="button" className="btn" data-testid="docker-engine-mismatch-recreate" disabled={runtime.busy || using.length > 0 || !runtime.available} onClick={() => onRecreate(runtime)}>
+      <span title={blockReason ?? `Create the container of ${runtime.label} on the current engine`}>
+        <button type="button" className="btn" data-testid="docker-engine-mismatch-recreate" disabled={blockReason !== null} onClick={() => onRecreate(runtime)}>
           Recreate here
         </button>
       </span>

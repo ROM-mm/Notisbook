@@ -1,0 +1,260 @@
+/* Dock de terminal (coluna central do AppShell) e indicador do toggle >_ na barra superior. */
+
+.dock {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 33px;
+  background: var(--color-bg);
+}
+
+/* Maximizado: ocupa a coluna; o notebook acima encolhe a zero (AppShell.module.css). */
+.dock[data-maximized] {
+  flex: 1 1 auto;
+}
+
+.head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  height: 32px;
+  padding-right: var(--space-1);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg-side);
+  font-size: var(--font-size-sm);
+}
+
+.tabs {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: stretch;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+/* Tablist dentro do trilho rolável `.tabs`: não encolhe, para a rolagem continuar no trilho. */
+.tabList {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+}
+
+.tab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px 0 0;
+  border-right: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.tab[data-active] {
+  background: var(--color-bg);
+  color: var(--color-text);
+  box-shadow: inset 0 -2px 0 var(--color-text);
+}
+
+.tabMain {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 4px 0 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tabClose,
+.tabAdd {
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-text-subtle);
+  cursor: pointer;
+}
+
+.tabClose {
+  width: 18px;
+  height: 18px;
+}
+
+.tabAdd {
+  flex: none;
+  width: 30px;
+  border-right: 1px solid var(--color-border);
+}
+
+.tabClose:hover,
+.tabAdd:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+.tabAdd:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Marcador da sessão: verde viva, neutro encerrada/sem canal, perigo sem conexão. */
+.mark {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  background: var(--color-success);
+}
+
+.mark[data-status="detached"],
+.mark[data-status="connecting"],
+.mark[data-status="reconnecting"],
+.mark[data-status="exited"] {
+  background: var(--color-border-strong);
+}
+
+.mark[data-status="replaced"],
+.mark[data-status="error"] {
+  background: var(--color-danger);
+}
+
+/* Badge do diretório inicial (raiz do FILES): a borda tracejada o marca como informativo, não clicável como as abas. */
+.badge {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 22px;
+  padding: 0 var(--space-2);
+  border: 1px dashed var(--color-border-strong);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+
+.badgeIcon {
+  flex: none;
+  color: var(--color-text-muted);
+}
+
+.badgeText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status {
+  flex: none;
+  color: var(--color-text-subtle);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+
+.actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.action {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.action:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+.action:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.chevronUp {
+  transform: rotate(-90deg);
+}
+
+.chevronDown {
+  transform: rotate(90deg);
+}
+
+/* Faixas de erro (pedido recusado) e aviso da sessão (substituída, desconectada…). */
+.error,
+.notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 30px;
+  padding: 2px var(--space-1) 2px var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text);
+  font-size: var(--font-size-xs);
+}
+
+.error {
+  background: var(--color-danger-subtle);
+}
+
+.notice {
+  background: var(--color-warning-subtle);
+}
+
+.message {
+  flex: 1;
+  min-width: 0;
+}
+
+.textBtn {
+  flex: none;
+  height: 22px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.textBtn:hover {
+  background: var(--color-bg-hover);
+}
+
+/* Área do xterm: o hospedeiro precisa de altura definida para o fit. */
+.screen {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  padding: 6px 4px 2px 12px;
+}
+
+.host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.empty {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  color: var(--color-text-subtle);
+  font-size: var(--font-size-sm);
+}

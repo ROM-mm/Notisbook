@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getDockerDetails } from "../../api/docker";
 import { ApiError, errorMessage } from "../../api/http";
-import type { DockerEngine, DockerRuntime, DockerRuntimeDetails, DockerRuntimes, SessionInfo } from "../../api/types";
+import type { DockerEngine, DockerEngineId, DockerRuntime, DockerRuntimeDetails, DockerRuntimes, SessionInfo } from "../../api/types";
 import dlg from "../../styles/dialog.module.css";
 import styles from "./Spark.module.css";
 
@@ -17,7 +17,7 @@ export function formatBytes(bytes: number | null): string | null {
   return `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
 }
 
-const ENGINE_LABEL: Record<string, string> = { desktop: "Docker Desktop", colima: "Colima", other: "unsupported engine" };
+const ENGINE_LABEL: Record<DockerEngineId, string> = { desktop: "Docker Desktop", colima: "Colima", other: "unsupported engine" };
 
 export const ENGINE_UNSUPPORTED = "Detected Docker engine is not supported (Docker Desktop or Colima required).";
 export const HOST_NET_DISABLED =
@@ -28,8 +28,8 @@ export function currentEngine(data: DockerRuntimes | null): DockerEngine | null 
   return data?.runtimes.find((r) => r.engine)?.engine ?? null;
 }
 
-/** Nome da engine a partir do id gravado no kernelspec. */
-export function engineLabel(id: string): string {
+/** Nome da engine a partir do id gravado no kernelspec; o `?? id` cobre id novo vindo do backend. */
+export function engineLabel(id: DockerEngineId): string {
   return ENGINE_LABEL[id] ?? id;
 }
 
@@ -45,12 +45,37 @@ export function engineText(engine: DockerEngine): string {
   return engineName(engine);
 }
 
+/** Engine de instalação quando difere da atual; `unknown` (kernelspec antigo) conta como igual. */
+function otherInstallEngine(rt: DockerRuntime): DockerEngineId | null {
+  const installed = rt.installed_engine;
+  if (!installed || installed === "unknown" || !rt.engine || installed === rt.engine.id) return null;
+  return installed;
+}
+
 /** Instalado em outra engine que a atual; `unknown` (kernelspec antigo) não gera aviso. */
 export function engineMismatch(rt: DockerRuntime): string | null {
-  const installed = rt.installed_engine;
-  const engine = rt.engine;
-  if (!installed || installed === "unknown" || !engine || installed === engine.id) return null;
-  return `Installed on ${engineLabel(installed)}; the current engine is ${engineName(engine)}. Install or recreate it here to use it.`;
+  const installed = otherInstallEngine(rt);
+  if (!installed || !rt.engine) return null;
+  return `Installed on ${engineLabel(installed)}; the current engine is ${engineName(rt.engine)}. Install or recreate it here to use it.`;
+}
+
+/** Remove/Recriar só alcançam a engine atual: avisa que o container da engine de instalação fica lá. */
+export function otherEngineContainerNote(rt: DockerRuntime): string | null {
+  const installed = otherInstallEngine(rt);
+  if (!installed) return null;
+  return `The container "${rt.container_name}" on ${engineLabel(installed)} is not removed; remove it there if you no longer need it.`;
+}
+
+/** Plural único de "N open notebooks" para os textos de bloqueio por sessão aberta. */
+export const inUse = (using: SessionInfo[]) => (using.length === 1 ? "1 open notebook" : `${using.length} open notebooks`);
+
+/** Por que Recriar (e Remover) está bloqueado: job rodando, notebook aberto ou Docker fora; null se liberado. */
+export function recreateBlockReason(rt: DockerRuntime, using: SessionInfo[]): string | null {
+  if (rt.busy) return "A job is running for this runtime.";
+  if (using.length > 0)
+    return `In use by ${inUse(using)}: ${using.map((s) => s.path).join(", ")}. Close the tab first.`;
+  if (!rt.available) return "Docker is not available.";
+  return null;
 }
 
 /** `NOTISBOOK_DOCKER_ENGINE` inválido: prefere o `engine_error` do topo da resposta e cai para o de algum runtime. */
@@ -166,7 +191,7 @@ export function DockerDetailsDialog({ runtime, connectionsDir, sessions, onActio
 
   const rt = details ?? runtime;
   const running = !!rt.container?.running;
-  const blockReason = sessions.length > 0 ? `In use by ${sessions.length === 1 ? "1 open notebook" : `${sessions.length} open notebooks`}. Close the tab first.` : rt.busy ? "A job is running for this runtime." : null;
+  const blockReason = sessions.length > 0 ? `In use by ${inUse(sessions)}. Close the tab first.` : rt.busy ? "A job is running for this runtime." : null;
   const packages = useMemo(() => {
     const q = filter.trim().toLowerCase();
     const all = details?.packages ?? [];

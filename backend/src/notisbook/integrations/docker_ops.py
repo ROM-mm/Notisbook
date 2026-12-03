@@ -1,4 +1,4 @@
-"""Operações Docker de uma integração, sempre na engine informada pelo app aberto.
+"""Operações Docker de uma integração, sempre na engine passada ao construtor (a informada pelo app aberto).
 
 Todo `docker` roda com o ambiente da engine (`env_for`), nunca com o `DOCKER_HOST`/contexto do terminal. Só se
 toca container com as labels de dono (`notisbook.integration` + `notisbook.home` deste home); um container de mesmo
@@ -142,6 +142,12 @@ class DockerOps:
                 f"Já existe um container chamado {self._integration.container} que não é deste Notisbook; "
                 "ele não foi alterado. Renomeie ou remova esse container e tente de novo."
             )
+
+    def require_owned(self) -> None:
+        """`ForeignContainerError` se há container com o nome da integração que não é nosso; sem container, nada."""
+        state = self.inspect_container()
+        if state is not None:
+            self._require_owned(state)
 
     def exec_in_container(self, command: list[str], *, timeout: float, input_text: str | None = None) -> cli.CliResult:
         """`docker exec` no container, só se for o nosso e estiver em execução (nunca em container alheio).
