@@ -13,5 +13,5 @@ export const SHORTCUTS: [string, string][] = [
   ["⌘B / Ctrl+B", "Toggle left panel"],
   ["⌥⌘B / Ctrl+Alt+B", "Toggle right panel"],
   ["⌃` / Ctrl+`", "Toggle terminal panel"],
-  ["⌘, / Ctrl+,", "Open Appearance settings"],
+  ["⌘, / Ctrl+,", "Open Settings"],
 ];

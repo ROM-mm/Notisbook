@@ -1,12 +1,11 @@
 /**
- * Settings (rota `/settings`; `/spark` é alias legado).
- * Seção "Runtimes": pré-requisitos/JDKs, instalação a partir do
- * catálogo com progresso ao vivo e versões instaladas.
+ * Conteúdo da aba Runtimes da janela Settings (`SettingsDialog`; URL `/settings`, `/spark` é alias legado):
+ * pré-requisitos/JDKs, instalação a partir do catálogo com progresso ao vivo e versões instaladas.
  */
 import { SparkSettings } from "../spark/SparkSettings";
-import styles from "./SettingsPage.module.css";
+import styles from "./SettingsSection.module.css";
 
-export function SettingsPage() {
+export function RuntimesSettings() {
   return (
     <div className={styles.page} data-testid="settings-page">
       <section className={styles.section} aria-labelledby="settings-spark-title" data-testid="settings-spark">

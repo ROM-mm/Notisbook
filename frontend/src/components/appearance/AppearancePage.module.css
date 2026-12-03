@@ -1,6 +1,6 @@
 /* Segue a fonte de Interface aplicada (--font-sans) e reaproveita a base da tela Runtimes. */
 .page {
-  composes: page from "../settings/SettingsPage.module.css";
+  composes: page from "../settings/SettingsSection.module.css";
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
@@ -18,16 +18,16 @@
 }
 
 .header {
-  composes: header from "../settings/SettingsPage.module.css";
+  composes: header from "../settings/SettingsSection.module.css";
 }
 
 /* A .title de Runtimes usa var(--font-sans), a mesma fonte que a .page aplica aqui. */
 .title {
-  composes: title from "../settings/SettingsPage.module.css";
+  composes: title from "../settings/SettingsSection.module.css";
 }
 
 .text {
-  composes: text from "../settings/SettingsPage.module.css";
+  composes: text from "../settings/SettingsSection.module.css";
 }
 
 .block {

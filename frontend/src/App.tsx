@@ -2,7 +2,7 @@
  * Raiz da aplicação: autentica (cookie via `?token=`) e monta o layout
  * (`AppShell`: header, abas, painel lateral, conteúdo).
  *
- * Conteúdo por rota (`state/router.ts`):
+ * Conteúdo por tela (`route` em `state/router.ts`):
  * - "files"      → Home limpa (marca, Get started sem runtime, Examples, ações, Your notebooks),
  *                  SEM `AppShell`, só na primeira abertura da aba do navegador (o reload não a
  *                  repete); depois, `AppShell` com o meio vazio
@@ -10,8 +10,10 @@
  * - "document"   → aba do documento de texto (abre se preciso) com components/editor/DocumentPage;
  *                  sem kernel nem terminal próprios: o dock mostra o do último notebook ativo
  *                  ou, sem notebook aberto, o shell da raiz do FILES (`dockTerminal`)
- * - "settings"   → components/settings/SettingsPage ("Runtimes")
- * - "appearance" → components/appearance/AppearancePage (fontes; ⌘, abre de qualquer tela)
+ *
+ * Rotas de Settings (`/settings`, `/settings/appearance`, `/spark`) abrem a janela Settings (SettingsDialog)
+ * por cima da tela, que segue montada; ⌘, abre de qualquer tela. Ao fechá-la, a Home relê os runtimes
+ * (`onSettingsClose`); o seletor de kernel das abas os relê ao instalar/remover e ao abrir.
  */
 import { lazy, Suspense, useEffect, useState } from "react";
 import { bootstrapAuth, errorMessage, type Kernelspec, listKernelspecs, type Sample } from "./api";
@@ -20,13 +22,13 @@ import { AppShell } from "./components/shell/AppShell";
 import shellStyles from "./components/shell/AppShell.module.css";
 import { HomeBrandMark } from "./components/shell/icons";
 import { Placeholder, StatusScreen } from "./components/shell/StatusScreen";
-import { AppearancePage } from "./components/appearance/AppearancePage";
-import { SettingsPage } from "./components/settings/SettingsPage";
+import { SettingsDialog } from "./components/settings/SettingsDialog";
 import { basename, joinPath, NOTEBOOK_EXT, notebookTitle } from "./lib/paths";
 import { useRecent } from "./state/recent";
 import { useFiles } from "./state/files";
 import { useNotebookTree } from "./state/notebookTree";
-import { openAppearance, openNotebook, openSettings, type Route, useRouter } from "./state/router";
+import { openNotebook, openSettings, type ScreenRoute, useRouter } from "./state/router";
+import { onSettingsClose, openSettingsWindow } from "./state/settings";
 import { useSystemResources } from "./state/systemResources";
 import {
   createUntitledNotebook,
@@ -74,13 +76,13 @@ export function App() {
     };
   }, []);
 
-  // ⌘, (Ctrl+, fora do Mac) abre Appearance de qualquer tela (inclusive o início, sem AppShell).
+  // ⌘, (Ctrl+, fora do Mac) abre a janela Settings de qualquer tela (inclusive o início, sem AppShell).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = isMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       if (e.key !== "," || !mod || e.altKey || e.shiftKey) return;
       e.preventDefault();
-      if (!e.repeat) openAppearance();
+      if (!e.repeat) openSettingsWindow();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
@@ -98,7 +100,13 @@ export function App() {
     case "error":
       return <StatusScreen title="Server unavailable">{boot.message}</StatusScreen>;
     case "ready":
-      return <Workspace route={route} />;
+      // A janela Settings fica ao lado da tela: abrir e fechar não a remonta.
+      return (
+        <>
+          <Workspace route={route} />
+          <SettingsDialog />
+        </>
+      );
   }
 }
 
@@ -123,13 +131,21 @@ function engineLabel(sample: Sample): string {
   return /glue/i.test(`${sample.kernel_name} ${sample.display_name}`) ? "AWS Glue" : "Docker";
 }
 
+/** Quantas vezes a janela Settings fechou desde a montagem (dependência de efeito para reler os runtimes). */
+function useSettingsCloses(): number {
+  const [closes, setCloses] = useState(0);
+  useEffect(() => onSettingsClose(() => setCloses((n) => n + 1)), []);
+  return closes;
+}
+
 /**
- * Kernelspecs instalados, buscados uma vez na montagem da Home (não dependem da raiz).
- * Falha liga `specsFailed` (status dos runtimes desconhecido).
+ * Kernelspecs instalados, buscados na montagem da Home e a cada fechamento da janela Settings (não dependem
+ * da raiz). Falha liga `specsFailed` (status dos runtimes desconhecido).
  */
 function useKernelspecs(): { specs: Loaded<Kernelspec>; specsFailed: boolean } {
   const [specs, setSpecs] = useState<Loaded<Kernelspec>>(null);
   const [specsFailed, setSpecsFailed] = useState(false);
+  const settingsCloses = useSettingsCloses();
   useEffect(() => {
     const ctrl = new AbortController();
     listKernelspecs(ctrl.signal)
@@ -143,7 +159,7 @@ function useKernelspecs(): { specs: Loaded<Kernelspec>; specsFailed: boolean } {
         setSpecs([]);
       });
     return () => ctrl.abort();
-  }, []);
+  }, [settingsCloses]);
   return { specs, specsFailed };
 }
 
@@ -330,7 +346,7 @@ function Home({ dir }: { dir: string }) {
   );
 }
 
-function Workspace({ route }: { route: Route }) {
+function Workspace({ route }: { route: ScreenRoute }) {
   const ensureTab = useWorkspace((s) => s.ensureTab);
   const ensureDocumentTab = useWorkspace((s) => s.ensureDocumentTab);
   const tabs = useWorkspace((s) => s.tabs);
@@ -364,11 +380,7 @@ function Workspace({ route }: { route: Route }) {
   const terminal = dockTerminal(route);
 
   let content;
-  if (route.view === "settings") {
-    content = <SettingsPage />;
-  } else if (route.view === "appearance") {
-    content = <AppearancePage />;
-  } else if (route.view === "files") {
+  if (route.view === "files") {
     content = null;
   } else if (route.view === "document") {
     content = doc ? (

@@ -1,9 +1,11 @@
 /**
  * Settings → Runtimes: pré-requisitos, instalar pelo combo único (Spark local, DuckDB ou
  * runtime Docker) com progresso ao vivo, e a lista Installed unificada com Config e remoção.
- * Com `?runtime=<k>` na rota (local|docker|duckdb), rola até Install e pré-seleciona no combo o
- * item recomendado da categoria do runtime; se a categoria já está toda instalada, rola até
- * Installed. A seção alvo fica destacada por alguns segundos.
+ * Com `?runtime=<k>` na URL da janela Settings (local|docker|duckdb), rola até Install e pré-seleciona
+ * no combo o item recomendado da categoria do runtime; se a categoria já está toda instalada, rola até
+ * Installed. Quem rola é o painel da aba Runtimes (o contêiner rolável da janela, `SettingsDialog`), não
+ * a página. A seção alvo fica destacada por alguns segundos. Jobs seguem no backend com a janela fechada
+ * e são reconectados quando a aba volta a montar (`useSparkData`, `useRuntimesData`).
  */
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { DockerRuntime, DockerRuntimes, DuckDBStatus, SparkCatalog } from "../../api/types";
@@ -58,7 +60,7 @@ function useRuntimeTarget(
   ready: boolean,
   allInstalled: (category: RuntimeCategory) => boolean,
 ): { refs: Record<TargetSection, RefObject<HTMLDivElement | null>>; highlighted: TargetSection | null; target: InstallTarget | null } {
-  const route = useRouter((s) => s.route);
+  const route = useRouter((s) => s.settings);
   const installRef = useRef<HTMLDivElement>(null);
   const installedRef = useRef<HTMLDivElement>(null);
   const allInstalledRef = useRef(allInstalled);
@@ -67,7 +69,7 @@ function useRuntimeTarget(
   const [target, setTarget] = useState<InstallTarget | null>(null);
 
   useEffect(() => {
-    const runtime = route.view === "settings" ? route.runtime : undefined;
+    const runtime = route?.view === "settings" ? route.runtime : undefined;
     if (!runtime) {
       setHighlighted(null);
       return;

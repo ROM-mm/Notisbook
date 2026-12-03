@@ -2,7 +2,7 @@
 
 Uso: python3 scripts/clean.py [--deep] [--skip-uv] [--yes] [--dry-run]
 Padrão: remove o que é regenerável e barato (frontend/dist, _frontend/, caches,
-__pycache__, tarballs do storage copiados e artefatos de versões antigas em
+__pycache__, tarballs do storage copiados e artefatos/pastas local-* de versões antigas em
 backend/dist). `--deep` soma o regenerável caro (node_modules, backend/.venv) e a etapa
 `uv cache clean`, que apaga o cache inteiro do uv (global: o próximo `uv run`/`./start.sh`
 baixa tudo de novo).
@@ -43,6 +43,7 @@ VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
 PACKAGE_RE = re.compile(r"^notisbook-([^-]+)(?:-.+\.whl|\.tar\.gz)$")
 CONSTRAINTS_RE = re.compile(r"^constraints-(.+)\.txt$")
 NOTES_RE = re.compile(r"^release-notes-v(.+)\.md$")
+LOCAL_RE = re.compile(r"^local-(.+)$")
 # O prefixo antigo (`notislake-`) cobre cópias de versões anteriores à troca do motor.
 STORAGE_TARBALL_RE = re.compile(r"^(?:notisbook-storage|notislake-[a-z]+)-.+\.tar\.gz$")
 
@@ -190,10 +191,27 @@ def version_key(text: str) -> tuple[int, ...] | None:
     return tuple(nums)
 
 
+def latest_build_version(fallback: str) -> str:
+    """Maior versão numérica de pacote ou ensaio local presente em dist.
+
+    Não usa a versão do projeto como limite: ela pode já ter sido incrementada
+    sem um novo build. Nomes não reconhecidos são preservados pela limpeza.
+    """
+    latest: tuple[tuple[int, ...], str] | None = None
+    if DIST.is_dir():
+        for entry in sorted(DIST.iterdir()):
+            regex = LOCAL_RE if entry.is_dir() else PACKAGE_RE
+            match = regex.match(entry.name)
+            if match is not None and (key := version_key(match.group(1))) is not None:
+                if latest is None or key > latest[0]:
+                    latest = (key, match.group(1))
+    return latest[1] if latest is not None else fallback
+
+
 def stale_dist_files(version: str) -> list[Path]:
     """Cópias dos tarballs do storage e artefatos de versão menor que a atual.
 
-    Versão ≥ atual (release em preparo) ou não parseável é preservada.
+    Versão ≥ preservada ou não parseável é mantida. Inclui pastas local-* antigas.
     """
     if not DIST.is_dir():
         return []
@@ -211,6 +229,13 @@ def stale_dist_files(version: str) -> list[Path]:
         for entry in entries
     )
     for entry in entries:
+        if entry.is_dir():
+            match = LOCAL_RE.match(entry.name)
+            if match is not None:
+                old = version_key(match.group(1))
+                if current is not None and old is not None and old < current:
+                    found.append(entry)
+            continue
         if not entry.is_file():
             continue
         # Sem backend/dist/notislake a cópia do tarball do storage é a única: não apagar.
@@ -240,7 +265,7 @@ def path_target(label: str, paths: list[Path]) -> Target | None:
 
 def default_targets(version: str) -> list[Target]:
     groups: list[tuple[str, list[Path]]] = [
-        ("backend/dist: tarballs do storage copiados e artefatos de versões anteriores a " + version, stale_dist_files(version)),
+        ("backend/dist: tarballs do storage copiados e builds/local-* anteriores a " + version, stale_dist_files(version)),
         ("frontend/dist", [FRONTEND / "dist"]),
         ("backend/src/notisbook/_frontend", [BACKEND / "src" / "notisbook" / "_frontend"]),
         ("frontend/tsconfig.tsbuildinfo", [FRONTEND / "tsconfig.tsbuildinfo"]),
@@ -334,16 +359,17 @@ def print_list(targets: list[Target], uv: tuple[str, int | None, bool] | None) -
     print(f"  {'-' * 10}\n  {human(total):>10}  total")
     if uv:
         size = ("≥ " if uv[2] else "") + human(uv[1]) if uv[1] is not None else "tamanho desconhecido"
-        print(f"\nEtapa com confirmação própria: uv cache clean (cache em {uv[0]}, hoje {size}).")
+        print(f"\nIncluído na limpeza: uv cache clean (cache em {uv[0]}, hoje {size}).")
         print("Apaga o cache inteiro, é global (afeta outros projetos) e o próximo `uv run`/`./start.sh` baixa tudo de novo.")
+        print("Pare o app (`./start.sh`/`uv run`) antes de confirmar: o uv aguarda o lock se o cache estiver em uso.")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Apaga resíduos de build e release do Notisbook, sempre listando antes.",
         epilog=(
-            "Com --deep, `uv cache clean` (apaga o cache inteiro e global do uv) tem pergunta própria; só roda sem perguntar "
-            "quando --yes é passado junto com --deep. uv ausente é ignorado com aviso."
+            "Com --deep, `uv cache clean` (apaga o cache inteiro e global do uv) está incluído na confirmação geral, "
+            "sem pergunta adicional. --yes dispensa essa confirmação. uv ausente é ignorado com aviso."
         ),
     )
     parser.add_argument("--deep", action="store_true", help="inclui o regenerável caro (node_modules, backend/.venv) e o `uv cache clean`")
@@ -355,7 +381,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    version = read_version()
+    version = latest_build_version(read_version())
     tracked = tracked_paths()
     targets = default_targets(version)
     uv = None
@@ -365,7 +391,7 @@ def main() -> int:
     if args.deep and not args.skip_uv:
         uv = uv_target()
 
-    print(f"Versão atual preservada: {version}\n")
+    print(f"Versão de build preservada: {version}\n")
     if not targets and not uv:
         print("Nada a limpar.")
         return 0
@@ -374,22 +400,19 @@ def main() -> int:
         print("\ndry-run: nada foi apagado.")
         return 0
 
-    failures = 0
-    if targets and (args.yes or confirm("\nApagar os itens acima?")):
-        for target in targets:
-            try:
-                target.remove()
-                print(f"removido: {target.label}")
-            except (OSError, CleanError) as exc:
-                failures += 1
-                print(f"erro: {target.label}: {exc}", file=sys.stderr)
-    elif targets:
+    if not args.yes and not confirm("\nApagar os itens acima?"):
         print("Nada foi apagado.")
-    uv_question = (
-        "\nPare o app (`./start.sh`/`uv run`) antes: o uv espera o lock do cache em uso. "
-        "Rodar `uv cache clean` (apaga o cache global inteiro do uv; o próximo start baixa tudo de novo)?"
-    )
-    if uv and (args.yes or confirm(uv_question)):
+        return 0
+
+    failures = 0
+    for target in targets:
+        try:
+            target.remove()
+            print(f"removido: {target.label}")
+        except (OSError, CleanError) as exc:
+            failures += 1
+            print(f"erro: {target.label}: {exc}", file=sys.stderr)
+    if uv:
         try:
             run_command(["uv", "cache", "clean"])
         except CleanError as exc:
