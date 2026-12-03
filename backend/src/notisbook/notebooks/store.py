@@ -136,7 +136,7 @@ class NotebookStore:
     def _require_visible(self, rel: str) -> None:
         """Recusa caminho com segmento oculto (dotfile), como a listagem e a exclusão."""
         if self.is_hidden(self.clean(rel).split("/")):
-            raise InvalidPath("Hidden paths cannot be renamed")
+            raise InvalidPath("Hidden paths are not allowed")
 
     def _require_visible_parent(self, parent: Path) -> None:
         """Recusa pasta-pai real oculta (ex.: link visível apontando para `.git`); a raiz é visível."""
@@ -189,13 +189,13 @@ class NotebookStore:
         _ensure_cell_ids(nb)
         return nb
 
-    def write_notebook(self, rel: str, raw: Any, *, must_exist: bool = False) -> Entry:
-        """Grava o notebook de forma atômica; com `must_exist`, não cria o arquivo (404 se ausente)."""
+    def write_notebook(self, rel: str, raw: Any) -> Entry:
+        """Grava o notebook de forma atômica; não cria o arquivo (404 se ausente)."""
         target = self.resolve(rel)
         self._require_notebook_name(target)
         if target.is_dir():
             raise InvalidPath("Path is a directory")
-        if must_exist and not target.exists():
+        if not target.exists():
             raise NotFound("Notebook not found (it may have been renamed or deleted)")
         if not target.parent.is_dir():
             raise NotFound("Parent directory does not exist")
@@ -224,10 +224,10 @@ class NotebookStore:
         # conflita como entrada, e nunca grava no alvo do link.
         dest = self.resolve(posixpath.dirname(new_norm)) / posixpath.basename(new_norm)
         source = self.resolve(posixpath.dirname(norm)) / posixpath.basename(norm)
-        if not os.path.lexists(source):
-            raise NotFound(rel)
         self._require_visible(rel)
         self._require_visible(new_rel)
+        if not os.path.lexists(source):
+            raise NotFound(rel)
         self._require_visible_parent(source.parent)
         self._require_visible_parent(dest.parent)
         if os.path.lexists(dest):

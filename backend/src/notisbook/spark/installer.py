@@ -25,6 +25,7 @@ from typing import Any, Literal
 from ..catalog.store import ensure_catalog_db
 from ..jobs import Job, JobRegistry
 from ..maintenance.toolenv import find_uv
+from ..sdp.versions import SDP_MIN_VERSION
 from .bundles import (
     S3A_BY_HADOOP,
     Bundle,
@@ -59,8 +60,6 @@ from .requirements import core_names
 log = logging.getLogger(__name__)
 
 PYTHON_VERSION = "3.12"
-# Declarative Pipelines (SDP) existe a partir do Spark 4.1; sem teto, para 4.2.x e 5.x também.
-SDP_MIN_VERSION = (4, 1)
 _RELEASE = re.compile(r"^(\d+)\.(\d+)")
 # Fixado: o ambiente é reprodutível e o `_validate` confere exatamente esta versão.
 DUCKDB_VERSION = "2.0.0"

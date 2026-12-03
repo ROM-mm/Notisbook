@@ -1,22 +1,16 @@
 /**
- * Cartão FILES do Explorer (chave interna `notebooks`): título recolhível (corpo desmontado) e a árvore expansível
- * (`NotebookTree`, estado em `state/notebookTree`). Cria pasta na pasta alvo (`targetDir`), troca a pasta raiz (`+`).
- * Menu de contexto: em pasta e na área vazia, New folder / New file… / New notebook; em qualquer item, Rename
- * (inline) e Delete. "New file…" aceita só as extensões de texto (`newFileKind`); `.ipynb` cria notebook.
- * Clicar num notebook abre/foca a aba (`/notebooks/<path>`); num arquivo de texto, a aba do editor (`/edit/<path>`).
- * Trocar a raiz fecha todas as abas antes e troca o shell da raiz por um aberto na raiz nova. Renomear vale com o
- * item aberto (arquivo, notebook com kernel ou pasta com abas): o backend re-chaveia kernel e terminais e as abas
- * passam ao caminho novo sem fechar; só um documento aberto não pode virar um formato que o editor não abre. Excluir vale com o item
- * aberto ou não: um diálogo do app confirma uma vez, avisando as abas que fecham (alteração não salva perdida,
- * kernel e terminais encerrados); confirmado, fecha as abas sob o caminho e só então pede o DELETE.
- * "SDP deploy" (menu de pasta) pede antes a prévia (`POST /api/sdp/deploy` com `dry_run`); recusada, o texto do backend
- * aparece como veio; aceita, um diálogo mostra o destino e avisa que o conteúdo publicado nele será substituído, e só
- * confirmar faz o POST real com o `fingerprint` dessa prévia (cancelar não envia nada); se o projeto ou o destino mudou
- * depois dela (409 `deploy_preview_stale`), nada é enviado: refaz a prévia e reabre o diálogo com o aviso do backend.
- * Enquanto a prévia ou o job rodam, só o item "SDP deploy" fica desabilitado (o fim vem do WS de eventos, com recurso
- * ao `GET /api/jobs/{id}` se o stream cair); o sucesso é silencioso e só a falha aparece, com o erro do backend como veio.
- * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto
- * (de notebook ou da raiz), a cada `AUTO_REFRESH_MS` — arquivos criados no shell aparecem sem Reload.
+ * Cartão FILES do Explorer (chave interna `notebooks`): título recolhível e a árvore expansível (`NotebookTree`,
+ * estado em `state/notebookTree`). Cria pasta na pasta alvo (`targetDir`) e troca a pasta raiz (`+`), fechando
+ * antes todas as abas e trocando o shell da raiz. Menu de contexto: New folder / New file… / New notebook (em pasta
+ * e na área vazia), Rename inline e Delete; "New file…" aceita só extensões de texto (`newFileKind`). Clicar abre
+ * a aba do notebook (`/notebooks/<path>`) ou do editor (`/edit/<path>`). Renomear vale com o item aberto: o backend
+ * re-chaveia kernel e terminais e as abas passam ao caminho novo. Excluir pede uma confirmação que lista as abas
+ * que fecham (edição não salva, kernel e terminais) e só depois pede o DELETE.
+ * "SDP deploy" (menu de pasta): a prévia (`dry_run`) abre um diálogo com o destino, e só confirmar faz o POST real
+ * com o `fingerprint` dela; 409 `deploy_preview_stale` refaz a prévia. O fim vem do WS do job, com recurso ao
+ * `GET /api/jobs/{id}`; o sucesso é silencioso e a falha mostra o erro do backend como veio.
+ * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, com terminal aberto, a cada
+ * `AUTO_REFRESH_MS`.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -165,6 +159,53 @@ function describeDelete(entry: ContentEntry): PendingDelete {
     return nb !== undefined && (nb.kernel.getState().phase !== "none" || selectHasLiveSessions(nb.terminal.getState()));
   });
   return { entry, tabs, dirty, running };
+}
+
+/** Store de aba (notebook ou documento) no que o save precisa: o estado e a assinatura. */
+interface SavingStore {
+  getState(): { saving: boolean; saveError: string | null; save: () => Promise<boolean> };
+  subscribe(listener: (state: { saving: boolean }) => void): () => void;
+}
+
+/** Resolve quando o store não tem save em andamento (na hora, se já não tiver). */
+function saveSettled(store: SavingStore): Promise<void> {
+  if (!store.getState().saving) return Promise.resolve();
+  return new Promise((resolve) => {
+    const unsubscribe = store.subscribe((s) => {
+      if (s.saving) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
+/** Tentativas de save por aba: cobre um save em voo e uma edição feita durante o PUT. */
+const SAVE_ATTEMPTS = 3;
+
+/**
+ * Salva, pelo save normal de cada aba, as que têm alteração (notebook ou documento) dentre `paths`; um save
+ * já em andamento é aguardado antes de conferir a alteração. A primeira que seguir com alteração interrompe
+ * com o erro do save (ou um texto genérico) e diz que nada foi excluído e como seguir.
+ */
+async function saveDirtyTabs(paths: string[]): Promise<void> {
+  for (const p of paths) {
+    const tab = getTab(p);
+    if (tab === undefined) continue;
+    const store: SavingStore = tab.kind === "notebook" ? tab.notebook : tab.document;
+    for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt++) {
+      await saveSettled(store);
+      if (!isTabDirty(tab)) break;
+      const saved = await store.getState().save();
+      // Falso sem save em andamento é falha que repetir não resolve (erro do PUT ou store não pronto).
+      if (!saved && !store.getState().saving) break;
+    }
+    if (!isTabDirty(tab)) continue;
+    const reason = store.getState().saveError ?? `Could not save ${basename(p)}.`;
+    const sentence = /[.!?]$/.test(reason) ? reason : `${reason}.`;
+    throw new Error(
+      `${sentence} Nothing was deleted. Close ${basename(p)} discarding its changes, or fix it, and try again.`,
+    );
+  }
 }
 
 /** Lista de nomes para o texto do diálogo ("a.sql", "a.sql and b.py", "a.sql, b.py and c.yaml"). */
@@ -392,6 +433,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     setDraft(null);
     try {
       await createUntitledNotebook(dir);
+      setNotice(null);
     } catch (err) {
       showNotice(errorMessage(err));
     }
@@ -528,6 +570,12 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     tree.select({ path: target, type: entry.type });
   }
 
+  /** Cancelar a criação leva junto a dica de extensão que `startCreate` pôs no aviso. */
+  function cancelDraft() {
+    if (draft?.kind === "create") setNotice(null);
+    setDraft(null);
+  }
+
   function startRename(entry: ContentEntry) {
     setDraft({ kind: "rename", path: entry.path });
   }
@@ -543,22 +591,29 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     setDeleteError(null);
   }
 
-  /** DELETE; com notebook recém-fechado, a sessão do kernel pode ainda constar como viva → repete no 409 "in use". */
+  /**
+   * DELETE; com notebook recém-fechado, a sessão do kernel pode ainda constar como viva → repete no 409
+   * "in use". Esgotadas as tentativas, a mensagem diz o que esperar em vez do texto cru do backend.
+   */
   async function deleteWhenFree(path: string, retries: number) {
     for (let attempt = 0; ; attempt++) {
       try {
         return await deleteEntry(path);
       } catch (err) {
         const inUse = err instanceof ApiError && err.status === 409 && err.detail === IN_USE_DETAIL;
-        if (!inUse || attempt >= retries) throw err;
+        if (!inUse) throw err;
+        if (attempt >= retries) {
+          throw retries > 0 ? new Error("The kernel is still shutting down. Try deleting again in a moment.") : err;
+        }
         await new Promise((resolve) => setTimeout(resolve, IN_USE_RETRY_MS));
       }
     }
   }
 
   /**
-   * Confirmado no diálogo: fecha as abas sob o caminho sem perguntar de novo (a confirmação já citou o que
-   * se perde), aguarda os terminais e então exclui. Erro da API fica no diálogo, que segue aberto.
+   * Confirmado no diálogo: fecha as abas sob o caminho sem perguntar de novo. Com notebook, fecha antes (o
+   * kernel segura o caminho); sem notebook, exclui antes, com os saves segurados como no rename, e só então
+   * fecha: DELETE que falha não perde a edição. Erro da API fica no diálogo, que segue aberto.
    */
   async function confirmDelete() {
     if (!deleting || deleteBusy) return;
@@ -570,8 +625,21 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     const tabs = openTabsUnder(entry.path);
     const hadNotebook = tabs.some((p) => getEntry(p) !== undefined);
     try {
-      await discardTabs(tabs);
-      await deleteWhenFree(entry.path, hadNotebook ? IN_USE_RETRIES : 0);
+      if (hadNotebook) {
+        // O kernel segura o caminho, então as abas fecham antes do DELETE; salvar antes evita perder edição se o DELETE falhar.
+        await saveDirtyTabs(tabs);
+        await discardTabs(tabs);
+        await deleteWhenFree(entry.path, IN_USE_RETRIES);
+      } else {
+        // Um PUT concorrente ao DELETE poderia recriar o arquivo; os saves só voltam com as abas já fechadas.
+        const hold = await beginRename(entry.path);
+        try {
+          await deleteWhenFree(entry.path, 0);
+          await discardTabs(tabs);
+        } finally {
+          endRename(hold);
+        }
+      }
     } catch (err) {
       // As abas podem já ter fechado: o diálogo passa a descrever o estado atual.
       setDeleting(describeDelete(entry));
@@ -615,7 +683,13 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
         if (outcome) finishSdpDeploy(run, outcome);
         else sdpPoll.current = window.setTimeout(() => pollSdpJob(run, jobId, reason), SDP_POLL_MS);
       })
-      .catch((err: unknown) => finishSdpDeploy(run, { ok: false, message: `${reason}: ${errorMessage(err)}` }));
+      // Stream e GET falharam: o app perdeu o acompanhamento, não necessariamente o deploy, que pode seguir no servidor.
+      .catch((err: unknown) =>
+        finishSdpDeploy(run, {
+          ok: false,
+          message: `Lost track of the deploy (${reason}: ${errorMessage(err)}); it may still be running on the server.`,
+        }),
+      );
   }
 
   /** Falha do job: `job.error` traz o texto pronto; sem ele, fica a linha final do stream ("failed: <causa>"). */
@@ -778,7 +852,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
               onStartCreate={startCreate}
               onNewNotebook={(dir) => void newNotebook(dir)}
               onRename={handleRename}
-              onCancelDraft={() => setDraft(null)}
+              onCancelDraft={cancelDraft}
               onStartRename={startRename}
               onDelete={startDelete}
               onSdpDeploy={(entry) => void startSdpDeploy(entry)}

@@ -1,8 +1,8 @@
 /**
  * Roteamento mínimo por History API (sem biblioteca). A rota define o
  * conteúdo da área principal:
- *   /                      → início (nenhum notebook ativo)
- *   /tree/<dir>            → início; a árvore de Notebooks é expandida até <dir> (abertura direta e Browse)
+ *   /                      → nenhuma aba ativa (Home só na primeira abertura; ver `App.tsx`)
+ *   /tree/<dir>            → idem; a árvore de Notebooks é expandida até <dir> (abertura direta e Browse)
  *   /notebooks/<path>      → aba do notebook <path> ativa (abre a aba se preciso)
  *   /edit/<path>           → aba do documento de texto <path> ativa (abre a aba se preciso; sem kernel)
  *   /settings/appearance   → Settings › Appearance (fontes)

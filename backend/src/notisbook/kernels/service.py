@@ -5,13 +5,13 @@ swapped for `jupyter_server` without touching the API or the WS protocol.
 """
 
 import asyncio
-import time
 import contextlib
 import logging
 import os
 import posixpath
 import shutil
 import sys
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
@@ -26,8 +26,8 @@ from jupyter_core.paths import jupyter_runtime_dir
 from nbformat.v4 import output_from_msg
 
 from ..catalog.store import catalog_db_path
-from ..notebooks.store import StoreError
 from ..config import RUNTIME_HOST, Settings
+from ..notebooks.store import StoreError
 from ..notislake import objectstore, settings_store
 from ..notislake.sparkconf import SCOPE_NOTISLAKE, fingerprint, s3a_options, s3a_scope
 from ..notislake.supervisor import NotislakeSupervisor
@@ -35,10 +35,17 @@ from ..runtimes.docker import catalog as docker_catalog
 from ..runtimes.docker import cli as docker_cli
 from ..runtimes.docker import kernelspec as docker_spec
 from ..runtimes.docker import launch as docker_launch
-from ..runtimes.docker.engine import HOST_NET_HINT, Engine, env_for, use_engine
+from ..runtimes.docker.engine import (
+    HOST_NET_HINT,
+    Engine,
+    engine_label,
+    env_for,
+    use_engine,
+)
 from ..runtimes.docker.service import (
     DOCKER_DOWN_MESSAGE,
     ENGINE_UNSUPPORTED_MESSAGE,
+    INSPECT_TIMEOUT_S,
     ContainerForeign,
     ContainerInfo,
     ContainerMissing,
@@ -60,6 +67,7 @@ from ..runtimes.duckdb.kernelspec import KERNEL_NAME as DUCKDB_KERNEL_NAME
 from ..runtimes.duckdb.kernelspec import METADATA_KEY as DUCKDB_METADATA_KEY
 from ..runtimes.duckdb.kernelspec import is_duckdb_kernel_name
 from ..security import RuntimeGrant, RuntimeTokens
+from ..spark import kernelspec as spark_kernelspec
 from ..spark.bundles import (
     KafkaSet,
     UnsupportedHome,
@@ -69,7 +77,6 @@ from ..spark.bundles import (
     write_log4j2,
     write_spark_defaults,
 )
-from ..spark import kernelspec as spark_kernelspec
 from ..spark.jar_cache import JarCache
 from ..spark.kernelspec import (
     METADATA_KEY,
@@ -85,7 +92,11 @@ from ..spark.kernelspec import (
     python_usable,
     s3a_plan,
 )
-from ..terminals.environment import TerminalRuntime, runtime_for_docker, runtime_from_kernelspec
+from ..terminals.environment import (
+    TerminalRuntime,
+    runtime_for_docker,
+    runtime_from_kernelspec,
+)
 from .catalog_hook import build_ensure_code as build_catalog_ensure_code
 from .catalog_hook import build_http_ensure_code as build_catalog_http_ensure_code
 from .languages import CELL_LANGUAGE_LABELS, CellLanguage
@@ -132,9 +143,10 @@ TRUNCATION_NOTICE = "\n[output truncated: 1 MB limit per cell reached]\n"
 DOCKER_KERNEL_PREFIX = "notisbook-docker-"
 # Limites do ramo Docker: o encerramento do app e o fechamento de sessão não podem ficar presos no CLI.
 DOCKER_KILL_WAIT = 10.0
-START_TIMEOUT_MESSAGE = (
-    "O kernel Docker não respondeu ao iniciar. No Docker Desktop, ative Settings › Resources › Network › "
-    "Enable host networking (4.34+), clique em Apply and restart e tente de novo."
+START_TIMEOUT_MESSAGE = f"O kernel Docker não respondeu ao iniciar. {HOST_NET_HINT}"
+START_TIMEOUT_NEUTRAL_MESSAGE = (
+    "O kernel Docker não respondeu ao iniciar. Verifique se o Docker e o container do runtime estão em "
+    "execução e tente de novo."
 )
 DOCKER_SWEEP_WAIT = 25.0
 DOCKER_STOP_WAIT = 25.0
@@ -488,7 +500,7 @@ class KernelSession:
             await self.set_state("idle")
 
     async def _explain_docker_start_failure(self) -> None:
-        """Kernel Docker sob Desktop que não respondeu: acrescenta a dica de host networking, salvo se a sonda a descarta."""
+        """Kernel Docker sob Desktop que não respondeu: a dica de host networking só vem com a sonda `disabled`."""
         probe = self.docker_host_net
         if probe is None or self.closing:
             return
@@ -499,7 +511,8 @@ class KernelSession:
         if status == "ok":
             return
         log.warning("docker kernel of session %s did not become ready (host networking: %s)", self.session_id, status)
-        await self.emit(ErrorEvent(code="kernel_start_timeout", message=START_TIMEOUT_MESSAGE))
+        message = START_TIMEOUT_MESSAGE if status == "disabled" else START_TIMEOUT_NEUTRAL_MESSAGE
+        await self.emit(ErrorEvent(code="kernel_start_timeout", message=message))
 
     async def _install_display(self, client: AsyncKernelClient) -> None:
         """Start the readers and install the DataFrame renderer and catalog hook with a silent execute.
@@ -733,23 +746,24 @@ class KernelSession:
 
     async def close(self) -> None:
         async with self._lock:
-            self.closing = True
-            self.sink = None
-            if self.runtime_tokens is not None:
-                self.runtime_tokens.revoke(self.session_id)
-            for task in list(self._bg_tasks):
-                task.cancel()
-            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
-            await self._close_channels()
             try:
-                await self.manager.shutdown_kernel(now=False)
-            except Exception:
-                log.warning("graceful shutdown failed for %s; killing", self.session_id, exc_info=True)
-                with contextlib.suppress(Exception):
-                    await self.manager.shutdown_kernel(now=True)
-            try:
+                self.closing = True
+                self.sink = None
+                if self.runtime_tokens is not None:
+                    self.runtime_tokens.revoke(self.session_id)
+                for task in list(self._bg_tasks):
+                    task.cancel()
+                await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+                await self._close_channels()
+                try:
+                    await self.manager.shutdown_kernel(now=False)
+                except Exception:
+                    log.warning("graceful shutdown failed for %s; killing", self.session_id, exc_info=True)
+                    with contextlib.suppress(Exception):
+                        await self.manager.shutdown_kernel(now=True)
                 await self._reap_docker_kernel()
             finally:
+                # O pin da engine é solto mesmo se qualquer etapa do fechamento falhar ou for cancelada.
                 unpin, self.docker_unpin = self.docker_unpin, None
                 if unpin is not None:
                     unpin()
@@ -1020,6 +1034,9 @@ class KernelService:
                     )
                 except ContainerMissing:  # normal: o container só existe na engine em que foi instalado
                     continue
+                except ContainerForeign:  # container de outra pasta de dados: também normal, não é aviso
+                    log.debug("container %s (%s) belongs to another data folder; not stopped", runtime.container, engine.id)
+                    continue
                 except DOCKER_STOP_SKIPPED as exc:  # Docker fora do ar, timeout: nada a parar
                     log.warning(
                         "container %s was not stopped at shutdown (%s): %s", runtime.container, engine.id, type(exc).__name__
@@ -1042,7 +1059,8 @@ class KernelService:
             docker.forget_host_net()
             raise DockerRuntimeError(503, docker.engines.config_error or DOCKER_DOWN_MESSAGE)
         with use_engine(engine):
-            installed = docker_spec.installed_engine(self._read_docker_registration(runtime))
+            registration = await asyncio.to_thread(self._read_docker_registration, runtime)
+            installed = docker_spec.installed_engine(registration)
             info = await self._inspect_docker(runtime, engine, installed)
             plan = await self._check_docker_mounts(docker, info, engine)
             self._refuse_if_mutating(docker, runtime)
@@ -1159,9 +1177,12 @@ class KernelService:
         for other in docker.engines.survey(deadline).reachable:
             if other.docker_host == engine.docker_host:
                 continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.2:
+                break
             try:
                 with use_engine(other):
-                    info = inspect_container(runtime)
+                    info = inspect_container(runtime, timeout=min(INSPECT_TIMEOUT_S, remaining))
             except docker_cli.DockerError:
                 continue
             if info is not None and info.owned_by(runtime) and mounted_from(info, self._home):
@@ -1180,17 +1201,24 @@ class KernelService:
                 # Nunca `docker start` às cegas: o container instalado vive em outra engine.
                 raise DockerRuntimeError(
                     409,
-                    f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id}: "
+                    f"O runtime Docker foi instalado em {engine_label(installed_engine)}; a engine atual é {engine.label}: "
                     "instale ou recrie o runtime aqui (Settings › Runtimes)",
                 )
             if not (info.owned_by(runtime) and mounted_from(info, self._home)):
                 raise DockerRuntimeError(
                     409,
-                    f"O runtime Docker foi instalado em {installed_engine}; a engine atual é {engine.id} e o container "
+                    f"O runtime Docker foi instalado em {engine_label(installed_engine)}; a engine atual é {engine.label} e o container "
                     f"{runtime.container} nela não é deste Notisbook/pasta de dados: "
                     "instale ou recrie o runtime aqui (Settings › Runtimes)",
                 )
             # Container nosso desta pasta na engine atual: `_refresh_docker_spec` regrava o kernelspec com ela.
+        if installed_engine == "unknown" and info is not None and info.owned_by(runtime) and not mounted_from(info, self._home):
+            # Sem engine registrada, só se regrava o kernelspec para um container desta pasta de dados.
+            raise DockerRuntimeError(
+                409,
+                f"O container {runtime.container} em {engine.label} não é deste Notisbook/pasta de dados: "
+                "instale ou recrie o runtime aqui (Settings › Runtimes)",
+            )
         if info is None and installed_engine == "unknown":
             # Kernelspec anterior ao campo `engine`: o container pode estar na outra engine (ex.: Colima).
             found = await asyncio.to_thread(self._find_elsewhere, runtime, engine)
@@ -1200,11 +1228,15 @@ class KernelService:
                     f"O runtime Docker foi instalado em {found}; a engine atual é {engine.label}: "
                     "instale ou recrie o runtime aqui (Settings › Runtimes)",
                 )
+            if engine.id == "colima":
+                opposite, override = "desktop", "NOTISBOOK_DOCKER_ENGINE=desktop"
+            else:
+                opposite, override = "colima", "NOTISBOOK_DOCKER_ENGINE=colima"
             raise DockerRuntimeError(
                 409,
                 f"O container {runtime.container} não existe na engine atual ({engine.label}): use Recriar no runtime "
-                "Docker (Settings › Runtimes). Se ele foi instalado em outra engine, defina "
-                "NOTISBOOK_DOCKER_ENGINE=colima para forçar o Colima",
+                f"Docker (Settings › Runtimes). Se ele foi instalado em outra engine, defina {override} "
+                f"para forçar {engine_label(opposite)}",
             )
         if info is None:
             raise DockerRuntimeError(
@@ -1510,8 +1542,8 @@ class KernelService:
                 session.docker_unpin = resolver.unpin
             try:
                 await session.start(env, cwd)
-            except Exception:
-                await session.close()
+            except BaseException:  # inclui CancelledError: o pin da engine não pode ficar preso
+                await asyncio.shield(session.close())
                 raise
             else:
                 session.blocked = self._reservations > 0

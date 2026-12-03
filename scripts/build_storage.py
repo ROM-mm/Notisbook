@@ -122,6 +122,7 @@ def package(profile, arch: str, out: Path, work: Path) -> tuple[dict, Path, Path
     zip_path = work / f"upstream-{arch}.zip"
     download(profile.upstream[arch]["url"], zip_path, profile.upstream[arch]["sha256"])
     binary = extract_binary(zip_path, profile.binary_name)
+    zip_path.unlink(missing_ok=True)
     name = f"notisbook-storage-{profile.version}-{arch}.tar.gz"
     tmp = out / f".{name}.tmp"
     try:
@@ -147,7 +148,7 @@ def package(profile, arch: str, out: Path, work: Path) -> tuple[dict, Path, Path
 
 def merge_manifest(entries: dict[str, dict]) -> dict:
     """Manifesto versionado com as entradas de `archs` regeneradas; `engine` e demais plataformas ficam como estão."""
-    manifest = json.loads(MANIFEST.read_text())
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     manifest["schema"] = SCHEMA
     manifest["archs"].update(entries)
     return manifest
@@ -155,14 +156,14 @@ def merge_manifest(entries: dict[str, dict]) -> dict:
 
 def write_manifest(manifest: dict) -> None:
     tmp = MANIFEST.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, MANIFEST)
     print(f"manifesto gravado em {MANIFEST}", flush=True)
 
 
 def verify_manifest(entries: dict[str, dict]) -> None:
     """Confere os tarballs gerados contra o manifesto versionado; diverge → falha com o diagnóstico."""
-    committed = json.loads(MANIFEST.read_text())
+    committed = json.loads(MANIFEST.read_text(encoding="utf-8"))
     failures = []
     for arch, got in entries.items():
         want = committed.get("archs", {}).get(arch, {})

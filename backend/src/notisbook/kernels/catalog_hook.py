@@ -3344,13 +3344,20 @@ def install():
     sys.meta_path.insert(0, Finder())
 
 
+def abort(message):
+    """Recusa o processo sem traceback: `os._exit` evita que o `SystemExit` no `sitecustomize` vire erro fatal do interpretador."""
+    sys.stderr.write("%s\n" % message)
+    sys.stderr.flush()
+    os._exit(1)
+
+
 if is_pipelines_cli():
     try:
         install()
     except SdpError as exc:
-        raise SystemExit(str(exc))
+        abort(str(exc))
     except Exception as exc:  # fail closed: a swallowed error here would run the CLI without the catalog
-        raise SystemExit("Notisbook: falha ao preparar o catálogo do pipeline (%s)" % type(exc).__name__)
+        abort("Notisbook: falha ao preparar o catálogo do pipeline (%s)" % type(exc).__name__)
 '''
 
 

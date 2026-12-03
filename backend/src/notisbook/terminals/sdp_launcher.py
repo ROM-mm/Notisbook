@@ -63,6 +63,8 @@ _FORBIDDEN_OPTIONS = {
 }
 _CONF_OPTIONS = ("--conf", "-c")
 _SECRET_KEY = re.compile(r"secret|password|passwd|token|credential", re.IGNORECASE)
+# O provider S3A é nome de classe, não segredo: o `spark-defaults.conf` do runtime depende dele.
+_PROVIDER_KEY = "fs.s3a.aws.credentials.provider"
 _PROPERTIES = "spark.properties"
 _S3A_FILE = "s3a.json"
 # Chaves de credencial do `s3a_options`: só o endpoint e os ajustes de rede entram no properties.
@@ -364,26 +366,18 @@ class SdpRuns:
         spec_path = _spec_path(args, Path(cwd))
         if spec_path is not None:
             _refuse_managed_spec(spec_path)
+        info = self._session_or_refuse(session_id)
+        # Checagens de I/O (módulos no disco, conexão na porta) fora do lock: `owns()` roda no caminho do PTY.
+        missing = sdp_missing_modules(info.env_dir)
+        if missing:
+            raise SdpRefused(409, "sdp_env_outdated", OUTDATED_MESSAGE % ", ".join(missing))
         with self._lock:
-            info = self._sessions.get(session_id)
-            if info is None:
-                raise SdpRefused(409, "sdp_session_gone", "esta sessão de terminal não está mais ativa; abra um novo terminal")
-            missing = sdp_missing_modules(info.env_dir)
-            if missing:
-                raise SdpRefused(
-                    409,
-                    "sdp_env_outdated",
-                    OUTDATED_MESSAGE % ", ".join(missing),
-                )
-            self._reclaim_stale()
-            if self._active is not None:
-                raise SdpRefused(
-                    409,
-                    "sdp_run_in_progress",
-                    f"já há um spark-pipelines em execução (a porta {GRPC_PORT} do Spark Connect é única); aguarde terminar ou interrompa-o",
-                )
-            if _grpc_port_busy():
-                raise SdpRefused(409, "sdp_port_busy", f"a porta {GRPC_PORT} do Spark Connect está em uso por outro processo; finalize-o e rode de novo")
+            self._refuse_if_active()
+        if _grpc_port_busy():
+            raise SdpRefused(409, "sdp_port_busy", f"a porta {GRPC_PORT} do Spark Connect está em uso por outro processo; finalize-o e rode de novo")
+        with self._lock:
+            info = self._session_or_refuse(session_id, locked=True)
+            self._refuse_if_active()
             run_dir = self._make_run_dir(info)
             run = _Run(uuid.uuid4().hex, session_id, run_dir, pid)
             self._active = run
@@ -392,6 +386,26 @@ class SdpRuns:
         except BaseException:
             self.finish(session_id, run.run_id)
             raise
+
+    def _session_or_refuse(self, session_id: str, locked: bool = False) -> _SessionInfo:
+        if locked:
+            info = self._sessions.get(session_id)
+        else:
+            with self._lock:
+                info = self._sessions.get(session_id)
+        if info is None:
+            raise SdpRefused(409, "sdp_session_gone", "esta sessão de terminal não está mais ativa; abra um novo terminal")
+        return info
+
+    def _refuse_if_active(self) -> None:
+        """Chamar com o lock: solta o run morto e recusa se ainda há um ativo."""
+        self._reclaim_stale()
+        if self._active is not None:
+            raise SdpRefused(
+                409,
+                "sdp_run_in_progress",
+                f"já há um spark-pipelines em execução (a porta {GRPC_PORT} do Spark Connect é única); aguarde terminar ou interrompa-o",
+            )
 
     def _reclaim_stale(self) -> None:
         """Solta o run cujo launcher morreu sem avisar (kill -9): o pid some, a vez e a pasta ficariam presas."""
@@ -502,6 +516,10 @@ def _refuse_managed_spec(path: Path) -> None:
         )
 
 
+def _is_plain_key(key: str) -> bool:
+    return key.removeprefix("spark.hadoop.") == _PROVIDER_KEY or not _SECRET_KEY.search(key)
+
+
 def _read_defaults(conf_dir: str | None) -> dict[str, str]:
     """Pares `chave valor` do `spark-defaults.conf` do env (a conf do runtime); sem chave de segredo, por segurança."""
     problem = "o ambiente Spark deste terminal não tem o spark-defaults.conf do Notisbook; reinstale a versão do Spark no painel"
@@ -514,7 +532,7 @@ def _read_defaults(conf_dir: str | None) -> dict[str, str]:
     pairs: dict[str, str] = {}
     for line in text.splitlines():
         parts = line.strip().split(None, 1)
-        if len(parts) == 2 and not parts[0].startswith("#") and not _SECRET_KEY.search(parts[0]):
+        if len(parts) == 2 and not parts[0].startswith("#") and _is_plain_key(parts[0]):
             pairs[parts[0]] = parts[1].strip()
     if not pairs:
         raise SdpRefused(409, "sdp_env_outdated", problem)

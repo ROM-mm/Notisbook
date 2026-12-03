@@ -5,7 +5,8 @@ WebSocket `/api/jobs/{job_id}/events` (eventos `{phase, line, progress}`, `phase
 Com `dry_run: true` a rota só simula: 200 `{dry_run, target, spec, files, to_delete, first_deploy, manifest}` com as
 mesmas recusas, sem criar bucket, enviar, apagar nem reservar o destino, e `fingerprint` (hash do que a prévia mostra).
 O POST real aceita `fingerprint` opcional: se vier e não bater com o recalculado (projeto ou manifesto do destino
-mudou) → 409 `deploy_preview_stale`; sem ele, o deploy segue como antes. Recusas são `detail = {code, message}` com a
+mudou) → 409 `deploy_preview_stale`; sem ele, o deploy segue como antes. `fingerprint` malformado (não é um hash
+hexadecimal de 64 caracteres) → 422 de validação do FastAPI, antes de qualquer checagem do projeto. Recusas são `detail = {code, message}` com a
 mensagem em pt-BR (422 de projeto/destino, 409 de estado ou destino com dados alheios, 503 de storage).
 """
 

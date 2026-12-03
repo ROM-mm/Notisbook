@@ -4,10 +4,12 @@
  * notebooks). O cabeçalho `X-Notisbook-Root-Generation` sai em todo request (`api/http.ts`);
  * raiz trocada noutra janela → 409 `root_changed`.
  *
- * Códigos: 400 caminho inválido/oculto, 403 fora da raiz, 404 inexistente, 409 `root_changed` ou
- * POST em arquivo existente, 413 arquivo > 20 MiB (GET) ou conteúdo > 2 MiB (PUT), 415 extensão
- * fora da lista, 422 PUT em arquivo só leitura.
+ * Códigos: 400 caminho inválido/oculto ou, no PUT, conteúdo com caracteres que não viram UTF-8,
+ * 403 fora da raiz, 404 inexistente, 409 `root_changed` ou POST em arquivo existente, 413 arquivo
+ * > 20 MiB (GET) ou conteúdo > 2 MiB (PUT), 415 extensão fora da lista, 422 PUT em arquivo só
+ * leitura.
  */
+import { NOTEBOOK_EXT } from "../lib/paths";
 import { encodePath, request } from "./http";
 
 export interface TextFile {
@@ -35,11 +37,12 @@ export function isTextFilePath(path: string): boolean {
 
 /**
  * O que "New file…" cria a partir do nome: `"text"` (extensão de `TEXT_FILE_EXTENSIONS`),
- * `"notebook"` (`.ipynb`) ou `null` (extensão recusada — nada é enviado ao backend).
+ * `"notebook"` (`.ipynb`, só em minúsculas, como o backend) ou `null` (extensão recusada — nada é
+ * enviado ao backend).
  */
 export function newFileKind(name: string): "text" | "notebook" | null {
   if (isTextFilePath(name)) return "text";
-  return name.toLowerCase().endsWith(".ipynb") ? "notebook" : null;
+  return name.endsWith(NOTEBOOK_EXT) ? "notebook" : null;
 }
 
 export function getTextFile(path: string, signal?: AbortSignal): Promise<TextFile> {

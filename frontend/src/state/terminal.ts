@@ -1,36 +1,15 @@
 /**
- * Terminais de UM dono (zustand vanilla): um notebook ou a raiz do FILES. Uma instância por aba de
- * notebook, criada em `state/workspace.ts` (`entry.terminal`) ao lado dos stores de notebook e
- * kernel, e uma única para a raiz (`rootTerminal`), cujo shell não ativa env algum e vive enquanto
- * a raiz não muda, mesmo com um notebook em evidência no dock.
+ * Terminais de UM dono (zustand vanilla): um notebook (`entry.terminal`, uma instância por aba, criada
+ * em `state/workspace.ts`) ou a raiz do FILES (`rootTerminal`, shell sem env que vive enquanto a raiz
+ * não muda). Reativo: sessões (abas do dock), aba ativa, visibilidade e último erro; fora do estado,
+ * por sessão: xterm, FitAddon, hospedeiro e o socket de `/api/terminals/{id}/channel`.
  *
- * Reativo: sessões (abas do dock), aba ativa, visibilidade do dock, erro do
- * último pedido. Não reativo (por sessão): o `Terminal` do xterm, o FitAddon, o
- * elemento hospedeiro e o socket do canal `/api/terminals/{id}/channel`.
- *
- * Ciclo de vida:
- * - `restore()` (ao criar a aba; na raiz, depois de carregá-la): lista as sessões vivas do dono
- *   no backend (recarregar a página reencontra os shells); nada conecta até o dock montar.
- * - `mount(id, el)` (dock visível): carrega o xterm sob demanda (import dinâmico),
- *   abre o terminal num hospedeiro persistente e conecta o canal. O servidor
- *   manda `attached` e o replay do ring buffer; em reconexão (queda, 1013) o
- *   terminal é limpo antes do replay. Desmontar só tira o hospedeiro do DOM:
- *   o socket segue conectado e o scrollback fica intacto.
- * - Esconder o dock (`hide`/`toggle`) só esconde. A visibilidade é de cada store: o dock mostra
- *   o do dono em evidência e, quando ele volta, reaparece como estava.
- * - Abrir o dock, criar um terminal ou fechar a sessão ativa com o dock aberto leva o
- *   teclado para o xterm quando ele montar; remontagens sem ação do usuário não focam, nem
- *   `reveal` (o dock que aparece sozinho não tira o teclado de onde o usuário está).
- * - Notebook: o runtime em evidência (`kernelName` do store do kernel) define o env:
- *   quando muda, `POST /api/terminals/restart` relança as sessões no env novo
- *   (mesmos ids; o canal recebe `restarted` e o terminal é limpo). A raiz não tem runtime.
- * - Rename do notebook (ou de uma pasta acima): o backend mantém os mesmos ids sob o caminho novo;
- *   `setPath` troca o dono, e nada reconecta.
- * - `dispose()` (fechar a aba): fecha sockets e descarta os xterm; o DELETE das
- *   sessões no backend fica com o workspace (`deleteTerminal` por id, keepalive,
- *   só as sessões não `replaced`: as em uso em outra janela continuam).
- * - O `pagehide` da página NÃO encerra terminais: o socket cai, o backend
- *   desanexa o viewer e a sessão sobrevive (TTL de 30 min sem viewer).
+ * Ciclo: `restore()` lista as sessões vivas do dono (o reload as reencontra); `mount(id, el)` carrega o
+ * xterm sob demanda e conecta (o servidor manda `attached` e o replay; em reconexão o terminal é limpo
+ * antes). Desmontar ou esconder o dock não derruba o socket. Só ação do usuário no dock leva o teclado
+ * ao xterm (`reveal` e remontagens não focam). No notebook, trocar o runtime (`kernelName`) relança as
+ * sessões no env novo e o rename mantém os ids (`setPath`). `dispose()` fecha sockets e xterm; o DELETE
+ * das sessões não `replaced` fica com o workspace. O `pagehide` não encerra terminais (TTL de 30 min).
  */
 import type { ITheme, Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
@@ -60,11 +39,9 @@ import type { KernelStore } from "./kernel";
 export type { TerminalOwner } from "../api/terminals";
 
 /**
- * - `detached`: sessão viva no backend, canal ainda não conectado (dock nunca montou após reload).
- * - `connecting` / `reconnecting` / `open`: estado do canal.
- * - `exited`: o shell terminou ou a sessão sumiu do backend (4404); a aba fica até ser fechada.
- * - `replaced`: outro viewer (outra janela) assumiu a sessão (4409); `reconnect(id)` retoma.
- * - `error`: o canal desistiu (servidor fora do ar, handshake recusado); `reconnect(id)` tenta de novo.
+ * `detached`: viva no backend, canal não conectado (dock não montou após reload); `connecting` /
+ * `reconnecting` / `open`: estado do canal; `exited`: shell terminou ou sessão sumiu (4404), a aba fica;
+ * `replaced`: outra janela assumiu (4409); `error`: o canal desistiu. Nos dois últimos, `reconnect(id)`.
  */
 export type TerminalSessionStatus = "detached" | "connecting" | "reconnecting" | "open" | "exited" | "replaced" | "error";
 
@@ -120,7 +97,7 @@ export interface TerminalState {
   toggle: () => void;
   /** Abre outra sessão no runtime em evidência (na raiz, sem env) e a ativa. */
   newTerminal: () => Promise<void>;
-  /** Desiste do foco pendente: o dock passou a mostrar outro dono e este não pode roubá-lo depois. */
+  /** Desiste do foco pendente: o dock mostra outro dono ou desmontou pelo modo foco, e não pode roubá-lo depois. */
   cancelFocusRequest: () => void;
   /**
    * Congela a abertura de sessões (`reveal`/`newTerminal`/`show` não criam) enquanto a raiz
@@ -180,7 +157,6 @@ export const TERMINAL_ERROR_MESSAGES: Record<string, string> = {
   invalid_notebook: "This notebook cannot have a terminal.",
   path_busy: "This file is being renamed. Try again in a moment.",
   root_changed: "The notebooks folder changed in another window. Reload the page.",
-  no_runtime: "No runtime selected for this notebook. Pick one in the runtime selector.",
 };
 
 /** Traduz um erro de `api/terminals` para `{code, message}` exibível. */
@@ -326,11 +302,9 @@ export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | 
     /** O dock deve voltar visível no `resume` (estava visível, ou foi pedido durante a suspensão). */
     let resumeVisible = false;
     /**
-     * O usuário abriu o dock, criou um terminal ou fechou a sessão ativa com o dock aberto:
-     * o teclado deve ir para o xterm da sessão ativa assim que ele estiver no DOM. Fica fora
-     * do estado reativo e só é atendido por um `mount` depois de pedido, porque o dock também
-     * remonta sem ação do usuário (troca de aba, saída do modo foco), e aí não deve roubar o
-     * foco. Sobrevive ao POST de `newTerminal` e à espera pelo kernel (`createWhenKernelKnown`).
+     * Ação do usuário no dock (abrir, criar terminal, fechar a sessão ativa): o teclado vai ao xterm ativo
+     * no próximo `mount`. Fora do estado reativo, porque o dock remonta sem ação do usuário (troca de aba,
+     * modo foco) e aí não deve focar. Sobrevive ao POST de `newTerminal` e a `createWhenKernelKnown`.
      */
     let focusRequested = false;
     /** Erro do último `kill` (DELETE falhou): fica no banner até o Dismiss ou outro erro. */
@@ -605,10 +579,9 @@ export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | 
     };
 
     /**
-     * Abre uma sessão e a ativa. `focus`: veio de uma ação no terminal (botões "+", `show` e a
-     * espera pelo kernel armada por uma delas) e a sessão criada recebe o teclado ao montar; com o
-     * dock escondido (espera pelo kernel disparada depois de `hide`) ou vindo de `reveal`, o foco
-     * fica onde o usuário está digitando.
+     * Abre uma sessão e a ativa. `focus`: veio de ação no terminal ("+", `show` ou a espera pelo kernel
+     * armada por eles) e a sessão recebe o teclado ao montar; com o dock escondido ou vindo de `reveal`,
+     * o foco fica onde o usuário está digitando.
      */
     const createSession = async (focus: boolean) => {
       if (disposed || suspended || get().creating) return;
@@ -808,10 +781,9 @@ export function createTerminalStore(owner: TerminalOwner, kernel: KernelStore | 
             fitRuntime(ready);
             const status = get().sessions.find((t) => t.id === id)?.status;
             if (status !== "exited" && status !== "replaced" && status !== "error") connect(id);
-            // Atende o pedido do usuário qualquer que seja o status do canal. Com um POST em
-            // andamento o pedido é da sessão que ainda vai nascer, não desta. O xterm pode já
-            // existir (dock reaberto): o foco vai no próximo quadro, com o dock já visível e
-            // ajustado; só então o pedido é consumido, e uma desmontagem antes disso o preserva.
+            // Atende o pedido qualquer que seja o status do canal; com POST em andamento ele é da sessão
+            // que vai nascer. O foco vai no próximo quadro (dock visível e ajustado) e só então o pedido
+            // é consumido: desmontar antes o preserva (o modo foco o descarta via `cancelFocusRequest`).
             if (focusRequested && !get().creating && get().activeId === id) {
               focusFrame = requestAnimationFrame(() => {
                 if (!active || !focusRequested) return;

@@ -388,6 +388,7 @@ class PtyProcess:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._process.wait(), timeout=grace)
         for group in groups:
+            # O PGID não é reaproveitado enquanto o grupo tem membros; com o grupo vazio, killpg dá ESRCH (ignorado).
             _signal_group(group, signal.SIGKILL)
         # Descendentes órfãos já não estão sob `pid`; o início do processo impede matar um PID reciclado.
         current = await asyncio.to_thread(_process_table)

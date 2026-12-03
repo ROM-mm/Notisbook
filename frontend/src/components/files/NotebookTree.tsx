@@ -54,7 +54,7 @@ type Row =
   | { kind: "status"; key: string; level: number; text: string };
 
 /** Menu de contexto de um item (`entry`) ou da área vazia da árvore (`entry: null`, pasta raiz). */
-type RowMenu = { x: number; y: number; entry: ContentEntry | null; origin: HTMLElement };
+type RowMenu = { x: number; y: number; entry: ContentEntry | null; origin: HTMLElement | null };
 
 const INDENT_PX = 14;
 const BASE_PAD_PX = 8;
@@ -176,7 +176,9 @@ export function NotebookTree({
     if (e.target instanceof Element && e.target.closest('[role="treeitem"], [data-editing]')) return;
     e.preventDefault();
     select(null);
-    setMenu({ x: e.clientX, y: e.clientY, entry: null, origin: e.currentTarget });
+    // A div `role=tree` não é focável: ao fechar, o foco volta à linha que é a parada de Tab da árvore.
+    const origin = activeKey ? (refs.current.get(activeKey) ?? null) : null;
+    setMenu({ x: e.clientX, y: e.clientY, entry: null, origin });
   }
 
   function menuItems(target: RowMenu): MenuItem[] {

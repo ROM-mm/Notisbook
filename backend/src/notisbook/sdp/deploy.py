@@ -58,7 +58,7 @@ _DELETE_CHUNK = 100
 _EXCLUDED_DIRS = frozenset({"__pycache__", "pipeline-storage"})
 _BAD_KEY_CHARS = re.compile(r"[\x00-\x1f\x7f\\]")
 _ZONE_ROOTS = frozenset(prefix.rstrip("/") for prefix in PREFIXES)
-# Progresso por fase (fração do job): a barra do frontend lê `progress` de cada evento.
+# Progresso por fase (fração do job): `progress` é o campo de cada evento do job; o contrato não define como o cliente o exibe.
 _PROGRESS = {"validate": 0.05, "buckets": 0.15, "upload": 0.85, "cleanup": 0.98}
 _LOCATION_PROBLEMS = {
     "not_s3": "use um endereço s3:// (ex.: s3://data-platform-artifacts/pipelines/meu-projeto)",
@@ -257,7 +257,10 @@ def _collect(root: Path, spec_path: Path, libraries: list[Path]) -> tuple[Deploy
         key = relative.as_posix()
         if _BAD_KEY_CHARS.search(key):
             raise DeployError(422, "invalid_file_name", "há arquivo com caractere de controle ou barra invertida no nome; renomeie-o")
-        size = path.stat().st_size
+        try:
+            size = path.stat().st_size
+        except OSError:
+            raise DeployError(422, "file_unreadable", f"não foi possível ler o arquivo '{key}'; confira se ele ainda existe e se há permissão de leitura") from None
         total += size
         if size > MAX_FILE_BYTES or total > MAX_TOTAL_BYTES or len(files) >= MAX_FILES:
             raise DeployError(422, "project_too_large", "o projeto excede o limite do deploy (2000 arquivos, 16 MB por arquivo, 64 MB no total)")
@@ -475,7 +478,7 @@ async def _write_manifest(
 ) -> None:
     """Grava o manifesto com `keys`: antes do upload (anterior ∪ envio) e depois da limpeza (só o envio).
 
-    `progress` é do chamador: a barra não pode saltar para o fim do upload antes de os arquivos serem enviados.
+    `progress` (contrato do evento) é do chamador: não pode chegar ao fim do upload antes de os arquivos serem enviados.
     """
     manifest = json.dumps({"version": MANIFEST_VERSION, "files": sorted(keys)}).encode()
     await asyncio.to_thread(objectstore.put_object, connection, plan_.manifest_key, manifest, bucket=plan_.target_bucket)

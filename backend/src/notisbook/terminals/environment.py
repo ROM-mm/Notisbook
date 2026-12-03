@@ -22,6 +22,7 @@ from typing import Any, Literal
 
 from ..maintenance.toolenv import find_uv
 from ..runtimes.docker import catalog as docker_catalog
+from ..sdp.versions import SDP_MIN_VERSION
 
 RuntimeKind = Literal["spark", "duckdb", "glue"]
 
@@ -49,8 +50,6 @@ _SAFE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,40}")
 _RESERVED_ENV = frozenset({"PATH", "SPARK_HOME", "PYTHONHOME", "VIRTUAL_ENV"})
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_DIR_VERSION = re.compile(r"(?:spark|duckdb)-(\d+(?:\.\d+)*)")
-# `spark-pipelines` (SDP) só existe a partir do Spark 4.1, sem teto.
-SDP_MIN_VERSION = (4, 1)
 _NUMERIC_VERSION = re.compile(r"(\d+)\.(\d+)(?:\.\d+)*")
 # Módulos que o extra `pyspark[pipelines]` traz e o CLI importa; env criado antes do extra não os tem.
 SDP_REQUIRED_MODULES = ("yaml", "grpc")

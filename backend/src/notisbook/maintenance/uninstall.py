@@ -143,22 +143,26 @@ def _rm(path: Path) -> None:
 
 @dataclass(frozen=True)
 class _EngineContainer:
-    """Estado do container numa engine; `engine` é None quando a engine não foi verificada (parada)."""
+    """Estado do container numa engine; `engine` é None quando a engine não foi verificada (parada/sem confirmação).
+
+    `host` é o `DOCKER_HOST` da engine, para as dicas de limpeza manual.
+    """
 
     label: str
     state: str
     engine: Engine | None = None
     error: str | None = None
+    host: str | None = None
 
 
 def _assess_in(engine: Engine, home: Path) -> str:
-    """`ours` | `absent` | `foreign` | `other_home` | `unavailable` na engine dada; só leitura."""
+    """`ours` | `absent` | `foreign` | `other_home` | `unreachable` na engine dada; só leitura."""
     runtime = docker_catalog.CATALOG[0]
     try:
         with use_engine(engine):
             info = inspect_container(runtime)
     except docker_cli.DockerError:
-        return "unavailable"
+        return "unreachable"
     if info is None:
         return "absent"
     if not info.owned_by(runtime):
@@ -167,10 +171,14 @@ def _assess_in(engine: Engine, home: Path) -> str:
 
 
 def _assess_containers(home: Path) -> list[_EngineContainer]:
-    """Avalia o container em cada engine alcançável e lista as engines paradas como não verificadas."""
+    """Avalia o container em cada engine alcançável e lista as paradas e as sem confirmação como não verificadas."""
     survey = standalone_resolver().survey()
-    found = [_EngineContainer(engine.label, _assess_in(engine, home), engine) for engine in survey.reachable]
-    found += [_EngineContainer(label, "unavailable") for label in survey.stopped]
+    found = [
+        _EngineContainer(engine.label, _assess_in(engine, home), engine, host=engine.docker_host)
+        for engine in survey.reachable
+    ]
+    found += [_EngineContainer(lb, "unavailable", host=h) for lb, h in zip(survey.stopped, survey.stopped_hosts)]
+    found += [_EngineContainer(lb, "unconfirmed", host=h) for lb, h in zip(survey.unconfirmed, survey.unconfirmed_hosts)]
     return found
 
 
@@ -205,6 +213,7 @@ class _IntegrationContainer:
     state: str
     engine: Engine | None = None
     error: str | None = None
+    host: str | None = None
 
 
 def _assess_integration_containers(home: Path) -> list[_IntegrationContainer]:
@@ -216,16 +225,17 @@ def _assess_integration_containers(home: Path) -> list[_IntegrationContainer]:
             try:
                 container = DockerOps(integration, home, engine).inspect_container()
             except IntegrationError:
-                found.append(_IntegrationContainer(integration, engine.label, "unavailable", engine))
+                found.append(_IntegrationContainer(integration, engine.label, "unavailable", engine, host=engine.docker_host))
                 continue
             state = "absent" if container is None else "ours" if container.owned else "not_ours"
-            found.append(_IntegrationContainer(integration, engine.label, state, engine))
-        found += [_IntegrationContainer(integration, label, "unavailable") for label in survey.stopped]
+            found.append(_IntegrationContainer(integration, engine.label, state, engine, host=engine.docker_host))
+        found += [_IntegrationContainer(integration, lb, "unavailable", host=h) for lb, h in zip(survey.stopped, survey.stopped_hosts)]
+        found += [_IntegrationContainer(integration, lb, "unconfirmed", host=h) for lb, h in zip(survey.unconfirmed, survey.unconfirmed_hosts)]
     return found
 
 
 def _remove_integration_containers(home: Path) -> list[_IntegrationContainer]:
-    """Para (`stop -t`) e apaga, com `rm -fv`, o container de cada integração que é nosso e deste home.
+    """Para (`stop -t`) e apaga, com remoção forçada dos volumes anônimos, o container de cada integração que é nosso e deste home.
 
     Uma falha numa engine fica em `error` do item e não impede as demais. A imagem não é removida, como a do Glue.
     """
@@ -247,7 +257,25 @@ def _integration_line(item: _IntegrationContainer) -> str:
         "absent": f"{prefix} (not present)",
         "not_ours": f"{prefix} (not created by this data folder; left alone)",
         "unavailable": f"{prefix} (engine is not running or not reachable; not checked)",
+        "unconfirmed": f"{prefix} (engine answered but was not confirmed; not checked)",
     }[item.state]
+
+
+# Por que a engine não foi verificada (usado nas mensagens de limpeza).
+_NOT_CHECKED = {
+    "unavailable": "is not running",
+    "unreachable": "did not respond",
+    "unconfirmed": "answered but was not confirmed as this engine",
+}
+
+
+_NO_ENGINE_WARNING = "Notisbook: no Docker engine found; the Docker runtime and integration containers were not checked."
+
+
+def _rm_hint(host: str | None, name: str, *, volumes: bool = False) -> str:
+    """Comando manual de remoção apontado para a engine certa (`DOCKER_HOST`), não para a ativa do operador."""
+    flags = "-fv" if volumes else "-f"
+    return f"DOCKER_HOST={host} docker rm {flags} {name}" if host else f"docker rm {flags} {name}"
 
 
 def _clean_integration_containers(home: Path, failures: list[str]) -> None:
@@ -262,16 +290,16 @@ def _clean_integration_containers(home: Path, failures: list[str]) -> None:
             failures.append(item.error)
         elif item.state == "ours":
             print(f"Removed container {name} ({item.label}).")
-        elif item.state == "unavailable" and item.engine is None:
+        elif item.state in _NOT_CHECKED and item.engine is None:
             print(
-                f"Notisbook: {item.label} is not running; container {name} was not checked there. If it exists "
-                f"and is yours, remove it later with: docker rm -fv {name}",
+                f"Notisbook: {item.label} {_NOT_CHECKED[item.state]}; container {name} was not checked there. If it "
+                f"exists and is yours, remove it later with: {_rm_hint(item.host, name, volumes=True)}",
                 file=sys.stderr,
             )
         elif item.state == "unavailable":
             failures.append(
                 f"{name} ({item.label}): could not inspect the container; if it exists and is yours, "
-                f"remove it with: docker rm -fv {name}"
+                f"remove it with: {_rm_hint(item.host, name, volumes=True)}"
             )
 
 
@@ -302,6 +330,8 @@ def _container_line(item: _EngineContainer) -> str:
         "foreign": f"{prefix} (not created by Notisbook; left alone)",
         "other_home": f"{prefix} (belongs to another data folder; left alone)",
         "unavailable": f"{prefix} (engine is not running; not checked)",
+        "unreachable": f"{prefix} (engine did not respond; not checked)",
+        "unconfirmed": f"{prefix} (engine answered but was not confirmed; not checked)",
     }[item.state]
 
 
@@ -316,6 +346,8 @@ def _print_inventory(
     remove += [_Item(f"Jupyter kernel '{name}'") for name in _kernel_names(home)]
     remove += [_Item(_container_line(item)) for item in containers]
     remove += [_Item(_integration_line(item)) for item in integration_containers]
+    if not containers:
+        print(_NO_ENGINE_WARNING, file=sys.stderr)
     print("Notisbook will REMOVE:")
     for item in remove:
         print(f"  - {item.label}" + (f" ({_human(item.size)})" if item.size is not None else ""))
@@ -349,14 +381,16 @@ def _clean_container(home: Path, failures: list[str]) -> None:
     except docker_cli.DockerError as exc:
         failures.append(str(exc))
         return
+    if not results:
+        print(_NO_ENGINE_WARNING, file=sys.stderr)
     failures.extend(item.error for item in results if item.error is not None)
     for item in results:
         if item.error is not None:
             continue
-        if item.state == "unavailable":
+        if item.state in _NOT_CHECKED:
             print(
-                f"Notisbook: {item.label} is not running; container {runtime.container} was not checked there. If it exists "
-                f"and is yours, remove it later with: docker rm -f {runtime.container}",
+                f"Notisbook: {item.label} {_NOT_CHECKED[item.state]}; container {runtime.container} was not checked "
+                f"there. If it exists and is yours, remove it later with: {_rm_hint(item.host, runtime.container)}",
                 file=sys.stderr,
             )
         elif item.state == "ours":

@@ -126,14 +126,19 @@ export function openTab(path: string, opts?: { replace?: boolean }): void {
   else openNotebook(path, opts);
 }
 
+/** `p` é `path` ou está sob o diretório `path`? Regra única de "sob o caminho" das abas. */
+function isSameOrUnder(p: string, path: string): boolean {
+  return p === path || p.startsWith(`${path}/`);
+}
+
 /** Paths das abas abertas (notebook ou documento) que são `path` ou estão sob o diretório `path`, na ordem das abas. */
 export function openTabsUnder(path: string): string[] {
-  return useWorkspace.getState().tabs.filter((p) => p === path || p.startsWith(`${path}/`));
+  return useWorkspace.getState().tabs.filter((p) => isSameOrUnder(p, path));
 }
 
 /** Algum arquivo aberto em aba (notebook ou documento) é `path` ou está sob o diretório `path`? */
 export function isOpenUnder(path: string): boolean {
-  for (const p of entries.keys()) if (p === path || p.startsWith(`${path}/`)) return true;
+  for (const p of entries.keys()) if (isSameOrUnder(p, path)) return true;
   return false;
 }
 

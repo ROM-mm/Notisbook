@@ -251,10 +251,12 @@ function DocumentEditor({
     // `dirty` compara a árvore de texto com a do disco (`Text.eq`), sem gerar a string a cada tecla;
     // partindo do próprio documento inicial, a comparação pula os trechos que não mudaram.
     let lastRead: { doc: Text; text: string } | null = null;
+    // Atribuído logo após criar o estado: depende dele para quebrar o texto do disco em linhas.
+    let savedDoc: Text;
     const state = EditorState.create({
       doc: content,
       extensions: [
-        lineSeparatorOf(content),
+        lineSeparatorOf(original),
         drawSelection({ drawRangeCursor: false }),
         history(),
         indentOnInput(),
@@ -272,7 +274,7 @@ function DocumentEditor({
         }),
       ],
     });
-    let savedDoc = content === original ? state.doc : state.toText(original);
+    savedDoc = content === original ? state.doc : state.toText(original);
     const view = new EditorView({ parent: host, state });
     viewRef.current = view;
     const unbind = store.getState().bindEditor({

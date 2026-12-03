@@ -38,11 +38,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     installer: SparkInstaller = app.state.installer
     docker: DockerRuntimes = app.state.docker
     docker.start_prune_stale()
-    integrations: IntegrationsService = app.state.integrations
-    integrations.start()
     await asyncio.to_thread(installer.sweep_trash)
     duckdb_installer: DuckDBInstaller = app.state.duckdb
     await asyncio.to_thread(duckdb_installer.sweep_trash)
+    integrations: IntegrationsService = app.state.integrations
+    integrations.start()
     try:
         yield
     finally:
@@ -90,11 +90,6 @@ def create_app(
         resolver = EngineResolver(config_error=str(exc))
     app.state.docker_engine = resolver
     docker_cli.set_env_provider(lambda: env_for(resolver.resolve()))
-    engine = resolver.resolve()
-    if engine is None:
-        logger.info("Engine Docker: nenhuma disponível")
-    else:
-        logger.info("Engine Docker: %s (%s, origem %s)", engine.label, engine.id, engine.source)
     app.state.docker = DockerRuntimes(
         settings.home,
         app.state.jobs,

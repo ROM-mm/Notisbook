@@ -1,22 +1,16 @@
 /**
- * Layout raiz em coluna: barra superior única (marca, menus no hover, nomes dos
- * notebooks abertos e controles do kernel) em largura total, abaixo dela uma
- * linha com a lateral esquerda (⌘B), a coluna central (conteúdo e, abaixo, o dock
- * de terminal, ⌃`) e a lateral direita (⌥⌘B) e, no rodapé, a
- * barra de atalhos (só exibição; os atalhos vivem nos listeners) seguida do uso
- * da máquina (RAM/CPU/Disk).
+ * Layout raiz em coluna: barra superior única (marca, menus no hover, abas abertas e controles do kernel)
+ * em largura total; abaixo, a lateral esquerda (⌘B), a coluna central (conteúdo e, abaixo, o dock de
+ * terminal, ⌃`) e a lateral direita (⌥⌘B); no rodapé, a barra de atalhos (só exibição; os atalhos vivem
+ * nos listeners) seguida do uso da máquina (RAM/CPU/Disk).
  *
  * Pontos de extensão:
- * - `entry`: aba de notebook ativa (ou null), repassada à barra superior
- *   (seletor de ambiente em `components/kernel/KernelSelector.tsx`).
- * - `terminal`: store que o dock, o toggle `>_` e o ⌃` usam (`dockTerminal` em `state/workspace.ts`):
- *   sempre existe, então o terminal está disponível mesmo sem notebook aberto.
- * - Table info / Catalog info (`components/data/TableInfoPanel.tsx`,
- *   `components/data/CatalogInfoPanel.tsx`): um painel por vez (`info.kind` do store),
- *   encaixado entre o conteúdo e a lateral direita, visível só com a lateral esquerda aberta.
- * - Laterais: `Explorer` empilha os cartões de uma lateral; a composição e a
- *   ordem vêm de `state/layout.ts` (LEFT_CARDS/RIGHT_CARDS) e os cartões
- *   concretos são mapeados em `Explorer.tsx`.
+ * - `entry`: aba de notebook ativa (ou null), repassada à barra superior (seletor em `KernelSelector.tsx`).
+ * - `terminal`: store do dock, do toggle `>_` e do ⌃` (`dockTerminal` em `state/workspace.ts`); sempre
+ *   existe, então o terminal está disponível mesmo sem notebook aberto.
+ * - Table info / Catalog info (`components/data/`): um painel por vez (`info.kind`), entre o conteúdo e a
+ *   lateral direita, visível só com a lateral esquerda aberta.
+ * - Laterais: `Explorer` empilha os cartões; composição e ordem em `state/layout.ts` (LEFT_CARDS/RIGHT_CARDS).
  */
 import { useEffect, useRef, type ReactNode } from "react";
 import { DEFAULT_SIDE_PANEL_WIDTH, useLayout } from "../../state/layout";
@@ -84,6 +78,10 @@ export function AppShell({
     previous.getState().cancelFocusRequest();
     shownTerminal.current = terminal;
   }, [terminal]);
+  // O modo foco desmonta o dock: o foco pendente não pode chegar ao teclado quando ele sair do modo foco.
+  useEffect(() => {
+    if (focusMode) terminal.getState().cancelFocusRequest();
+  }, [focusMode, terminal]);
   const showLeft = !focusMode && leftOpen;
   const showRight = !focusMode && rightOpen;
 

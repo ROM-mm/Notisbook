@@ -54,7 +54,7 @@ function fileItems(entry: NotebookEntry | null, doc: DocumentEntry | null): Menu
   const nb = entry?.notebook.getState();
   const ds = doc?.document.getState();
   const ready = nb?.status === "ready";
-  const canSave = nb ? nb.status === "ready" && !nb.saving : ds ? ds.status === "ready" && !ds.readonly && !ds.saving : false;
+  const canSave = nb ? nb.status === "ready" && !nb.saving : ds ? ds.status === "ready" && !ds.readonly && !ds.saving && ds.dirty : false;
   const tabPath = entry?.path ?? doc?.path ?? null;
   return [
     { label: "New notebook", onSelect: () => newNotebook(entry), testId: "menu-file-new" },

@@ -174,7 +174,7 @@ def check_spark_session(state: dict[str, Any]) -> Result:
     # Mesma opção do kernel (incontainer.py): em modo local o pyspark lança a JVM via spark-submit, que lê o env.
     current = os.environ.get("SPARK_SUBMIT_OPTS", "")
     if JVM_IPV4_OPTION not in current.split():
-        os.environ["SPARK_SUBMIT_OPTS"] = f"{current} {JVM_IPV4_OPTION}".strip()
+        os.environ["SPARK_SUBMIT_OPTS"] = f"{current} {JVM_IPV4_OPTION}" if current else JVM_IPV4_OPTION
     spark = (
         SparkSession.builder.master("local[1]")
         .appName("notisbook-validate-runtime")

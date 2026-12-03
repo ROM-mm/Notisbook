@@ -59,7 +59,7 @@ def _rejected(exc: MountRejected) -> HTTPException:
     return HTTPException(422, detail=[{"loc": ["body", exc.field], "msg": exc.message}])
 
 
-async def _guarded(call: Any, runtime: catalog.DockerRuntime) -> None:
+async def _guarded(service: DockerRuntimes, call: Any, runtime: catalog.DockerRuntime) -> None:
     """Executa stop/restart/remove traduzindo as falhas esperadas em status HTTP."""
     try:
         await call(runtime)
@@ -68,7 +68,8 @@ async def _guarded(call: Any, runtime: catalog.DockerRuntime) -> None:
     except InstallInProgress as exc:
         raise HTTPException(409, "Há outra operação em andamento neste runtime") from exc
     except DockerUnavailable as exc:
-        raise HTTPException(503, "Docker indisponível: inicie o Docker Desktop ou o Colima") from exc
+        # Com NOTISBOOK_DOCKER_ENGINE inválido a causa é a configuração, não o Docker parado.
+        raise HTTPException(503, service.engine_error or "Docker indisponível: inicie o Docker Desktop ou o Colima") from exc
     except EngineUnsupported as exc:
         raise HTTPException(409, ENGINE_UNSUPPORTED_MESSAGE) from exc
     except ContainerForeign as exc:
@@ -108,7 +109,7 @@ async def install_runtime(
     try:
         job = service.start_install(runtime, plan, options.recreate)
     except SessionsActive as exc:
-        raise HTTPException(409, "O runtime tem sessões de kernel ativas; feche-as antes de recriar") from exc
+        raise HTTPException(409, "O runtime tem sessões de kernel ou terminais abertos; feche-os antes de recriar") from exc
     except InstallInProgress as exc:
         raise HTTPException(409, "Há outra operação em andamento neste runtime") from exc
     return {"job_id": job.id}
@@ -118,14 +119,14 @@ async def install_runtime(
 async def stop_runtime(key: str, service: Service, kernels: Kernels) -> None:
     runtime = _runtime(key)
     await kernels.close_detached_terminals({runtime.kernel_name})
-    await _guarded(service.stop, runtime)
+    await _guarded(service, service.stop, runtime)
 
 
 @router.post("/runtimes/{key}/restart", status_code=204)
 async def restart_runtime(key: str, service: Service, kernels: Kernels) -> None:
     runtime = _runtime(key)
     await kernels.close_detached_terminals({runtime.kernel_name})
-    await _guarded(service.restart, runtime)
+    await _guarded(service, service.restart, runtime)
 
 
 @router.get("/runtimes/{key}/details")
@@ -137,4 +138,4 @@ async def runtime_details(key: str, service: Service, connections_dir: Connectio
 async def remove_runtime(key: str, service: Service, kernels: Kernels) -> None:
     runtime = _runtime(key)
     await kernels.close_detached_terminals({runtime.kernel_name})
-    await _guarded(service.remove, runtime)
+    await _guarded(service, service.remove, runtime)

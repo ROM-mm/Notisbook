@@ -348,7 +348,7 @@ function saveErrorMessage(err: unknown): string {
   return `Failed to save: ${err.message}`;
 }
 
-const EMPTY_DOC: NotebookDocument ={ nbformat: 4, nbformat_minor: MIN_MINOR_WITH_IDS, metadata: {}, cells: [] };
+const EMPTY_DOC: NotebookDocument = { nbformat: 4, nbformat_minor: MIN_MINOR_WITH_IDS, metadata: {}, cells: [] };
 
 const INITIAL = {
   ...EMPTY_DOC,

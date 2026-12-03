@@ -216,9 +216,10 @@ def _resolve_root(cli_root: Path | None, home: Path) -> tuple[Path, str, bool]:
 
 
 def _stop_owned_containers() -> None:
-    """Fallback síncrono pós-servidor: para (nunca remove) containers do catálogo com label de dono e ainda rodando.
+    """Fallback síncrono pós-servidor: para (sem remover) containers do catálogo com label de dono e ainda rodando.
 
-    Também apaga (stop + rm) os containers das integrações deste home, em paralelo com a parada dos runtimes.
+    Os containers das integrações deste home são a exceção: esses são apagados (stop + rm), em paralelo com a
+    parada dos runtimes.
 
     Percorre toda engine alcançável (Docker Desktop e Colima) e pula as paradas com aviso (as não instaladas, sem
     aviso). Só toca o container desta pasta de dados (label `notisbook.home`). Idempotente: o

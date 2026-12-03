@@ -15,7 +15,7 @@
  * - Só a sessão ativa é montada (`mount` do store); desmontar não fecha o canal.
  * - No modo foco o dock some junto com as laterais; abrir o dock sai do foco.
  */
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { useLayout } from "../../state/layout";
 import {
   selectActiveSession,
@@ -126,6 +126,9 @@ function Dock({ store }: { store: TerminalStore }) {
   const toggleMaximized = useLayout((s) => s.toggleTerminalDockMaximized);
   const screenRef = useRef<HTMLDivElement>(null);
   const baseHeight = useRef(0);
+  const ariaId = useId();
+  const panelId = `${ariaId}-panel`;
+  const tabId = (id: string) => `${ariaId}-tab-${id}`;
 
   // Só a sessão ativa fica montada; o retorno de `mount` tira o xterm do DOM sem fechar o canal.
   useEffect(() => {
@@ -177,35 +180,41 @@ function Dock({ store }: { store: TerminalStore }) {
         data-testid="terminal-dock"
       >
         <div className={styles.head}>
-          <div className={styles.tabs} role="tablist" aria-label="Terminals">
-            {sessions.map((s) => {
-              const label = sessionLabel(s);
-              const on = s.id === activeId;
-              return (
-                <div key={s.id} className={styles.tab} data-active={on || undefined} data-testid="terminal-tab">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={on}
-                    className={styles.tabMain}
-                    title={STATUS_TEXT[s.status] ? `${label} · ${STATUS_TEXT[s.status]}` : label}
-                    onClick={() => activate(s.id)}
-                  >
-                    <span className={styles.mark} data-status={s.status} aria-hidden="true" />
-                    {label}
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.tabClose}
-                    aria-label={`Close ${label}`}
-                    title="Kill terminal"
-                    onClick={() => void kill(s.id)}
-                  >
-                    <CloseIcon size={11} />
-                  </button>
-                </div>
-              );
-            })}
+          <div className={styles.tabs}>
+            {/* O "+" fica fora do tablist, que só deve conter as abas. */}
+            <div className={styles.tabList} role="tablist" aria-label="Terminals">
+              {sessions.map((s) => {
+                const label = sessionLabel(s);
+                const on = s.id === activeId;
+                return (
+                  <div key={s.id} className={styles.tab} data-active={on || undefined} data-testid="terminal-tab">
+                    <button
+                      type="button"
+                      role="tab"
+                      id={tabId(s.id)}
+                      aria-selected={on}
+                      // Um painel só, o da sessão ativa, controlado por todas as abas.
+                      aria-controls={active ? panelId : undefined}
+                      className={styles.tabMain}
+                      title={STATUS_TEXT[s.status] ? `${label} · ${STATUS_TEXT[s.status]}` : label}
+                      onClick={() => activate(s.id)}
+                    >
+                      <span className={styles.mark} data-status={s.status} aria-hidden="true" />
+                      {label}
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.tabClose}
+                      aria-label={`Close ${label}`}
+                      title="Kill terminal"
+                      onClick={() => void kill(s.id)}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
             <button
               type="button"
               className={styles.tabAdd}
@@ -289,7 +298,7 @@ function Dock({ store }: { store: TerminalStore }) {
           </div>
         ) : null}
         {active ? (
-          <div className={styles.screen}>
+          <div className={styles.screen} role="tabpanel" id={panelId} aria-labelledby={tabId(active.id)}>
             <div ref={screenRef} className={styles.host} data-testid="terminal-screen" />
           </div>
         ) : (

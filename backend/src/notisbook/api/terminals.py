@@ -22,9 +22,9 @@ from fastapi import (
 from pydantic import BaseModel, Field, model_validator
 
 from ..kernels.service import (
-    DockerRuntimeError,
     RUNTIME_NOT_INSTALLED_CODE,
     RUNTIME_NOT_INSTALLED_MESSAGE,
+    DockerRuntimeError,
     KernelNotFound,
     RuntimeNotInstalled,
 )
@@ -37,9 +37,9 @@ from ..terminals.service import (
     MAX_INPUT_FRAME,
     TerminalLimit,
     TerminalNotFound,
+    TerminalScope,
     TerminalService,
     TerminalUnavailable,
-    TerminalScope,
     TerminalViewer,
     valid_notebook,
 )
@@ -213,6 +213,9 @@ async def delete_notebook_terminals(
         raise HTTPException(422, _detail("invalid_scope", "Informe notebook ou scope=root"))
 
 
+_PUMP_DRAIN_S = 0.5
+
+
 @ws_router.websocket("/terminals/{terminal_id}/channel")
 async def terminal_channel(websocket: WebSocket, terminal_id: str) -> None:
     if not await guard_websocket(websocket):
@@ -236,6 +239,8 @@ async def terminal_channel(websocket: WebSocket, terminal_id: str) -> None:
     finally:
         terminals.detach(terminal_id, viewer)
         if pump is not None:
+            # O receptor pode terminar antes do `exit`: dá ao pump um instante para entregá-lo antes de cancelar.
+            await asyncio.wait({pump}, timeout=_PUMP_DRAIN_S)
             pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
         with contextlib.suppress(Exception):

@@ -13,6 +13,8 @@ DEFAULT_PORT = 8765
 # Alias interno pelo qual o container alcança o backend do Mac; só as rotas de runtime aceitam esse Host.
 # O Colima o resolve nativamente; o Docker Desktop o recebe por `--add-host` (ver `runtimes/docker/engine.py`).
 RUNTIME_HOST = "host.lima.internal"
+# Subpasta de `<home>` com o registro do backend e os locks de integração.
+RUN_DIR = "run"
 
 
 def default_root(home: Path) -> Path:

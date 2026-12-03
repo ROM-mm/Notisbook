@@ -92,7 +92,7 @@ async def list_versions(installer: Installer, catalogs: Catalogs) -> dict[str, A
 async def install_version(body: InstallBody, installer: Installer, kernels: Kernels) -> dict[str, str]:
     name = kernel_name(body.version)
     if kernels.has_session(name):
-        raise HTTPException(409, f"Spark {body.version} has an active kernel session")
+        raise HTTPException(409, f"Spark {body.version} has an active kernel session or open terminals")
     try:
         job = installer.start(body.version)
     except InstallInProgress as exc:

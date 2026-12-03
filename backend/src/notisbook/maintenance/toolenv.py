@@ -26,7 +26,8 @@ class ToolEnv:
     version: str
 
 
-def _executable_file(path: Path) -> bool:
+def executable_file(path: Path) -> bool:
+    """Arquivo regular com permissão de execução (único teste de executável do backend de ferramentas)."""
     return path.is_file() and os.access(path, os.X_OK)
 
 
@@ -34,9 +35,10 @@ def find_uv() -> str | None:
     """Caminho absoluto do `uv`: PATH, depois os destinos do instalador oficial.
 
     O servidor pode subir sem `~/.local/bin` no PATH (serviço, container, shell não-login), mas é
-    onde o `install.sh` e o instalador do uv o colocam. `UV_INSTALL_DIR` e `XDG_BIN_HOME` só valem
-    se absolutos; um `uv` achado no PATH por caminho relativo (entrada vazia ou `.`) é descartado,
-    para nunca executar algo do cwd do servidor.
+    onde o `install.sh` e o instalador do uv o colocam. `UV_INSTALL_DIR`, `XDG_BIN_HOME` e
+    `XDG_DATA_HOME` (destino `$XDG_DATA_HOME/../bin` do instalador do uv) só valem se absolutos;
+    um `uv` achado no PATH por caminho relativo (entrada vazia ou `.`) é descartado, para nunca
+    executar algo do cwd do servidor.
     """
     on_path = shutil.which("uv")
     if on_path and Path(on_path).is_absolute():
@@ -48,8 +50,11 @@ def find_uv() -> str | None:
     xdg_bin = os.environ.get("XDG_BIN_HOME")
     if xdg_bin and Path(xdg_bin).is_absolute():
         candidates.append(Path(xdg_bin) / "uv")
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data and Path(xdg_data).is_absolute():
+        candidates.append(Path(xdg_data) / ".." / "bin" / "uv")
     candidates.append(Path.home() / ".local" / "bin" / "uv")
-    return next((str(c) for c in candidates if _executable_file(c)), None)
+    return next((str(c) for c in candidates if executable_file(c)), None)
 
 
 def uv_tool_dir(uv: str) -> Path | None:

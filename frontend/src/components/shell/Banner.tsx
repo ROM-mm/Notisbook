@@ -26,7 +26,6 @@ import {
 } from "../../state/workspace";
 import { KernelToolbar } from "../kernel/KernelToolbar";
 import { toggleTerminalPanel } from "../terminal/TerminalDock";
-import dockStyles from "../terminal/TerminalDock.module.css";
 import styles from "./Banner.module.css";
 import { CloseIcon, FocusIcon, HomeBrandMark, PanelLeftIcon, PanelRightIcon, PlusIcon, TerminalIcon } from "./icons";
 import { MenuBar, newNotebook } from "./MenuBar";
@@ -94,7 +93,7 @@ function TerminalToggle({ terminal }: { terminal: TerminalStore }) {
   return (
     <button
       type="button"
-      className={`${styles.toggle} ${dockStyles.toggleHost}`}
+      className={`${styles.toggle} ${styles.toggleHost}`}
       data-testid="toggle-terminal-panel"
       title="Toggle terminal panel (⌃`)"
       aria-label="Terminal panel"
@@ -102,7 +101,7 @@ function TerminalToggle({ terminal }: { terminal: TerminalStore }) {
       onClick={() => toggleTerminalPanel(terminal)}
     >
       <TerminalIcon size={15} />
-      {live && !open ? <span className={dockStyles.liveDot} title="Terminal session running" data-testid="terminal-live-dot" /> : null}
+      {live && !open ? <span className={styles.liveDot} title="Terminal session running" data-testid="terminal-live-dot" /> : null}
     </button>
   );
 }

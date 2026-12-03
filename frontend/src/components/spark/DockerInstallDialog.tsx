@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { DockerRuntime } from "../../api/types";
 import dlg from "../../styles/dialog.module.css";
-import { baseImage, DockerEngineNotices, dockerError, dockerUnavailableText, engineText, formatBytes } from "./DockerDetailsDialog";
+import { baseImage, DockerEngineNotices, dockerError, dockerUnavailableText, engineText, formatBytes, otherEngineContainerNote } from "./DockerDetailsDialog";
 import { JobProgress, type JobLabels } from "./JobProgress";
 import type { InstallJob } from "./useSparkData";
 import styles from "./Spark.module.css";
@@ -70,6 +70,7 @@ export function DockerInstallDialog({ runtime, recreate, connectionsDir, job, on
   const states = stepStates(job);
   const size = formatBytes(runtime.image_size);
   const mounts = runtime.mounts?.current ?? null;
+  const otherEngine = recreate ? otherEngineContainerNote(runtime) : null;
 
   useEffect(() => {
     const d = ref.current;
@@ -136,7 +137,7 @@ export function DockerInstallDialog({ runtime, recreate, connectionsDir, job, on
 
       <dl className={`${styles.facts} ${styles.dockerFacts}`}>
         <dt>Engine</dt>
-        <dd data-testid="docker-install-engine">{runtime.engine ? engineText(runtime.engine) : "none detected"}</dd>
+        <dd data-testid="docker-install-engine">{runtime.engine ? engineText(runtime.engine) : runtime.engine_error ? "invalid selection (NOTISBOOK_DOCKER_ENGINE)" : "none detected"}</dd>
         <dt>Dockerfile</dt>
         <dd className={styles.mono} data-testid="docker-install-dockerfile">
           {runtime.dockerfile.path}
@@ -156,7 +157,11 @@ export function DockerInstallDialog({ runtime, recreate, connectionsDir, job, on
         </dd>
       </dl>
 
-      {recreate ? <p className={styles.notice}>The current container will be removed and created again with the folders above. The image is kept.</p> : null}
+      {recreate ? (
+        <p className={styles.notice}>
+          The container on the current engine will be removed and created again with the folders above. The image is kept.{otherEngine ? ` ${otherEngine}` : ""}
+        </p>
+      ) : null}
       {!runtime.available ? <p className={styles.error}>{dockerUnavailableText(runtime.engine, platform, runtime.engine_error)}</p> : <DockerEngineNotices engine={runtime.engine} />}
       {runtime.mounts?.error ? <p className={styles.error}>{runtime.mounts.error}</p> : null}
 

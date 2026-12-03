@@ -35,6 +35,13 @@
   scrollbar-width: none;
 }
 
+/* Tablist dentro do trilho rolável `.tabs`: não encolhe, para a rolagem continuar no trilho. */
+.tabList {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+}
+
 .tab {
   display: inline-flex;
   flex: none;
@@ -118,7 +125,7 @@
   background: var(--color-danger);
 }
 
-/* Badge do diretório inicial (raiz do FILES): borda tracejada, como no mockup. */
+/* Badge do diretório inicial (raiz do FILES): a borda tracejada o marca como informativo, não clicável como as abas. */
 .badge {
   display: inline-flex;
   flex: 0 1 auto;
@@ -250,30 +257,4 @@
   padding: var(--space-3) var(--space-4);
   color: var(--color-text-subtle);
   font-size: var(--font-size-sm);
-}
-
-/* Toggle >_ (Banner): ponto verde quando o dock está fechado e há sessão viva. */
-.toggleHost {
-  position: relative;
-}
-
-.toggleHost:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.toggleHost:disabled:hover {
-  background: transparent;
-  color: var(--color-text-muted);
-}
-
-.liveDot {
-  position: absolute;
-  top: 3px;
-  right: 3px;
-  width: 6px;
-  height: 6px;
-  background: var(--color-success);
-  box-shadow: 0 0 0 1.5px var(--color-bg-side);
-  pointer-events: none;
 }

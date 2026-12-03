@@ -251,7 +251,6 @@ class TerminalService:
             raise TerminalNotFound(terminal_id)
         return session
 
-
     async def create_root(
         self, cwd: Path, rows: int = DEFAULT_ROWS, cols: int = DEFAULT_COLS
     ) -> dict[str, str | None]:
@@ -318,7 +317,7 @@ class TerminalService:
         elif owned >= MAX_TERMINALS_PER_NOTEBOOK:
             raise TerminalLimit(f"Limite de {MAX_TERMINALS_PER_NOTEBOOK} terminais por notebook atingido")
 
-    async def restart(self, notebook: str, kernel_name: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    async def restart(self, notebook: str, kernel_name: str) -> tuple[list[dict[str, str | None]], list[dict[str, str]]]:
         """Reinicia os terminais de `notebook` no runtime `kernel_name`, mantendo os ids.
 
         Erros de runtime/Docker são levantados antes de tocar em qualquer sessão. Devolve `(reiniciados, falhas)`;
@@ -344,11 +343,11 @@ class TerminalService:
 
     async def _restart_targets(
         self, targets: list[TerminalSession], kernel_name: str
-    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    ) -> tuple[list[dict[str, str | None]], list[dict[str, str]]]:
         runtime = await self._kernels.terminal_runtime(kernel_name)
         if runtime.kind == "glue":
             await self._preflight_glue(runtime, targets[0].cwd)
-        restarted: list[dict[str, str]] = []
+        restarted: list[dict[str, str | None]] = []
         failed: list[dict[str, str]] = []
         for session in targets:
             async with session.lock:
@@ -366,6 +365,7 @@ class TerminalService:
                     restarted.append(session.info())
                     continue
                 session.closing = True
+                self._cancel_ttl(session)
                 await self._release(session)
                 self._finish_viewer(session, None)
                 self._sessions.pop(session.id, None)
@@ -380,7 +380,6 @@ class TerminalService:
         await self._launch(session)
         if session.viewer is not None:
             session.viewer.push_json({"type": "restarted", "runtime": runtime.label})
-
 
     async def _launch(self, session: TerminalSession) -> None:
         generation = session.generation
@@ -479,7 +478,6 @@ class TerminalService:
             if local is not None:
                 await asyncio.to_thread(local.cleanup)
 
-
     def _data_handler(self, session: TerminalSession, generation: int) -> Callable[[bytes], None]:
         def on_data(chunk: bytes) -> None:
             if session.generation != generation:
@@ -515,7 +513,6 @@ class TerminalService:
         if viewer is not None:
             viewer.push_json({"type": "exit", "code": code})
             viewer.push_close(WS_NORMAL)
-
 
     def attach(self, terminal_id: str) -> TerminalViewer:
         """Torna o chamador o viewer único: o anterior recebe close 4409; entrega `attached` e o replay do ring."""
@@ -572,7 +569,6 @@ class TerminalService:
         session.pty.resize(rows, cols)
         session.rows, session.cols = rows, cols
 
-
     def _arm_ttl(self, session: TerminalSession) -> None:
         self._cancel_ttl(session)
         session.ttl = asyncio.get_running_loop().call_later(self._detached_ttl, self._expired, session)
@@ -594,11 +590,11 @@ class TerminalService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-
-    async def _remove(self, session: TerminalSession, *, only_detached: bool = False) -> None:
+    async def _remove(self, session: TerminalSession, *, only_detached: bool = False) -> bool:
+        """Encerra a sessão; `False` se não havia o que fazer (já em encerramento ou, com `only_detached`, com viewer)."""
         async with session.lock:
             if session.closing or (only_detached and session.viewer is not None):
-                return
+                return False
             session.closing = True
             self._cancel_ttl(session)
             session.generation += 1
@@ -607,6 +603,7 @@ class TerminalService:
             finally:
                 self._finish_viewer(session, None)
                 self._sessions.pop(session.id, None)
+            return True
 
     async def delete(self, terminal_id: str) -> None:
         session = self._sessions.get(terminal_id)
@@ -641,11 +638,12 @@ class TerminalService:
             and s.notebook not in restarting
             and (kernel_names is None or (s.runtime is not None and s.runtime.kernel_name in kernel_names))
         ]
-        await asyncio.gather(*(self._remove(s, only_detached=True) for s in targets), return_exceptions=True)
+        results = await asyncio.gather(*(self._remove(s, only_detached=True) for s in targets), return_exceptions=True)
         for session in targets:
             async with session.lock:
                 pass
-        return len(targets)
+        # Falha no release ainda remove a sessão (o `finally` do `_remove`); só o `False` não encerrou nada.
+        return sum(1 for result in results if result is not False)
 
     async def shutdown_all(self) -> None:
         """Encerra todos os terminais (processo, árvore e sessão no container); nada novo abre depois."""

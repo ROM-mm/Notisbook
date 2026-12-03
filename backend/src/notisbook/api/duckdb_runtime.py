@@ -151,7 +151,7 @@ async def install_version(body: InstallBody, installer: Installer, kernels: Kern
     if body.version not in _manifests(installer):
         raise HTTPException(422, f"DuckDB {body.version} is not in the extension manifest")
     if _has_session(body.version, installer, kernels):
-        raise HTTPException(409, f"DuckDB {body.version} has an active kernel session")
+        raise HTTPException(409, f"DuckDB {body.version} has an active kernel session or open terminals")
     try:
         job = installer.start(body.version)
     except InstallInProgress as exc:
