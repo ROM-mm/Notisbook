@@ -1,16 +1,17 @@
 """Deploy de um projeto SDP para o storage local: valida, cria os buckets citados, envia o projeto e limpa as sobras.
 
 `plan` roda antes do job (síncrono, só leitura do disco local) e levanta `DeployError` com a causa em pt-BR;
-`inspect_target` lê o destino (manifesto e objetos) sem escrever; `execute` é o corpo do job e reporta as fases
-`buckets`, `upload` e `cleanup`. Substituição: o destino recebe tudo, depois o manifesto `.notisbook-deploy.json`
-(chaves publicadas) e só então perde as sobras, que são APENAS chaves do manifesto anterior fora do envio atual:
-o destino nunca fica vazio e objeto alheio ao projeto nunca é apagado. Uma falha no meio deixa uma mistura que o
-próximo deploy corrige. Só o spec (nome original) e os arquivos das `libraries` sobem.
+`inspect_target` lê o destino (manifesto e objetos) sem escrever e `fingerprint` resume o que a prévia mostrou;
+`execute` é o corpo do job e reporta as fases `buckets`, `upload` e `cleanup`. O manifesto `.notisbook-deploy.json`
+é gravado com anterior ∪ envio ANTES do upload e regravado só com o envio DEPOIS da limpeza: falha no upload ou na
+limpeza deixa toda sobra rastreada e o próximo deploy a remove. Só chaves do manifesto são apagadas (objeto alheio
+nunca) e o destino nunca fica vazio. Só o spec (nome original) e os arquivos das `libraries` sobem.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -119,6 +120,12 @@ class TargetState:
     def to_delete(self, plan: DeployPlan) -> list[str]:
         """Sobras que o deploy apagaria: chaves do manifesto anterior que o envio atual não republica."""
         return sorted(self.previous - plan.keys)
+
+
+def fingerprint(plan_: DeployPlan, state: TargetState) -> str:
+    """Hash estável do que a prévia mostra (destino, arquivos e sobras): muda se o projeto ou o manifesto do destino mudar."""
+    shown = {"target": plan_.target_uri, "files": [item.key for item in plan_.files], "to_delete": state.to_delete(plan_)}
+    return hashlib.sha256(json.dumps(shown, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
 _active: set[str] = set()
@@ -344,8 +351,10 @@ async def execute(job: Job, plan_: DeployPlan, connection: Connection, state: Ta
             "validate", f"Projeto validado: {plan_.spec_name} e {len(plan_.files) - 1} arquivo(s) de transformação", _PROGRESS["validate"]
         )
         await _create_buckets(job, plan_, connection)
+        await _write_manifest(job, plan_, connection, state.previous | plan_.keys, "upload", "Manifesto gravado com o envio e as sobras")
         await _upload(job, plan_, connection)
         removed = await _cleanup(job, plan_, connection, state)
+        await _write_manifest(job, plan_, connection, plan_.keys, "cleanup", f"Manifesto {MANIFEST_NAME} atualizado")
         await job.emit(
             "cleanup",
             f"Deploy concluído em {plan_.target_uri}: {len(plan_.files)} arquivo(s) enviado(s), {removed} sobra(s) removida(s)",
@@ -455,9 +464,15 @@ async def _upload(job: Job, plan_: DeployPlan, connection: Connection) -> None:
             objectstore.put_object, connection, f"{plan_.target_prefix}/{item.key}", body, bucket=plan_.target_bucket
         )
         await job.emit("upload", f"Enviado {item.key} ({index}/{len(plan_.files)})", round(first + (last - first) * index / len(plan_.files), 3))
-    manifest = json.dumps({"version": MANIFEST_VERSION, "files": sorted(plan_.keys)}).encode()
+
+
+async def _write_manifest(
+    job: Job, plan_: DeployPlan, connection: Connection, keys: frozenset[str], phase: str, line: str
+) -> None:
+    """Grava o manifesto com `keys`: antes do upload (anterior ∪ envio) e depois da limpeza (só o envio)."""
+    manifest = json.dumps({"version": MANIFEST_VERSION, "files": sorted(keys)}).encode()
     await asyncio.to_thread(objectstore.put_object, connection, plan_.manifest_key, manifest, bucket=plan_.target_bucket)
-    await job.emit("upload", f"Manifesto {MANIFEST_NAME} gravado", _PROGRESS["upload"])
+    await job.emit(phase, line, _PROGRESS["upload"])
 
 
 async def _cleanup(job: Job, plan_: DeployPlan, connection: Connection, state: TargetState) -> int:
