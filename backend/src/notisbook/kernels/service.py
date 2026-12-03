@@ -38,6 +38,7 @@ from ..runtimes.docker import launch as docker_launch
 from ..runtimes.docker.engine import (
     HOST_NET_HINT,
     Engine,
+    _socket_key,
     engine_label,
     env_for,
     use_engine,
@@ -151,6 +152,8 @@ START_TIMEOUT_NEUTRAL_MESSAGE = (
 DOCKER_SWEEP_WAIT = 25.0
 DOCKER_STOP_WAIT = 25.0
 DOCKER_ELSEWHERE_WAIT = 5.0
+# Folga mínima do prazo para ainda valer abrir mais uma sonda.
+DOCKER_ELSEWHERE_MIN_PROBE_S = 0.2
 DOCKER_STOP_SKIPPED = (
     TimeoutError,
     ContainerMissing,
@@ -1175,10 +1178,10 @@ class KernelService:
             return None
         deadline = time.monotonic() + DOCKER_ELSEWHERE_WAIT
         for other in docker.engines.survey(deadline).reachable:
-            if other.docker_host == engine.docker_host:
+            if _socket_key(other.docker_host) == _socket_key(engine.docker_host):
                 continue
             remaining = deadline - time.monotonic()
-            if remaining <= 0.2:
+            if remaining <= DOCKER_ELSEWHERE_MIN_PROBE_S:
                 break
             try:
                 with use_engine(other):
@@ -1228,10 +1231,8 @@ class KernelService:
                     f"O runtime Docker foi instalado em {found}; a engine atual é {engine.label}: "
                     "instale ou recrie o runtime aqui (Settings › Runtimes)",
                 )
-            if engine.id == "colima":
-                opposite, override = "desktop", "NOTISBOOK_DOCKER_ENGINE=desktop"
-            else:
-                opposite, override = "colima", "NOTISBOOK_DOCKER_ENGINE=colima"
+            opposite = "desktop" if engine.id == "colima" else "colima"
+            override = f"NOTISBOOK_DOCKER_ENGINE={opposite}"
             raise DockerRuntimeError(
                 409,
                 f"O container {runtime.container} não existe na engine atual ({engine.label}): use Recriar no runtime "

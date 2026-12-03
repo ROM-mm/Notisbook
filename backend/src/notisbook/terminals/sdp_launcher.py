@@ -366,7 +366,8 @@ class SdpRuns:
         spec_path = _spec_path(args, Path(cwd))
         if spec_path is not None:
             _refuse_managed_spec(spec_path)
-        info = self._session_or_refuse(session_id)
+        with self._lock:
+            info = self._session_or_refuse(session_id)
         # Checagens de I/O (módulos no disco, conexão na porta) fora do lock: `owns()` roda no caminho do PTY.
         missing = sdp_missing_modules(info.env_dir)
         if missing:
@@ -376,7 +377,7 @@ class SdpRuns:
         if _grpc_port_busy():
             raise SdpRefused(409, "sdp_port_busy", f"a porta {GRPC_PORT} do Spark Connect está em uso por outro processo; finalize-o e rode de novo")
         with self._lock:
-            info = self._session_or_refuse(session_id, locked=True)
+            info = self._session_or_refuse(session_id)
             self._refuse_if_active()
             run_dir = self._make_run_dir(info)
             run = _Run(uuid.uuid4().hex, session_id, run_dir, pid)
@@ -387,12 +388,9 @@ class SdpRuns:
             self.finish(session_id, run.run_id)
             raise
 
-    def _session_or_refuse(self, session_id: str, locked: bool = False) -> _SessionInfo:
-        if locked:
-            info = self._sessions.get(session_id)
-        else:
-            with self._lock:
-                info = self._sessions.get(session_id)
+    def _session_or_refuse(self, session_id: str) -> _SessionInfo:
+        """Sessão registrada ou recusa 409; o chamador deve segurar `self._lock`."""
+        info = self._sessions.get(session_id)
         if info is None:
             raise SdpRefused(409, "sdp_session_gone", "esta sessão de terminal não está mais ativa; abra um novo terminal")
         return info

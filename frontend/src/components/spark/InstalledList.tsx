@@ -12,7 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 import { duckdbKernelName, getDuckDBExtensions } from "../../api/duckdb";
 import { ApiError, errorMessage } from "../../api/http";
 import type { DockerRuntime, DockerRuntimes, DuckDBExtensions, DuckDBStatus, InstalledDuckDB, InstalledSpark, SessionInfo, SparkVersions } from "../../api/types";
-import { currentEngine, dockerEngineError, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText, recreateBlockReason } from "./DockerDetailsDialog";
+import { currentEngine, dockerEngineError, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText, inUse, recreateBlockReason } from "./DockerDetailsDialog";
 import { DockerInstalledRow } from "./DockerInstalledRow";
 import { PackagesDialog } from "./PackagesDialog";
 import { CategoryTag, SupportBadge } from "./RuntimeCombo";
@@ -42,8 +42,6 @@ function removeError(err: unknown): string {
     return `The runtime was not fully removed. ${err.message}. Delete what is left manually and try again.`;
   return errorMessage(err);
 }
-
-const inUse = (using: SessionInfo[]) => (using.length === 1 ? "1 open notebook" : `${using.length} open notebooks`);
 
 /** Confirmação + remoção com estado de "Removing…" e erro por linha. */
 function useRemove(onRemove: () => Promise<void>, confirmText: string) {

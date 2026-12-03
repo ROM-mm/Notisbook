@@ -66,11 +66,14 @@ export function otherEngineContainerNote(rt: DockerRuntime): string | null {
   return `The container "${rt.container_name}" on ${engineLabel(installed)} is not removed; remove it there if you no longer need it.`;
 }
 
+/** Plural único de "N open notebooks" para os textos de bloqueio por sessão aberta. */
+export const inUse = (using: SessionInfo[]) => (using.length === 1 ? "1 open notebook" : `${using.length} open notebooks`);
+
 /** Por que Recriar (e Remover) está bloqueado: job rodando, notebook aberto ou Docker fora; null se liberado. */
 export function recreateBlockReason(rt: DockerRuntime, using: SessionInfo[]): string | null {
   if (rt.busy) return "A job is running for this runtime.";
   if (using.length > 0)
-    return `In use by ${using.length === 1 ? "1 open notebook" : `${using.length} open notebooks`}: ${using.map((s) => s.path).join(", ")}. Close the tab first.`;
+    return `In use by ${inUse(using)}: ${using.map((s) => s.path).join(", ")}. Close the tab first.`;
   if (!rt.available) return "Docker is not available.";
   return null;
 }
@@ -188,7 +191,7 @@ export function DockerDetailsDialog({ runtime, connectionsDir, sessions, onActio
 
   const rt = details ?? runtime;
   const running = !!rt.container?.running;
-  const blockReason = sessions.length > 0 ? `In use by ${sessions.length === 1 ? "1 open notebook" : `${sessions.length} open notebooks`}. Close the tab first.` : rt.busy ? "A job is running for this runtime." : null;
+  const blockReason = sessions.length > 0 ? `In use by ${inUse(sessions)}. Close the tab first.` : rt.busy ? "A job is running for this runtime." : null;
   const packages = useMemo(() => {
     const q = filter.trim().toLowerCase();
     const all = details?.packages ?? [];

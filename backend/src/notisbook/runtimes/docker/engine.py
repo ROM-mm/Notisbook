@@ -212,20 +212,18 @@ def _context_host(name: str, base: Mapping[str, str], timeout: float = PROBE_TIM
 @dataclass(frozen=True)
 class EngineSurvey:
     """Engines que respondem, as presentes sem resposta (`stopped`), as que respondem sem confirmar a engine
-    (`unconfirmed`) e as sem socket (`absent`, não instaladas). `*_hosts` têm a mesma ordem das listas de rótulos."""
+    (`unconfirmed`) e as sem socket (`absent`, não instaladas). `stopped` e `unconfirmed` são pares `(rótulo, host)`."""
 
     reachable: list[Engine] = field(default_factory=list)
-    stopped: list[str] = field(default_factory=list)
+    stopped: list[tuple[str, str]] = field(default_factory=list)
     absent: list[str] = field(default_factory=list)
-    unconfirmed: list[str] = field(default_factory=list)
-    stopped_hosts: list[str] = field(default_factory=list)
-    unconfirmed_hosts: list[str] = field(default_factory=list)
+    unconfirmed: list[tuple[str, str]] = field(default_factory=list)
 
     def __str__(self) -> str:
         reachable = ", ".join(f"{e.label} ({e.id})" for e in self.reachable) or "-"
         return (
-            f"reachable: {reachable}; stopped: {', '.join(self.stopped) or '-'}; "
-            f"unconfirmed: {', '.join(self.unconfirmed) or '-'}; absent: {', '.join(self.absent) or '-'}"
+            f"reachable: {reachable}; stopped: {', '.join(lb for lb, _ in self.stopped) or '-'}; "
+            f"unconfirmed: {', '.join(lb for lb, _ in self.unconfirmed) or '-'}; absent: {', '.join(self.absent) or '-'}"
         )
 
 
@@ -372,10 +370,8 @@ class EngineResolver:
         absent_hosts = [(lb, h) for lb, h in absent_hosts if _socket_key(h) not in reachable_keys]
         if selected is None:
             self._add_unanswered_explicit(stopped_hosts, absent_hosts, unconfirmed_hosts)
-        survey.stopped.extend(lb for lb, _ in stopped_hosts)
-        survey.stopped_hosts.extend(h for _, h in stopped_hosts)
-        survey.unconfirmed.extend(lb for lb, _ in unconfirmed_hosts)
-        survey.unconfirmed_hosts.extend(h for _, h in unconfirmed_hosts)
+        survey.stopped.extend(stopped_hosts)
+        survey.unconfirmed.extend(unconfirmed_hosts)
         survey.absent.extend(lb for lb, _ in absent_hosts)
         return survey
 

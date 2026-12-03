@@ -229,18 +229,22 @@ async def terminal_channel(websocket: WebSocket, terminal_id: str) -> None:
         await websocket.close(code=WS_UNKNOWN_TERMINAL)
         return
     pump: asyncio.Task[None] | None = None
+    client_left = True
     try:
         await websocket.accept()
         pump = asyncio.create_task(_pump(websocket, viewer))
         receiver = asyncio.create_task(_receive(websocket, terminals, terminal_id, viewer))
         await asyncio.wait({pump, receiver}, return_when=asyncio.FIRST_COMPLETED)
+        if receiver.done() and not receiver.cancelled() and receiver.exception() is None:
+            client_left = receiver.result()
         receiver.cancel()
         await asyncio.gather(receiver, return_exceptions=True)
     finally:
         terminals.detach(terminal_id, viewer)
         if pump is not None:
-            # O receptor pode terminar antes do `exit`: dá ao pump um instante para entregá-lo antes de cancelar.
-            await asyncio.wait({pump}, timeout=_PUMP_DRAIN_S)
+            if not client_left:
+                # Sessão encerrada: o receptor pode terminar antes do `exit`; dá ao pump um instante para entregá-lo.
+                await asyncio.wait({pump}, timeout=_PUMP_DRAIN_S)
             pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
         with contextlib.suppress(Exception):
@@ -263,12 +267,13 @@ async def _pump(websocket: WebSocket, viewer: TerminalViewer) -> None:
         return
 
 
-async def _receive(websocket: WebSocket, terminals: TerminalService, terminal_id: str, viewer: TerminalViewer) -> None:
+async def _receive(websocket: WebSocket, terminals: TerminalService, terminal_id: str, viewer: TerminalViewer) -> bool:
+    """Lê o cliente até o fim do canal; True se o cliente desconectou, False se a sessão terminou."""
     try:
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
-                return
+                return True
             raw_bytes, raw_text = message.get("bytes"), message.get("text")
             if raw_bytes is not None:
                 if len(raw_bytes) > MAX_INPUT_FRAME:
@@ -277,8 +282,10 @@ async def _receive(websocket: WebSocket, terminals: TerminalService, terminal_id
                 await terminals.write(terminal_id, raw_bytes)
             elif raw_text is not None:
                 _control(terminals, terminal_id, viewer, raw_text)
-    except (WebSocketDisconnect, RuntimeError, TerminalNotFound, PtyClosedError):
-        return
+    except WebSocketDisconnect:
+        return True
+    except (RuntimeError, TerminalNotFound, PtyClosedError):
+        return False
 
 
 def _control(terminals: TerminalService, terminal_id: str, viewer: TerminalViewer, raw: str) -> None:

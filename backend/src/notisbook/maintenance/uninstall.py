@@ -177,8 +177,8 @@ def _assess_containers(home: Path) -> list[_EngineContainer]:
         _EngineContainer(engine.label, _assess_in(engine, home), engine, host=engine.docker_host)
         for engine in survey.reachable
     ]
-    found += [_EngineContainer(lb, "unavailable", host=h) for lb, h in zip(survey.stopped, survey.stopped_hosts)]
-    found += [_EngineContainer(lb, "unconfirmed", host=h) for lb, h in zip(survey.unconfirmed, survey.unconfirmed_hosts)]
+    found += [_EngineContainer(lb, "unavailable", host=h) for lb, h in survey.stopped]
+    found += [_EngineContainer(lb, "unconfirmed", host=h) for lb, h in survey.unconfirmed]
     return found
 
 
@@ -229,8 +229,8 @@ def _assess_integration_containers(home: Path) -> list[_IntegrationContainer]:
                 continue
             state = "absent" if container is None else "ours" if container.owned else "not_ours"
             found.append(_IntegrationContainer(integration, engine.label, state, engine, host=engine.docker_host))
-        found += [_IntegrationContainer(integration, lb, "unavailable", host=h) for lb, h in zip(survey.stopped, survey.stopped_hosts)]
-        found += [_IntegrationContainer(integration, lb, "unconfirmed", host=h) for lb, h in zip(survey.unconfirmed, survey.unconfirmed_hosts)]
+        found += [_IntegrationContainer(integration, lb, "unavailable", host=h) for lb, h in survey.stopped]
+        found += [_IntegrationContainer(integration, lb, "unconfirmed", host=h) for lb, h in survey.unconfirmed]
     return found
 
 
@@ -381,8 +381,6 @@ def _clean_container(home: Path, failures: list[str]) -> None:
     except docker_cli.DockerError as exc:
         failures.append(str(exc))
         return
-    if not results:
-        print(_NO_ENGINE_WARNING, file=sys.stderr)
     failures.extend(item.error for item in results if item.error is not None)
     for item in results:
         if item.error is not None:
