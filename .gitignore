@@ -8,3 +8,4 @@ guide-build.md
 todo/
 # Documentação gerada localmente (não versionada)
 /docs/
+__pycache__/

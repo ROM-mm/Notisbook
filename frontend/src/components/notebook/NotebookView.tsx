@@ -5,7 +5,7 @@
  * (`NotebookProvider`); só a aba ativa é montada, e a rolagem é salva em
  * `entry.view.scrollTop` para ser restaurada ao voltar à aba.
  *
- * Atalhos
+ * Atalhos (nenhum age com a janela Settings aberta por cima)
  * - Global: Cmd/Ctrl+S salva.
  * - Modo edição (editor com foco): Shift+Enter executa/renderiza e avança;
  *   Cmd/Ctrl+Enter executa/renderiza sem avançar; Esc → modo comando.
@@ -23,6 +23,7 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef } from 
 import { notebookTitle } from "../../lib/paths";
 import type { EditorCell, EditorCodeCell } from "../../state/notebook";
 import { useNotebook, useNotebookEntry } from "../../state/notebookContext";
+import { isSettingsOpen } from "../../state/router";
 import { useWorkspace } from "../../state/workspace";
 import { Placeholder } from "../shell/StatusScreen";
 import { AddCellBar, insertAndEdit } from "./AddCellBar";
@@ -110,10 +111,12 @@ export function NotebookView({ onRunCell, renderOutputs, renderFooter, banner }:
     [store],
   );
 
-  // Teclado: Cmd+S global e modo comando (só a aba ativa está montada).
+  // Teclado: Cmd+S global e modo comando (só a aba ativa está montada). Com a janela Settings aberta por
+  // cima, nenhum age e o evento segue intacto: lá, ⌘S aplica a Appearance.
   useEffect(() => {
     let lastD = 0;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isSettingsOpen()) return;
       const mod = e.metaKey || e.ctrlKey;
       if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();

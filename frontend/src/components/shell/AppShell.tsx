@@ -14,6 +14,7 @@
  */
 import { useEffect, useRef, type ReactNode } from "react";
 import { DEFAULT_SIDE_PANEL_WIDTH, useLayout } from "../../state/layout";
+import { isSettingsOpen } from "../../state/router";
 import type { TerminalStore } from "../../state/terminal";
 import { type NotebookEntry, useWorkspace } from "../../state/workspace";
 import { useCatalog } from "../../state/catalog";
@@ -85,13 +86,14 @@ export function AppShell({
   const showLeft = !focusMode && leftOpen;
   const showRight = !focusMode && rightOpen;
 
-  // Listener global (também no editor/inputs): Cmd/Ctrl+. (modo foco), Cmd/Ctrl+B (lateral
-  // esquerda), Alt+Cmd/Ctrl+B (lateral direita); fora do macOS cedem ao shell no xterm.
-  // Ctrl+` (dock de terminal) vale sempre, ⌃` também no macOS (tecla física).
+  // Listener global (também no editor/inputs): Cmd/Ctrl+. (modo foco), Cmd/Ctrl+B e Alt+Cmd/Ctrl+B (laterais; fora do
+  // macOS cedem ao xterm) e Ctrl+` (dock; tecla física, vale sempre). Com a janela Settings aberta, só são engolidos:
+  // não agem no app por baixo dela, e o evento segue (sem stopPropagation) até a janela.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === "Backquote") {
         e.preventDefault();
+        if (isSettingsOpen()) return;
         e.stopPropagation();
         if (!e.repeat) toggleTerminalPanel(terminalRef.current);
         return;
@@ -104,7 +106,7 @@ export function AppShell({
       const isDot = e.key === ".";
       if (e.altKey ? !isB : !isB && !isDot) return;
       e.preventDefault();
-      if (e.repeat) return;
+      if (e.repeat || isSettingsOpen()) return;
       const ws = useWorkspace.getState();
       if (isB) (e.altKey ? ws.toggleRight : ws.toggleLeft)();
       else ws.toggleFocusMode();

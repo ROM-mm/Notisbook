@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getDockerDetails } from "../../api/docker";
 import { ApiError, errorMessage } from "../../api/http";
 import type { DockerEngine, DockerEngineId, DockerRuntime, DockerRuntimeDetails, DockerRuntimes, SessionInfo } from "../../api/types";
+import { basename } from "../../lib/paths";
 import dlg from "../../styles/dialog.module.css";
 import styles from "./Spark.module.css";
 
@@ -68,6 +69,31 @@ export function otherEngineContainerNote(rt: DockerRuntime): string | null {
 
 /** Plural único de "N open notebooks" para os textos de bloqueio por sessão aberta. */
 export const inUse = (using: SessionInfo[]) => (using.length === 1 ? "1 open notebook" : `${using.length} open notebooks`);
+
+/**
+ * Motivo do bloqueio por sessão aberta, visível (o `title` dos botões desabilitados só aparece no hover): nomes de
+ * arquivo dos notebooks que usam o runtime, um por notebook, com os caminhos completos no `title`. `unblocks` diz o
+ * que fechar as abas libera; o padrão (e a classe `inUse`) é o da linha da lista Installed.
+ */
+export function InUseNote({
+  using,
+  testId,
+  unblocks = "to change or remove this runtime",
+  className = styles.inUse,
+}: {
+  using: SessionInfo[];
+  testId: string;
+  unblocks?: string;
+  className?: string;
+}) {
+  const paths = [...new Set(using.map((s) => s.path))];
+  if (paths.length === 0) return null;
+  return (
+    <p className={className} data-testid={testId} title={paths.join("\n")}>
+      In use by {paths.map(basename).join(", ")}. Close {paths.length === 1 ? "its tab" : "their tabs"} {unblocks}.
+    </p>
+  );
+}
 
 /** Por que Recriar (e Remover) está bloqueado: job rodando, notebook aberto ou Docker fora; null se liberado. */
 export function recreateBlockReason(rt: DockerRuntime, using: SessionInfo[]): string | null {
@@ -281,6 +307,7 @@ export function DockerDetailsDialog({ runtime, connectionsDir, sessions, onActio
       </dl>
 
       {actionError ? <p className={styles.error}>{actionError}</p> : null}
+      <InUseNote using={sessions} testId="docker-details-in-use" unblocks="to stop or restart the container" className={styles.notice} />
       {rt.engine_error ? (
         <p className={styles.error} data-testid="docker-details-engine-error">
           {dockerUnavailableText(rt.engine, null, rt.engine_error)}

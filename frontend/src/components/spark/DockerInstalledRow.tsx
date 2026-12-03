@@ -6,7 +6,7 @@
 import { useState } from "react";
 import { ApiError } from "../../api/http";
 import type { DockerRuntime, SessionInfo } from "../../api/types";
-import { containerState, DockerDetailsDialog, dockerError, otherEngineContainerNote, recreateBlockReason, staleText } from "./DockerDetailsDialog";
+import { containerState, DockerDetailsDialog, dockerError, InUseNote, otherEngineContainerNote, recreateBlockReason, staleText } from "./DockerDetailsDialog";
 import { CategoryTag } from "./RuntimeCombo";
 import styles from "./Spark.module.css";
 
@@ -71,6 +71,7 @@ export function DockerInstalledRow({ runtime, connectionsDir, sessions, onAction
             <span key={String(m)}>{m}</span>
           ))}
         </div>
+        <InUseNote using={using} testId="docker-runtime-in-use" />
         {stale ? (
           <div className={styles.staleBox} data-testid="docker-runtime-stale">
             <span>{staleText(runtime)} Recreate it to apply the current settings.</span>

@@ -374,6 +374,13 @@
   color: var(--color-text);
 }
 
+/* Motivo do "in use" na própria linha: os notebooks com sessão aberta no runtime. */
+.inUse {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
 .rowAction {
   flex: none;
 }

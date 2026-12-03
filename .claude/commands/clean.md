@@ -1,5 +1,5 @@
 ---
-description: Lista e, com confirmação, apaga os resíduos de build e release (use "--deep" para incluir o regenerável caro)
+description: Lista e, com confirmação, apaga resíduos e builds antigos, preservando a última versão (use "--deep" para incluir o regenerável caro)
 argument-hint: "[--deep]"
 allowed-tools: Bash(python3 scripts/clean.py:*), Bash(git status:*)
 ---
@@ -17,7 +17,15 @@ allowed-tools: Bash(python3 scripts/clean.py:*), Bash(git status:*)
 - Responda em português.
 - **Nada é apagado sem confirmação.** O primeiro comando é sempre `--dry-run`, que só lista.
 - Cada confirmação vai **sozinha** na mensagem. Só `sim` (ou variação clara: "s", "pode", "yes") autoriza; qualquer outra resposta encerra o comando sem apagar nada.
-- Nunca use `git clean`, `rm -rf` ou `uv cache clean` direto; toda remoção passa por `scripts/clean.py`, que preserva arquivos rastreados pelo git e os artefatos da versão atual.
+- Nunca use `git clean`, `rm -rf` ou `uv cache clean` direto; toda remoção passa por `scripts/clean.py`, que preserva arquivos rastreados pelo git e os artefatos da última versão de build.
+
+## Política de `backend/dist`
+
+- Preserva a maior versão numérica encontrada nos pacotes `notisbook-*.whl`, `notisbook-*.tar.gz` ou nas pastas `local-*`, incluindo o ensaio local dessa versão. A comparação é por versão, não por data de modificação.
+- Remove pacotes, constraints, release notes e pastas `local-*` de versões anteriores. Se o `pyproject.toml` já tiver sido incrementado sem novo build, o último build existente continua preservado.
+- Sem builds reconhecidos, usa a versão do `backend/pyproject.toml` como referência. Nomes e versões não reconhecidos são preservados.
+- `backend/dist/notislake` permanece protegido em todos os modos. As cópias dos tarballs de storage na raiz de `backend/dist` entram na limpeza quando essa pasta protegida existe, conforme a política atual do script.
+- `--deep` mantém a mesma política de versões; apenas acrescenta os alvos descritos nos pré-requisitos.
 
 ## Passo 1 — lista
 
@@ -39,11 +47,11 @@ Mostre a lista ao usuário (itens, tamanhos e total) e os avisos que o script im
 
 Pergunte, sozinho na mensagem: **"Apago os itens acima? A lista é recalculada ao apagar; se mudar, aviso antes de concluir."**.
 
-Com `--deep`, se a lista mostrou a etapa `uv cache clean` e o usuário respondeu `sim`, faça uma **segunda pergunta, sozinha na mensagem**: **"Rodo também o `uv cache clean`?"** Avise que apaga o cache **inteiro** do uv, é **global** (afeta outros projetos) e o próximo `uv run`/`./start.sh` fica mais lento por baixar tudo de novo. Avise também para **parar o app** (`./start.sh`/`uv run`) antes de responder `sim`: com o cache em uso, o uv espera o lock e o comando fica parado.
+Com `--deep`, o `uv cache clean` já está incluído na confirmação geral: **não faça uma segunda pergunta sobre o cache**. Antes da confirmação geral, avise que apaga o cache **inteiro** do uv, é **global** (afeta outros projetos) e o próximo `uv run`/`./start.sh` fica mais lento por baixar tudo de novo. Avise também para **parar o app** (`./start.sh`/`uv run`) antes de responder `sim`: com o cache em uso, o uv espera o lock.
 
 ## Passo 3 — limpeza
 
-Com `sim` na primeira pergunta, rode `--yes`: ele **recalcula** os alvos no momento de apagar, então a lista pode diferir da confirmada no dry-run. Escolha o comando pelo modo e pela resposta do uv.
+Com `sim` na confirmação geral, rode `--yes`: ele **recalcula** os alvos no momento de apagar, então a lista pode diferir da confirmada no dry-run. Escolha o comando pelo modo.
 
 Sem `--deep`:
 
@@ -51,13 +59,13 @@ Sem `--deep`:
 python3 scripts/clean.py --yes
 ```
 
-Com `--deep` e uv aceito:
+Com `--deep` (inclui o cache do uv automaticamente):
 
 ```bash
 python3 scripts/clean.py --yes --deep
 ```
 
-Com `--deep` e uv recusado, ou a lista sem a etapa do uv (acrescente `--skip-uv`):
+Se o dry-run não mostrou a etapa do uv, acrescente `--skip-uv` para manter esse escopo:
 
 ```bash
 python3 scripts/clean.py --yes --deep --skip-uv
@@ -69,4 +77,4 @@ Compare o que foi removido com a lista do Passo 1 e avise o usuário se houver d
 git status --short
 ```
 
-Com qualquer outra resposta na primeira pergunta, diga que nada foi apagado e não faça a segunda.
+Com qualquer outra resposta na confirmação geral, diga que nada foi apagado.
