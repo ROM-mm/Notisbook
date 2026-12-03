@@ -1,6 +1,7 @@
 """`spark-pipelines` no terminal Spark >= 4.1: o shim/launcher que o shell enxerga e o lado do backend que o atende.
 
-O shell ganha um `spark-pipelines` à frente do PATH. `init` e `--help` passam direto ao binário do env; `run` e
+O shell ganha um `spark-pipelines` à frente do PATH. Env sem o extra (`yaml`/`grpc`) recusa tudo com a mensagem pt-BR
+de recriar o ambiente; com o extra, `init` e `--help` passam direto ao binário do env; `run` e
 `dry-run` pedem ao backend (loopback, token por sessão) um `run_dir` efêmero com o `spark.properties` (sem segredo),
 o JSON de credencial S3A (0600, separado) e o `sitecustomize.py` do hook de catálogo, e só então executam o binário.
 `run_dir` e a credencial somem ao fim do run, também em falha, e com a sessão de terminal. Um run por vez: a porta
@@ -31,6 +32,7 @@ from ..notislake.sparkconf import s3a_options, s3a_scope
 from ..sdp import spec as sdp_spec
 from ..security import SdpTokens
 from .environment import (
+    SDP_REQUIRED_MODULES,
     ShellExtras,
     TerminalEnvError,
     TerminalRuntime,
@@ -47,6 +49,11 @@ MAX_ARGS = 200
 MAX_ARG_LENGTH = 4096
 PREPARE_PATH = "/api/terminal-sdp/prepare"
 FINISH_PATH = "/api/terminal-sdp/finish"
+# Mesma mensagem do `prepare` e do launcher (`%s` = módulos ausentes), para `init`/`--help` não acabarem em ModuleNotFoundError.
+OUTDATED_MESSAGE = (
+    "o ambiente Spark deste terminal foi criado antes do suporte a pipelines e não tem %s; "
+    "reinstale a versão do Spark no painel (recrie o ambiente) e abra um novo terminal"
+)
 
 # Opções do spark-submit que o Notisbook não deixa o usuário trocar: o run roda no Spark local do Notisbook.
 _FORBIDDEN_OPTIONS = {
@@ -62,6 +69,7 @@ _S3A_FILE = "s3a.json"
 _CREDENTIAL_SUFFIXES = ("access.key", "secret.key", "aws.credentials.provider")
 
 _LAUNCHER_TEMPLATE = r'''"""Launcher do spark-pipelines gerado pelo Notisbook para esta sessão de terminal (não edite)."""
+import importlib.util
 import json
 import os
 import shutil
@@ -77,6 +85,8 @@ TOKEN_FILE = __TOKEN_FILE__
 REAL = __REAL__
 PREPARE_PATH = __PREPARE_PATH__
 FINISH_PATH = __FINISH_PATH__
+REQUIRED_MODULES = __REQUIRED_MODULES__
+OUTDATED = __OUTDATED__
 NOISE = b"Ignoring non-Spark config property: notisbook.deploy.target"
 SUBCOMMANDS = ("run", "dry-run", "init")
 PIPELINE = ("run", "dry-run")
@@ -91,6 +101,11 @@ def say(text):
 def refuse(text):
     say("recusado: %s" % text)
     return 1
+
+
+def missing_modules():
+    """Módulos do extra SDP ausentes do env; `find_spec` só procura, não importa (o `ModuleNotFoundError` vem do import)."""
+    return [name for name in REQUIRED_MODULES if importlib.util.find_spec(name) is None]
 
 
 def needs_backend(args):
@@ -186,6 +201,9 @@ def execute(token, run, args):
 
 
 def main(args):
+    missing = missing_modules()
+    if missing:
+        return refuse(OUTDATED % ", ".join(missing))
     if not needs_backend(args):
         os.execv(REAL, [REAL] + args)
     if os.environ.get("SPARK_REMOTE"):
@@ -227,6 +245,8 @@ def render_launcher(base_url: str, token_file: Path, real_binary: Path) -> str:
         "__REAL__": str(real_binary),
         "__PREPARE_PATH__": PREPARE_PATH,
         "__FINISH_PATH__": FINISH_PATH,
+        "__REQUIRED_MODULES__": tuple(SDP_REQUIRED_MODULES),
+        "__OUTDATED__": OUTDATED_MESSAGE,
     }
     text = _LAUNCHER_TEMPLATE
     for placeholder, value in values.items():
@@ -353,8 +373,7 @@ class SdpRuns:
                 raise SdpRefused(
                     409,
                     "sdp_env_outdated",
-                    f"o ambiente Spark deste terminal foi criado antes do suporte a pipelines e não tem {', '.join(missing)}; "
-                    "reinstale a versão do Spark no painel (recrie o ambiente) e abra um novo terminal",
+                    OUTDATED_MESSAGE % ", ".join(missing),
                 )
             self._reclaim_stale()
             if self._active is not None:
