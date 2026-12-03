@@ -3,29 +3,17 @@
  * Com `dry_run: true` é só a prévia (200, sem efeito, com as mesmas recusas do deploy real); sem ele, o deploy (202 com o job).
  * O deploy real leva o `fingerprint` da prévia confirmada: se o projeto ou o destino mudou depois dela, o backend
  * recusa com 409 `deploy_preview_stale` e não envia nada, para nunca publicar algo diferente do que o usuário viu.
- * O progresso é o job comum (`GET /api/jobs/{id}` e WS `/api/jobs/{id}/events`), com as fases de `phases`.
+ * O andamento é o job comum (`GET /api/jobs/{id}` e WS `/api/jobs/{id}/events`).
  * Erros síncronos chegam como `detail = {code, message}` com `message` pronta para exibir (`ApiError.message`).
+ * Os tipos trazem só os campos que a UI usa; o backend devolve mais (arquivos, sobras, manifesto).
  */
 import { request } from "./http";
 
-/** Fases do job de deploy, na ordem em que rodam. */
-export type SdpDeployPhase = "validate" | "buckets" | "upload" | "cleanup";
-
-/** Prévia do deploy (`dry_run: true`): o que seria enviado e apagado, sem efeito nenhum. */
+/** Prévia do deploy (`dry_run: true`), sem efeito nenhum. */
 export interface SdpDeployPreview {
   dry_run: true;
   /** Destino do deploy (`s3://bucket/prefixo`). */
   target: string;
-  /** Nome original do spec do pipeline. */
-  spec: string;
-  /** Chaves relativas ao destino que seriam enviadas, em ordem (spec + transformações). */
-  files: string[];
-  /** Sobras do deploy anterior (pelo manifesto) que seriam apagadas após o envio. */
-  to_delete: string[];
-  /** Nenhum manifesto no destino: primeiro deploy nesse prefixo. */
-  first_deploy: boolean;
-  /** Nome do manifesto gravado no destino. */
-  manifest: string;
   /** Impressão da prévia (destino + arquivos + sobras); devolvida no deploy real para amarrá-lo ao que foi confirmado. */
   fingerprint: string;
 }
@@ -37,11 +25,6 @@ export interface SdpDeployAccepted {
   job_id: string;
   /** Destino do deploy (`s3://bucket/prefixo`). */
   target: string;
-  /** Nome original do spec do pipeline. */
-  spec: string;
-  /** Total de arquivos enviados (spec + transformações). Na prévia é a lista; aqui é a contagem. */
-  files: number;
-  phases: SdpDeployPhase[];
 }
 
 /**

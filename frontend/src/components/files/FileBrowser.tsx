@@ -10,11 +10,11 @@
  * aberto ou não: um diálogo do app confirma uma vez, avisando as abas que fecham (alteração não salva perdida,
  * kernel e terminais encerrados); confirmado, fecha as abas sob o caminho e só então pede o DELETE.
  * "SDP deploy" (menu de pasta) pede antes a prévia (`POST /api/sdp/deploy` com `dry_run`); recusada, o texto do backend
- * aparece como veio; aceita, um diálogo mostra destino, quantidade de arquivos e sobras a apagar, e só confirmar faz o
- * POST real com o `fingerprint` dessa prévia (cancelar não envia nada); se o projeto ou o destino mudou depois dela
- * (409 `deploy_preview_stale`), nada é enviado: refaz a prévia e reabre o diálogo com o aviso do backend. O job aparece no corpo do cartão: barra por fase pelo WS de eventos, com recurso
- * ao `GET /api/jobs/{id}` se o stream cair; erro síncrono e falha do job aparecem com o texto do backend como veio e,
- * no sucesso, a linha final (destino e contagens).
+ * aparece como veio; aceita, um diálogo mostra o destino e avisa que o conteúdo publicado nele será substituído, e só
+ * confirmar faz o POST real com o `fingerprint` dessa prévia (cancelar não envia nada); se o projeto ou o destino mudou
+ * depois dela (409 `deploy_preview_stale`), nada é enviado: refaz a prévia e reabre o diálogo com o aviso do backend.
+ * Enquanto o job roda há só uma linha de "em andamento" (o fim vem do WS de eventos, com recurso ao
+ * `GET /api/jobs/{id}` se o stream cair); ao terminar, a última linha do job no sucesso ou o erro do backend como veio.
  * A árvore se atualiza sozinha (`useTreeAutoRefresh`): ao focar a janela e, enquanto houver terminal aberto
  * (de notebook ou da raiz), a cada `AUTO_REFRESH_MS` — arquivos criados no shell aparecem sem Reload.
  */
@@ -66,8 +66,6 @@ import { FolderIcon, PlusIcon, RefreshIcon } from "../shell/icons";
 import { CardTitle } from "../data/CardTitle";
 import { DirectoryPicker } from "../data/DirectoryPicker";
 import cardStyles from "../data/DataPanel.module.css";
-import { type JobLabels, JobProgress } from "../spark/JobProgress";
-import type { InstallJob } from "../spark/useSparkData";
 import styles from "./FileBrowser.module.css";
 import { type CreateEntryKind, type Draft, NotebookTree } from "./NotebookTree";
 
@@ -92,21 +90,14 @@ const DELETE_DIALOG_TEST_ID = "files-delete-dialog";
 /** Intervalo da consulta ao job de deploy SDP quando o stream de eventos cai. */
 const SDP_POLL_MS = 1000;
 
-/** Fases do job de deploy SDP (`phases` do 202) → texto do estado enquanto roda. */
-const SDP_PHASE_LABEL: Record<string, string> = {
-  validate: "Validating project",
-  buckets: "Creating buckets",
-  upload: "Uploading files",
-  cleanup: "Removing leftovers",
-};
-
 /**
- * Etapa do deploy SDP antes do job: prévia em voo (`preview`), diálogo de confirmação aberto (`confirm`) ou POST real
- * em voo (`starting`). Só a etapa `confirm` → `starting` (botão Deploy do diálogo) faz o POST real.
+ * Etapa do deploy SDP: prévia em voo (`preview`), diálogo de confirmação aberto (`confirm`), POST real ou job em
+ * andamento (`running`) e o fim (`succeeded`/`failed`, com `message`). Só `confirm` → `running` (botão Deploy do
+ * diálogo) faz o POST real.
  */
-type SdpDeployStage = "preview" | "confirm" | "starting";
+type SdpDeployStage = "preview" | "confirm" | "running" | "succeeded" | "failed";
 
-/** Deploy SDP de uma pasta: etapa antes do job (`stage`), erro síncrono (`error`) ou job acompanhado (`job`). */
+/** Deploy SDP de uma pasta, da prévia até a linha final. */
 interface SdpDeploy {
   /** Token do deploy (`sdpRun`): confirmar só vale se ainda for o corrente. */
   run: number;
@@ -115,119 +106,60 @@ interface SdpDeploy {
   /** Caminho da pasta relativo à raiz do FILES (corpo dos POSTs). */
   path: string;
   stage: SdpDeployStage;
-  /** Prévia aceita (`dry_run`), mostrada no diálogo de confirmação. */
+  /** Prévia aceita (`dry_run`): o destino mostrado no diálogo e o `fingerprint` do POST real. */
   preview: SdpDeployPreview | null;
   /** Aviso do backend quando a prévia confirmada venceu: o diálogo reabre com a prévia nova e mostra o porquê. */
   notice: string | null;
-  /** Erro síncrono da prévia ou do POST real (422/409/4xx/503), com o texto do backend como veio. */
-  error: string | null;
-  job: InstallJob | null;
+  /** Linha final: no sucesso, a última linha do job; na falha, o texto do backend como veio. */
+  message: string | null;
 }
 
 function isSdpDeployRunning(deploy: SdpDeploy | null): boolean {
-  return deploy !== null && deploy.error === null && (deploy.job === null || deploy.job.status === "running");
+  return deploy !== null && deploy.stage !== "succeeded" && deploy.stage !== "failed";
 }
 
-/** Conteúdo do diálogo de confirmação: destino, quantidade de arquivos e sobras que serão apagadas (da prévia). */
-function SdpDeployConfirmBody({ name, preview, notice }: { name: string; preview: SdpDeployPreview; notice: string | null }) {
-  const count = preview.files.length;
-  return (
-    <>
-      {notice !== null ? (
-        <p className={styles.dialogWarning} role="alert" data-testid="files-sdp-confirm-stale">
-          {notice}
-        </p>
-      ) : null}
-      <p>
-        Deploy the SDP project <code>{name || "/"}</code> (spec <code>{preview.spec}</code>) to{" "}
-        <code data-testid="files-sdp-confirm-target">{preview.target}</code>?
-      </p>
-      <p data-testid="files-sdp-confirm-files">
-        {count} {count === 1 ? "file" : "files"} will be uploaded, replacing what is already there.
-      </p>
-      {preview.first_deploy ? (
-        <p data-testid="files-sdp-confirm-first">This is the first deploy to this target.</p>
-      ) : null}
-      {preview.to_delete.length === 0 ? (
-        <p data-testid="files-sdp-confirm-nothing-deleted">Nothing will be deleted.</p>
-      ) : (
-        <>
-          <p className={styles.dialogWarning}>
-            {preview.to_delete.length === 1
-              ? "1 leftover from the previous deploy will be deleted:"
-              : `${preview.to_delete.length} leftovers from the previous deploy will be deleted:`}
-          </p>
-          <ul data-testid="files-sdp-confirm-to-delete" style={{ margin: 0, maxHeight: "10em", overflowY: "auto" }}>
-            {preview.to_delete.map((key) => (
-              <li key={key}>
-                <code>{key}</code>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </>
-  );
+/** Fim do job lido por `GET /api/jobs/{id}`, ou `null` se ainda roda (o log inclui o evento `done`, que não é linha). */
+function sdpJobOutcome(job: Job): Pick<SdpDeploy, "stage" | "message"> | null {
+  if (job.state === "succeeded") {
+    const lines = job.log.filter((l) => l.phase !== "done");
+    return { stage: "succeeded", message: lines[lines.length - 1]?.line ?? "succeeded" };
+  }
+  if (job.state === "failed") return { stage: "failed", message: job.error ?? "failed" };
+  return null;
 }
 
-/** Estado do job lido por `GET /api/jobs/{id}` (o log inclui o evento `done`, que não é linha de fase). */
-function sdpJobPatch(job: Job): Partial<InstallJob> {
-  const lines = job.log.filter((l) => l.phase !== "done");
-  const progress = lines.reduce((p, l) => (typeof l.progress === "number" ? Math.max(p, l.progress) : p), 0);
-  if (job.state === "succeeded") return { lines, phase: lines[lines.length - 1]?.phase ?? null, progress: 1, status: "succeeded", message: "succeeded" };
-  if (job.state === "failed") return { lines, phase: lines[lines.length - 1]?.phase ?? null, progress, status: "failed", message: job.error ?? "failed" };
-  return { lines, phase: lines[lines.length - 1]?.phase ?? null, progress, status: "running" };
-}
-
-/** Painel do deploy SDP no corpo do cartão: aguardando o POST, erro síncrono ou o job (barra, log e linha final). */
-function SdpDeployPanel({ deploy, onDismiss }: { deploy: SdpDeploy; onDismiss: () => void }) {
-  if (deploy.error !== null) {
+/** Linha discreta do deploy SDP no corpo do cartão: em andamento, linha de sucesso ou erro do backend. */
+function SdpDeployStatus({ deploy, onDismiss }: { deploy: SdpDeploy; onDismiss: () => void }) {
+  const name = deploy.name || "/";
+  if (deploy.stage === "failed") {
     return (
       <div className={styles.error} role="alert" data-testid="files-sdp-deploy-error">
         <strong>
-          SDP deploy · <code>{deploy.name || "/"}</code>
+          SDP deploy · <code>{name}</code>
         </strong>
-        <span data-testid="files-sdp-deploy-error-text">{deploy.error}</span>
+        <span data-testid="files-sdp-deploy-error-text">{deploy.message}</span>
         <button type="button" className="btn" onClick={onDismiss}>
           Close
         </button>
       </div>
     );
   }
-  const { job } = deploy;
-  if (job === null) {
-    // Na etapa `confirm` quem fala é o diálogo.
-    if (deploy.stage === "confirm") return null;
-    if (deploy.stage === "preview") {
-      return (
-        <p className={styles.notice} role="status" data-testid="files-sdp-deploy-checking">
-          Checking SDP project <code>{deploy.name || "/"}</code>…
-        </p>
-      );
-    }
+  if (deploy.stage === "succeeded") {
     return (
-      <p className={styles.notice} role="status" data-testid="files-sdp-deploy-starting">
-        Starting SDP deploy of <code>{deploy.name || "/"}</code>…
+      <p className={styles.notice} role="status" data-testid="files-sdp-deploy-summary">
+        {deploy.message}{" "}
+        <button type="button" className="btn btn-ghost" onClick={onDismiss}>
+          Close
+        </button>
       </p>
     );
   }
-  const labels: JobLabels = {
-    running: job.phase ? (SDP_PHASE_LABEL[job.phase] ?? job.phase) : "Starting…",
-    succeeded: "Deploy complete",
-    failed: "Deploy failed",
-    log: "SDP deploy log",
-  };
-  // A última linha do job de sucesso é "Deploy concluído em <alvo>: N arquivo(s) enviado(s), M sobra(s) removida(s)".
-  const summary = job.status === "succeeded" ? (job.lines[job.lines.length - 1]?.line ?? null) : null;
+  // Na etapa `confirm` quem fala é o diálogo.
+  if (deploy.stage === "confirm") return null;
   return (
-    <div data-testid="files-sdp-deploy-panel">
-      <JobProgress job={job} title={`SDP deploy · ${deploy.name || "/"}`} labels={labels} onDismiss={onDismiss} />
-      {summary ? (
-        <p className={styles.notice} role="status" data-testid="files-sdp-deploy-summary">
-          {summary}
-        </p>
-      ) : null}
-    </div>
+    <p className={styles.notice} role="status" data-testid="files-sdp-deploy-running">
+      {deploy.stage === "preview" ? "Checking" : "Deploying"} SDP project <code>{name}</code>…
+    </p>
   );
 }
 
@@ -684,9 +616,10 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     sdpPoll.current = undefined;
   }
 
-  function patchSdpJob(run: number, patch: (job: InstallJob) => Partial<InstallJob>) {
+  /** Fim do deploy corrente: sai de `running` para a linha final (respostas de um deploy antigo são ignoradas). */
+  function finishSdpDeploy(run: number, outcome: Pick<SdpDeploy, "stage" | "message">) {
     if (run !== sdpRun.current) return;
-    setSdpDeploy((d) => (d && d.job ? { ...d, job: { ...d.job, ...patch(d.job) } } : d));
+    setSdpDeploy((d) => d && { ...d, ...outcome });
   }
 
   /** Recurso quando o stream cai sem `done`: consulta o job até ele terminar. */
@@ -694,23 +627,18 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     getJob(jobId)
       .then((job) => {
         if (run !== sdpRun.current) return;
-        patchSdpJob(run, (j) => {
-          const patch = sdpJobPatch(job);
-          // O GET nunca regride o que o stream já mostrou.
-          return patch.lines && patch.lines.length < j.lines.length ? { ...patch, lines: j.lines } : patch;
-        });
-        if (job.state === "queued" || job.state === "running") {
-          sdpPoll.current = window.setTimeout(() => pollSdpJob(run, jobId, reason), SDP_POLL_MS);
-        }
+        const outcome = sdpJobOutcome(job);
+        if (outcome) finishSdpDeploy(run, outcome);
+        else sdpPoll.current = window.setTimeout(() => pollSdpJob(run, jobId, reason), SDP_POLL_MS);
       })
-      .catch((err: unknown) => patchSdpJob(run, () => ({ status: "lost", message: `${reason}: ${errorMessage(err)}` })));
+      .catch((err: unknown) => finishSdpDeploy(run, { stage: "failed", message: `${reason}: ${errorMessage(err)}` }));
   }
 
   /** Falha do job: `job.error` traz o texto pronto; sem ele, fica a linha final do stream ("failed: <causa>"). */
   function finishSdpFailure(run: number, jobId: string) {
     getJob(jobId)
       .then((job) => {
-        if (job.error) patchSdpJob(run, () => ({ message: job.error }));
+        if (job.error) finishSdpDeploy(run, { stage: "failed", message: job.error });
       })
       .catch(() => undefined);
   }
@@ -721,7 +649,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     stopSdpTracking();
     const run = ++sdpRun.current;
     onExpand();
-    setSdpDeploy({ run, name: entry.name, path: entry.path, stage: "preview", preview: null, notice: null, error: null, job: null });
+    setSdpDeploy({ run, name: entry.name, path: entry.path, stage: "preview", preview: null, notice: null, message: null });
     await loadSdpPreview(run, entry.path);
   }
 
@@ -732,7 +660,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
       preview = await previewSdpDeploy(path);
     } catch (err) {
       // Recusa da prévia (mesmas do deploy real): `ApiError.message` é o `detail.message` do backend, como veio.
-      if (run === sdpRun.current) setSdpDeploy((d) => d && { ...d, error: errorMessage(err) });
+      finishSdpDeploy(run, { stage: "failed", message: errorMessage(err) });
       return;
     }
     if (run !== sdpRun.current) return;
@@ -755,7 +683,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
     const run = ++sdpRun.current;
     const { path } = sdpDeploy;
     const { fingerprint } = sdpDeploy.preview;
-    setSdpDeploy((d) => d && { ...d, run, stage: "starting", notice: null });
+    setSdpDeploy((d) => d && { ...d, run, stage: "running", notice: null });
     let jobId: string;
     try {
       jobId = (await deploySdpProject(path, fingerprint)).job_id;
@@ -768,23 +696,23 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
         return;
       }
       // `ApiError.message` já é o `detail.message` do backend, exibido como veio.
-      if (run === sdpRun.current) setSdpDeploy((d) => d && { ...d, error: errorMessage(err) });
+      finishSdpDeploy(run, { stage: "failed", message: errorMessage(err) });
       return;
     }
     if (run !== sdpRun.current) return;
-    setSdpDeploy((d) => d && { ...d, job: { id: jobId, version: null, lines: [], phase: null, progress: 0, status: "running", message: null } });
+    // Só a última linha importa: no sucesso ela é "Deploy concluído em <alvo>: ...".
+    let lastLine: string | null = null;
     sdpStream.current = new JobStream(jobId, {
       // O servidor reenvia o log acumulado a cada (re)conexão.
-      onReset: () => patchSdpJob(run, () => ({ lines: [], phase: null })),
-      onEvent: (ev) =>
-        patchSdpJob(run, (j) => ({
-          lines: [...j.lines, ev],
-          phase: ev.phase,
-          progress: typeof ev.progress === "number" ? Math.max(j.progress, ev.progress) : j.progress,
-        })),
+      onReset: () => {
+        lastLine = null;
+      },
+      onEvent: (ev) => {
+        lastLine = ev.line;
+      },
       onDone: (succeeded, line) => {
         sdpStream.current = null;
-        patchSdpJob(run, (j) => ({ status: succeeded ? "succeeded" : "failed", message: line, progress: succeeded ? 1 : j.progress }));
+        finishSdpDeploy(run, succeeded ? { stage: "succeeded", message: lastLine ?? line } : { stage: "failed", message: line });
         if (!succeeded) finishSdpFailure(run, jobId);
       },
       onAbort: (_info, reason) => {
@@ -851,7 +779,7 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
             </p>
           ) : null}
 
-          {sdpDeploy ? <SdpDeployPanel deploy={sdpDeploy} onDismiss={dismissSdpDeploy} /> : null}
+          {sdpDeploy ? <SdpDeployStatus deploy={sdpDeploy} onDismiss={dismissSdpDeploy} /> : null}
 
           {manual ? (
             <DirectoryPicker initialPath={root?.path ?? null} onSelect={(p) => void changeRoot(p)} onCancel={() => setManual(false)} />
@@ -919,16 +847,26 @@ export function FileBrowser({ collapsed, onToggle, onExpand }: { collapsed: bool
         </ConfirmDialog>
       ) : null}
 
-      {sdpDeploy?.stage === "confirm" && sdpDeploy.preview && sdpDeploy.job === null && sdpDeploy.error === null ? (
+      {sdpDeploy?.stage === "confirm" && sdpDeploy.preview ? (
         <ConfirmDialog
           title="SDP deploy"
           confirmLabel="Deploy"
-          danger={sdpDeploy.preview.to_delete.length > 0}
+          danger
           onConfirm={() => void confirmSdpDeploy()}
           onCancel={cancelSdpDeploy}
           testId="files-sdp-confirm-dialog"
         >
-          <SdpDeployConfirmBody name={sdpDeploy.name} preview={sdpDeploy.preview} notice={sdpDeploy.notice} />
+          {sdpDeploy.notice !== null ? (
+            <p className={styles.dialogWarning} role="alert" data-testid="files-sdp-confirm-stale">
+              {sdpDeploy.notice}
+            </p>
+          ) : null}
+          <p>
+            Deploy <code>{sdpDeploy.name || "/"}</code> to <code data-testid="files-sdp-confirm-target">{sdpDeploy.preview.target}</code>?
+          </p>
+          <p className={styles.dialogWarning} data-testid="files-sdp-confirm-replace">
+            The content currently published at this target will be replaced.
+          </p>
         </ConfirmDialog>
       ) : null}
     </section>
