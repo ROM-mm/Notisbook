@@ -6,7 +6,8 @@
  * - Lê e escreve só pelo store do documento (`entry.document`, state/document.ts).
  * - Barra com "Save" (grava por cima; desabilitado em só leitura, salvando ou sem alteração) e
  *   "Cancel" (fecha a aba por `closeTab`, que já pede confirmação com alteração pendente).
- * - ⌘S/Ctrl+S salva enquanto a aba está montada (só a aba ativa monta), como no notebook.
+ * - ⌘S/Ctrl+S salva enquanto a aba está montada (só a aba ativa monta) e a janela Settings está fechada,
+ *   como no notebook.
  * - Só leitura (não UTF-8 ou acima de 2 MiB): aviso, editor não editável e Save desabilitado.
  * - Rename do arquivo: a página segue montada (chave = aba + extensão, em App.tsx) e lê o caminho
  *   do store; o editor só remonta quando a extensão (e com ela a linguagem) muda.
@@ -25,6 +26,7 @@ import { tags as t } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
 import { useStore } from "zustand";
 import { basename } from "../../lib/paths";
+import { isSettingsOpen } from "../../state/router";
 import type { DocumentEntry } from "../../state/workspace";
 import { useWorkspace } from "../../state/workspace";
 import {
@@ -136,9 +138,11 @@ export function DocumentPage({ entry }: { entry: DocumentEntry }) {
   const name = basename(path);
   const canSave = status === "ready" && !readonly && !saving && dirty;
 
-  // ⌘S/Ctrl+S: salva (inclusive com o foco no editor) e nunca abre o "salvar página" do navegador.
+  // ⌘S/Ctrl+S: salva (inclusive com o foco no editor) e nunca abre o "salvar página" do navegador. Com a janela
+  // Settings aberta por cima, não age e o evento segue intacto: lá, ⌘S aplica a Appearance.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isSettingsOpen()) return;
       const mod = e.metaKey || e.ctrlKey;
       if (!mod || e.altKey || e.shiftKey || e.key.toLowerCase() !== "s") return;
       e.preventDefault();

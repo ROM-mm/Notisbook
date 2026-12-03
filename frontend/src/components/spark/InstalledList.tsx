@@ -6,13 +6,14 @@
  *   libs (PackagesDialog, com o adaptador de rotas de cada um; no DuckDB, também as extensões
  *   da versão); Glue abre os detalhes somente leitura do container.
  * - "Remove" pede confirmação; fica desabilitado enquanto houver sessão de kernel ativa ou
- *   job do ambiente (o backend também responde 409, e a mensagem dele é mostrada).
+ *   job do ambiente (o backend também responde 409, e a mensagem dele é mostrada). Com sessão
+ *   ativa, a linha diz "In use by" e os notebooks que usam o runtime.
  */
 import { useEffect, useMemo, useState } from "react";
 import { duckdbKernelName, getDuckDBExtensions } from "../../api/duckdb";
 import { ApiError, errorMessage } from "../../api/http";
 import type { DockerRuntime, DockerRuntimes, DuckDBExtensions, DuckDBStatus, InstalledDuckDB, InstalledSpark, SessionInfo, SparkVersions } from "../../api/types";
-import { currentEngine, dockerEngineError, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText, inUse, recreateBlockReason } from "./DockerDetailsDialog";
+import { currentEngine, dockerEngineError, DockerEngineNotices, dockerUnavailableText, engineMismatch, engineText, inUse, InUseNote, recreateBlockReason } from "./DockerDetailsDialog";
 import { DockerInstalledRow } from "./DockerInstalledRow";
 import { PackagesDialog } from "./PackagesDialog";
 import { CategoryTag, SupportBadge } from "./RuntimeCombo";
@@ -99,6 +100,7 @@ function SparkRow({ item, sessions, installing, installingVersion, onRemove }: {
           <span>{item.display_name}</span>
           {item.env_dir ? <span className={styles.mono} title={item.env_dir}>{item.env_dir}</span> : null}
         </div>
+        <InUseNote using={using} testId="spark-version-in-use" />
         {item.bundle_status === "outdated" ? (
           <p className={styles.error} data-testid="spark-version-outdated">
             This runtime predates the persistent catalog. Remove it and reinstall Spark {item.version} to enable it.
@@ -217,6 +219,7 @@ function DuckDBRow({ item, sessions, installing, installingVersion, onRemove }: 
             {item.env_dir}
           </span>
         </div>
+        <InUseNote using={using} testId="duckdb-version-in-use" />
         {error ? (
           <p className={styles.error} data-testid="duckdb-remove-error">
             {error}
