@@ -20,6 +20,8 @@ IDENTIFYING_KEYS = ("name", "storage")
 SPEC_SUFFIXES = (".yml", ".yaml")
 DEPLOY_TARGET_KEY = "notisbook.deploy.target"
 MAX_SPEC_BYTES = 1 << 20
+MAX_DEPTH = 32
+MAX_NODES = 20_000
 _GLOB_MAGIC = "*?["
 
 # Configs que o Notisbook define; o Spark rejeita as estáticas em `configuration:` e as demais quebrariam o catálogo.
@@ -33,7 +35,15 @@ MANAGED_CONF_KEYS = frozenset(
         "spark.master",
     }
 )
-MANAGED_CONF_PREFIXES = ("spark.sql.catalog.", "spark.hadoop.fs.s3a.", "spark.hadoop.fs.s3.", "spark.hadoop.fs.s3n.")
+# `spark.connect.*` e `spark.ui.*` mudariam a porta e o endereço de escuta (o servidor é só loopback, na 15002).
+MANAGED_CONF_PREFIXES = (
+    "spark.sql.catalog.",
+    "spark.hadoop.fs.s3a.",
+    "spark.hadoop.fs.s3.",
+    "spark.hadoop.fs.s3n.",
+    "spark.connect.",
+    "spark.ui.",
+)
 
 
 class SpecError(Exception):
@@ -46,7 +56,7 @@ def _read_mapping(path: Path) -> dict[str, Any] | None:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_SPEC_BYTES:
             return None
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -78,18 +88,33 @@ def find_spec(root: Path) -> Path:
 
 
 def load_spec(path: Path) -> dict[str, Any]:
-    """Conteúdo do spec já achado; `SpecError` se o arquivo deixou de ser um spec."""
+    """Conteúdo do spec já achado; `SpecError` se o arquivo deixou de ser um spec ou tem `configuration` que não é mapa."""
     data = _read_mapping(path)
     if data is None or not _is_spec(data):
         raise SpecError(f"'{path.name}' não é um spec de pipeline válido")
+    _configuration(data)
     return data
+
+
+def _configuration(spec: Mapping[str, Any]) -> Mapping[str, Any]:
+    """`configuration` do spec (vazio se ausente); `SpecError` se não for um mapa chave/valor."""
+    configuration = spec.get("configuration")
+    if configuration is None:
+        return {}
+    if not isinstance(configuration, Mapping):
+        raise SpecError("'configuration' precisa ser um mapa de chaves e valores")
+    return configuration
 
 
 def _glob_pattern(entry: object) -> str:
     """Padrão `libraries[].glob.include` normalizado como o CLI: arquivo literal ou pasta terminada em `/**`."""
-    include = entry.get("glob", {}).get("include") if isinstance(entry, dict) and isinstance(entry.get("glob"), dict) else None
+    glob = entry.get("glob") if isinstance(entry, dict) else None
+    include = glob.get("include") if isinstance(glob, dict) else None
     if not isinstance(include, str) or not include:
         raise SpecError("cada item de 'libraries' precisa ter 'glob.include' com um texto")
+    # O glob roda no disco do usuário: caminho absoluto ou com '..' sairia da pasta do projeto.
+    if include.startswith(("/", "\\")) or ".." in include.replace("\\", "/").split("/") or "\x00" in include:
+        raise SpecError(f"glob de 'libraries' fora da pasta do projeto: '{include}' (use um caminho relativo, sem '..')")
     if not any(ch in include for ch in _GLOB_MAGIC):
         return include
     if include.endswith("/**") and not any(ch in include[:-3] for ch in _GLOB_MAGIC):
@@ -110,7 +135,10 @@ def library_files(root: Path, spec: Mapping[str, Any], *, require_match: bool = 
     files: dict[Path, None] = {}
     for entry in libraries:
         pattern = _glob_pattern(entry)
-        matches = sorted(p for p in base.glob(pattern) if p.is_file() and "__pycache__" not in p.parts)
+        try:
+            matches = sorted(p for p in base.glob(pattern) if p.is_file() and "__pycache__" not in p.parts)
+        except (ValueError, NotImplementedError, RecursionError, OSError) as exc:
+            raise SpecError(f"glob de 'libraries' inválido: '{entry['glob']['include']}' ({type(exc).__name__})") from None
         if require_match and not matches:
             raise SpecError(f"o glob de 'libraries' '{entry['glob']['include']}' não encontrou nenhum arquivo")
         for match in matches:
@@ -121,13 +149,46 @@ def library_files(root: Path, spec: Mapping[str, Any], *, require_match: bool = 
 
 
 def _strings(value: object) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, Mapping):
-        return [s for item in value.values() for s in _strings(item)]
-    if isinstance(value, list):
-        return [s for item in value for s in _strings(item)]
-    return []
+    """Todos os textos do spec; `SpecError` para alias YAML recursivo, aninhamento acima de `MAX_DEPTH` ou excesso de nós."""
+    found: list[str] = []
+    visiting: set[int] = set()
+    budget = [MAX_NODES]
+
+    def walk(node: object, depth: int) -> None:
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise SpecError("o spec é complexo demais (valores demais ou aliases YAML que se expandem)")
+        if isinstance(node, str):
+            found.append(node)
+            return
+        if not isinstance(node, Mapping | list):
+            return
+        if depth >= MAX_DEPTH:
+            raise SpecError(f"o spec tem valores aninhados em mais de {MAX_DEPTH} níveis")
+        if id(node) in visiting:
+            raise SpecError("o spec tem uma referência circular (alias YAML recursivo)")
+        visiting.add(id(node))
+        for item in node.values() if isinstance(node, Mapping) else node:
+            walk(item, depth + 1)
+        visiting.discard(id(node))
+
+    walk(value, 0)
+    return found
+
+
+def referenced_uris(spec: Mapping[str, Any], *, include_target: bool = True) -> list[str]:
+    """URIs `s3`/`s3a`/`s3n` citadas em qualquer valor do spec (sem espaços nas pontas), na ordem e sem repetir.
+
+    Sem `include_target`, o valor de `notisbook.deploy.target` fica de fora (é o destino, não uma dependência).
+    """
+    data = dict(spec)
+    if not include_target:
+        data["configuration"] = {k: v for k, v in _configuration(spec).items() if k != DEPLOY_TARGET_KEY}
+    uris: dict[str, None] = {}
+    for text in _strings(data):
+        if bucket_of(text.strip()) is not None:
+            uris[text.strip()] = None
+    return list(uris)
 
 
 def referenced_buckets(spec: Mapping[str, Any]) -> list[str]:
@@ -136,11 +197,9 @@ def referenced_buckets(spec: Mapping[str, Any]) -> list[str]:
     Levanta `SpecError` se algum nome não for um bucket S3 válido.
     """
     buckets: dict[str, None] = {}
-    for text in _strings(dict(spec)):
-        bucket = bucket_of(text.strip())
-        if bucket is None:
-            continue
-        if not valid_bucket_name(bucket):
+    for uri in referenced_uris(spec):
+        bucket = bucket_of(uri)
+        if bucket is None or not valid_bucket_name(bucket):
             raise SpecError(f"nome de bucket inválido no spec: '{bucket}'")
         buckets[bucket] = None
     return list(buckets)
@@ -148,8 +207,8 @@ def referenced_buckets(spec: Mapping[str, Any]) -> list[str]:
 
 def deploy_target(spec: Mapping[str, Any]) -> str | None:
     """Destino do deploy (`configuration: notisbook.deploy.target`); `None` se ausente, `SpecError` se não for texto."""
-    configuration = spec.get("configuration")
-    if configuration is None or DEPLOY_TARGET_KEY not in configuration:
+    configuration = _configuration(spec)
+    if DEPLOY_TARGET_KEY not in configuration:
         return None
     target = configuration[DEPLOY_TARGET_KEY]
     if not isinstance(target, str) or not target.strip():
